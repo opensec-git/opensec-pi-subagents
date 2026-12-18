@@ -63,6 +63,7 @@ import {
   getPromptModeLabel,
   SPINNER,
   type Theme,
+  truncateLine,
   type UICtx,
 } from "./ui/agent-widget.js";
 import { ConversationViewer, getConversationOverlayOptions, type ViewerBackgroundAction, type ViewerRenderOptions } from "./ui/conversation-viewer.js";
@@ -153,7 +154,9 @@ function formatLifetimeTokens(o: { lifetimeUsage: LifetimeUsage }): string {
  * Create an AgentActivity state and spawn callbacks for tracking tool usage.
  * Used by both foreground and background paths to avoid duplication.
  */
-function createActivityTracker(maxTurns?: number) {
+let activityToolSeq = 0;
+
+function createActivityTracker(maxTurns?: number, onMeaningfulChange?: () => void) {
   const state: AgentActivity = {
     activeTools: new Map(),
     toolUses: 0,
@@ -162,23 +165,41 @@ function createActivityTracker(maxTurns?: number) {
     responseText: "",
     session: undefined,
   };
+  let lastFullTextLen = 0;
+  let previewLocked = false;
 
   const callbacks = {
     onToolActivity: (activity: { type: "start" | "end"; toolName: string }) => {
       if (activity.type === "start") {
-        state.activeTools.set(activity.toolName + "_" + Date.now(), activity.toolName);
+        state.activeTools.set(`${activity.toolName}_${++activityToolSeq}`, activity.toolName);
       } else {
         for (const [key, name] of state.activeTools) {
           if (name === activity.toolName) { state.activeTools.delete(key); break; }
         }
         state.toolUses++;
       }
+      onMeaningfulChange?.();
     },
     onTextDelta: (_delta: string, fullText: string) => {
-      state.responseText = fullText;
+      const len = fullText.length;
+      if (len < lastFullTextLen) {
+        previewLocked = false;
+      }
+      lastFullTextLen = len;
+      if (previewLocked) return;
+      const preview = truncateLine(fullText);
+      const changed = preview !== state.responseText;
+      state.responseText = preview;
+      if (preview.length > 0 && (preview.endsWith("…") || fullText.includes("\n", fullText.indexOf(preview[0])))) {
+        previewLocked = true;
+      }
+      if (changed) onMeaningfulChange?.();
     },
     onTurnEnd: (turnCount: number) => {
       state.turnCount = turnCount;
+      previewLocked = false;
+      lastFullTextLen = 0;
+      onMeaningfulChange?.();
     },
     onSessionCreated: (session: any) => {
       state.session = session;
@@ -3179,20 +3200,31 @@ Terse command-style prompts produce shallow, generic work.
       // always when the limit is unset.
       let queuedAhead: number | undefined;
 
+      let cachedBaseInvocation: unknown = Symbol();
+      let cachedBase: ReturnType<typeof detailBaseFor> | undefined;
+      let lastStreamUpdateAt = 0;
+      let leadingQueued = false;
+
       const streamUpdate = () => {
         if (backgrounded) return;
+        lastStreamUpdateAt = Date.now();
         // Spend from the record, everything else from the live tracker. `fgId`
         // is set in onSessionCreated below, which fires before the first
         // assistant message — so nothing is spent while this reads zero.
         const fgRecord = fgId ? manager.getRecord(fgId) : undefined;
+        const inv = fgRecord?.invocation;
+        if (cachedBase === undefined || inv !== cachedBaseInvocation) {
+          cachedBase = detailBaseFor(fgRecord);
+          cachedBaseInvocation = inv;
+        }
         const details: AgentDetails = {
-          ...detailBaseFor(fgRecord),
+          ...cachedBase,
           toolUses: fgState.toolUses,
           tokens: fgRecord ? formatLifetimeTokens(fgRecord) : "",
           cost: fgRecord ? getLifetimeCost(fgRecord.lifetimeUsage) : 0,
           turnCount: fgState.turnCount,
           maxTurns: fgState.maxTurns,
-          durationMs: Date.now() - startedAt,
+          durationMs: lastStreamUpdateAt - startedAt,
           // Deliberately still "running" while queued: the renderer routes any
           // status it doesn't know to raw text (see the catch-all below), which
           // would drop the spinner and read as hung. Only the activity line
@@ -3213,9 +3245,20 @@ Terse command-style prompts produce shallow, generic work.
         });
       };
 
-      // No per-event push: the spinner frame below sends the latest state, so
-      // a token-rate stream costs one update per frame, not one per token.
-      const { state: fgState, callbacks: fgCallbacks } = createActivityTracker(effectiveMaxTurns);
+      const scheduleLeadingUpdate = () => {
+        if (backgrounded || leadingQueued) return;
+        const minGap = foregroundHandoffs.size > 5 ? 240 : 80;
+        if (Date.now() - lastStreamUpdateAt < minGap) return;
+        leadingQueued = true;
+        queueMicrotask(() => {
+          leadingQueued = false;
+          if (!backgrounded) streamUpdate();
+        });
+      };
+
+      // Coalesced per-frame progress with microtask leading-edge delivery on first preview/tool transitions:
+      // zero synchronous updates per token burst, <1ms latency on meaningful transitions.
+      const { state: fgState, callbacks: fgCallbacks } = createActivityTracker(effectiveMaxTurns, scheduleLeadingUpdate);
 
       // Wire session creation: register in widget + stream to output file.
       // The output file path is set synchronously after spawn (below),
@@ -3230,14 +3273,26 @@ Terse command-style prompts produce shallow, generic work.
           queuedAhead = undefined;
           streamUpdate();
         }
-        for (const a of manager.listAgents()) {
-          if (a.session === session) {
-            fgId = a.id;
-            agentActivity.set(a.id, fgState);
+        if (handoffId) {
+          const rec = manager.getRecord(handoffId);
+          if (rec && rec.session === session) {
+            fgId = rec.id;
+            agentActivity.set(rec.id, fgState);
             widget.ensureTimer();
             fleet.ensureTimer();
             fleet.update();
-            break;
+          }
+        }
+        if (!fgId) {
+          for (const a of manager.listAgents()) {
+            if (a.session === session) {
+              fgId = a.id;
+              agentActivity.set(a.id, fgState);
+              widget.ensureTimer();
+              fleet.ensureTimer();
+              fleet.update();
+              break;
+            }
           }
         }
         // Stream conversation to output file (foreground agent logging)
@@ -3252,11 +3307,12 @@ Terse command-style prompts produce shallow, generic work.
       // Animate spinner at ~80ms (or 240ms when >5 foreground subagents run concurrently
       // to avoid 600+ onUpdate/s render storms), on the clock the widget and fleet list share.
       const spinnerOwner = {};
-      const spinnerIntervalMs = foregroundHandoffs.size > 5 ? 240 : 80;
-      refreshTicker.set(spinnerOwner, spinnerIntervalMs, () => {
+      const spinnerTick = () => {
         spinnerFrame++;
         streamUpdate();
-      });
+      };
+      const spinnerIntervalMs = foregroundHandoffs.size >= 5 ? 240 : 80;
+      refreshTicker.set(spinnerOwner, spinnerIntervalMs, spinnerTick);
 
       streamUpdate();
 

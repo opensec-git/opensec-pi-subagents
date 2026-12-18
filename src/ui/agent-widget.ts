@@ -104,10 +104,21 @@ export interface AgentDetails {
 
 // ---- Formatting helpers ----
 
+const styleStartCache = new WeakMap<Theme, Map<string, string>>();
+
 /** Apply foreground styling while restoring it after nested foreground/full ANSI resets. */
 export function fgPreservingNestedStyles(theme: Theme, color: string, text: string): string {
-  const styledEmpty = theme.fg(color, "");
-  const styleStart = styledEmpty.replace(/\u001b\[(?:0|39)m/g, "");
+  if (!text.includes("\u001b")) return theme.fg(color, text);
+  let byColor = styleStartCache.get(theme);
+  if (!byColor) {
+    byColor = new Map();
+    styleStartCache.set(theme, byColor);
+  }
+  let styleStart = byColor.get(color);
+  if (styleStart === undefined) {
+    styleStart = theme.fg(color, "").replace(/\u001b\[(?:0|39)m/g, "");
+    byColor.set(color, styleStart);
+  }
   return theme.fg(color, text.replace(/\u001b\[(?:0|39)m/g, reset => `${reset}${styleStart}`));
 }
 
@@ -227,21 +238,11 @@ export function buildInvocationTags(
   };
 }
 
-/** The first non-blank line of `text`, trimmed, cut to `len` chars with "…". Reads the whole text. */
-function truncateLineSlow(text: string, len: number): string {
-  const line = text.split("\n").find(l => l.trim())?.trim() ?? "";
-  if (line.length <= len) return line;
-  return line.slice(0, len) + "…";
-}
-
 const FIRST_NON_SPACE = /\S/g;
 
 /**
- * Truncate text to a single line, max `len` chars — {@link truncateLineSlow}'s
- * result, reading only about `len` characters past the first non-blank one.
- *
- * It runs on the whole response streamed so far, every frame, so splitting
- * the text made the total cost quadratic in the response length.
+ * Truncate text to a single line, max `len` chars, reading only about `len`
+ * characters past the first non-blank one.
  */
 export function truncateLine(text: string, len = 60): string {
   // The first non-whitespace character starts the first non-blank line:
@@ -254,10 +255,18 @@ export function truncateLine(text: string, len = 60): string {
   if (newline >= 0) return window.slice(0, newline).trim(); // the line ends within len chars
   if (window.length <= len) return window.trim(); // the text ends within len chars
   // The line runs past len. If char len+1 is not whitespace the trimmed line
-  // is longer than len, so the cut is the first len chars. Otherwise trailing
-  // whitespace may follow: rare, so take the exact path.
+  // is longer than len, so the cut is the first len chars. Otherwise scan only
+  // to the end of this first line (never splitting the rest of the message).
   if (/\S/.test(window[len])) return window.slice(0, len) + "…";
-  return truncateLineSlow(text, len);
+  const lineEnd = text.indexOf("\n", first.index + len);
+  const restEnd = lineEnd >= 0 ? lineEnd : text.length;
+  for (let i = first.index + len; i < restEnd; i++) {
+    const c = text.charCodeAt(i);
+    if (c > 32 && c !== 0xa0 && c !== 0xfeff) {
+      return window.slice(0, len) + "…";
+    }
+  }
+  return window.slice(0, len).trim();
 }
 
 /** Build a human-readable activity string from currently-running tools or response text. */
@@ -280,9 +289,10 @@ export function describeActivity(activeTools: Map<string, string>, responseText?
     return parts.join(", ") + "…";
   }
 
-  // No tools active — show truncated response text if available
-  if (responseText && responseText.trim().length > 0) {
-    return truncateLine(responseText);
+  // No tools active — show truncated response text if available (never .trim() the whole rope)
+  if (responseText) {
+    const preview = truncateLine(responseText);
+    if (preview) return preview;
   }
 
   return "thinking…";
@@ -533,8 +543,9 @@ export class AgentWidget {
     // folds a hidden child's spend into. Reading the tracker while an agent
     // runs and the record once it stops made the figure jump at completion.
     const tokens = getLifetimeTotal(a.lifetimeUsage);
-    const contextPercent = getCachedSessionContextPercent(bg?.session);
-    const tokenText = tokens > 0 ? formatSessionTokens(tokens, contextPercent, theme, a.compactionCount) : "";
+    const tokenText = tokens > 0
+      ? formatSessionTokens(tokens, getCachedSessionContextPercent(bg?.session), theme, a.compactionCount)
+      : "";
     const costText = this.showCost() ? formatCost(getLifetimeCost(a.lifetimeUsage)) : "";
 
     const parts: string[] = [];

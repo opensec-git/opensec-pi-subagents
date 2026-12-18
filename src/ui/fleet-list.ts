@@ -209,7 +209,19 @@ export class FleetList {
   }
 
   /** Re-register/refresh the below-editor widget; clears it when nothing remains. */
+  private barRevision = 0;
+  private barFrameCache: {
+    width: number;
+    theme: Theme;
+    revision: number;
+    secondBucket: number;
+    active: boolean;
+    selectedIndex: number;
+    lines: string[];
+  } | undefined;
+
   update(): void {
+    this.barRevision++;
     if (!this.ui) return;
     // A run with no agents of its own left in the list is still worth a row —
     // it is the thing the user opens to see what its children did. Read off the
@@ -240,9 +252,10 @@ export class FleetList {
     if (!this.widgetRegistered) {
       this.ui.setWidget(FLEET_KEY, (tui, theme) => {
         this.tui = tui;
+        this.barFrameCache = undefined;
         return {
           render: (w: number) => this.renderBar(w, theme),
-          invalidate: () => { this.widgetRegistered = false; this.tui = undefined; },
+          invalidate: () => { this.widgetRegistered = false; this.tui = undefined; this.barFrameCache = undefined; },
         };
       }, { placement: "belowEditor" });
       this.widgetRegistered = true;
@@ -496,8 +509,24 @@ export class FleetList {
   // ---- Rendering ----
 
   private renderBar(width: number, theme: Theme): string[] {
+    const secondBucket = Math.floor(Date.now() / 1000);
+    const cached = this.barFrameCache;
+    if (
+      cached &&
+      cached.width === width &&
+      cached.theme === theme &&
+      cached.revision === this.barRevision &&
+      cached.secondBucket === secondBucket &&
+      cached.active === this.active &&
+      cached.selectedIndex === this.selectedIndex
+    ) {
+      return cached.lines;
+    }
     const rows = this.roster().slice(1) as (WorkflowEntry | AgentEntry)[];
-    if (rows.length === 0) return [];
+    if (rows.length === 0) {
+      this.barFrameCache = undefined;
+      return [];
+    }
     // Clamp locally so a render between a roster shrink and the next update()
     // (e.g. on terminal resize) never loses the selection marker.
     const sel = Math.min(this.selectedIndex, rows.length);
@@ -529,6 +558,15 @@ export class FleetList {
     // pi stacks below-editor widgets directly on its footer with no spacer (#351).
     lines.push("");
 
+    this.barFrameCache = {
+      width,
+      theme,
+      revision: this.barRevision,
+      secondBucket,
+      active: this.active,
+      selectedIndex: this.selectedIndex,
+      lines,
+    };
     return lines;
   }
 

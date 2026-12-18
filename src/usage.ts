@@ -179,7 +179,6 @@ export type EventedSessionLike = SessionLike & {
  * what `getContextUsage()` reads: the streaming message only joins the session
  * entries at `message_end`.
  */
-const STREAMING_EVENTS = new Set(["message_update", "tool_execution_update"]);
 /** Upper bound on staleness: for sessions with no events, and as a backstop for evented ones. */
 const CONTEXT_PERCENT_POLL_MS = 1_000;
 const CONTEXT_PERCENT_BACKSTOP_MS = 5_000;
@@ -206,7 +205,8 @@ export function getCachedSessionContextPercent(session: EventedSessionLike | und
     if (typeof session.subscribe === "function") {
       try {
         session.subscribe(event => {
-          if (!STREAMING_EVENTS.has(event?.type)) created.dirty = true;
+          const t = event?.type;
+          if (t !== "message_update" && t !== "tool_execution_update") created.dirty = true;
         });
         created.evented = true;
       } catch { /* fall back to polling */ }

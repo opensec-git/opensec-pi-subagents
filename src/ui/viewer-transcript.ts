@@ -111,7 +111,51 @@ export function cleanForTerminal<T>(value: T, depth = 0): T {
   return (out ?? value) as T;
 }
 
-/** Pi's built-in tool renderers by name, for a tool the subagent's session no longer defines. */
+const streamSanitizeCache = new WeakMap<object, { field: "text" | "thinking"; len: number; clean: string }>();
+
+function cleanStreamingMessage(msg: any): any {
+  if (!msg || typeof msg !== "object" || !Array.isArray(msg.content)) {
+    return cleanForTerminal(msg);
+  }
+  let contentOut: any[] | undefined;
+  for (let i = 0; i < msg.content.length; i++) {
+    const block = msg.content[i];
+    if (block && typeof block === "object" && (block.type === "text" || block.type === "thinking")) {
+      const field = block.type === "text" ? "text" : "thinking";
+      const raw = block[field];
+      if (typeof raw === "string") {
+        const cached = streamSanitizeCache.get(block);
+        let cleanedStr: string;
+        if (cached && cached.field === field && raw.length >= cached.len) {
+          if (raw.length === cached.len) {
+            cleanedStr = cached.clean;
+          } else {
+            const tail = sanitizeTerminalText(raw.slice(cached.len));
+            cleanedStr = cached.clean + tail;
+            cached.len = raw.length;
+            cached.clean = cleanedStr;
+          }
+        } else {
+          cleanedStr = sanitizeTerminalText(raw);
+          streamSanitizeCache.set(block, { field, len: raw.length, clean: cleanedStr });
+        }
+        if (cleanedStr !== raw) {
+          const out: any[] = contentOut ?? (msg.content as any[]).slice();
+          contentOut = out;
+          out[i] = { ...block, [field]: cleanedStr };
+        }
+        continue;
+      }
+    }
+    const cleanedBlock = cleanForTerminal(block, 1);
+    if (cleanedBlock !== block) {
+      const out: any[] = contentOut ?? (msg.content as any[]).slice();
+      contentOut = out;
+      out[i] = cleanedBlock;
+    }
+  }
+  return contentOut ? { ...msg, content: contentOut } : msg;
+}
 const builtInRenderers = new Map<string, ToolRenderers | undefined>();
 
 /**
@@ -500,7 +544,7 @@ export class PiTranscript {
       case "assistant": {
         // The stream this message finished is replaced by the final rendering.
         this.endStream();
-        const clean = cleanForTerminal(msg);
+        const clean = cleanStreamingMessage(msg);
         entry.blocks.push(this.block(this.assistantComponent(clean, false), false));
         const failed = clean.stopReason === "aborted" || clean.stopReason === "error";
         for (const content of clean.content) {
@@ -670,7 +714,7 @@ export class PiTranscript {
       this.streamChanged = false;
       return;
     }
-    const clean = cleanForTerminal(msg);
+    const clean = cleanStreamingMessage(msg);
     let stream = this.stream;
     if (!stream) {
       stream = { assistant: this.assistantComponent(clean, true), blocks: [] };
