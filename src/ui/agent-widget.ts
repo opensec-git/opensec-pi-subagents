@@ -417,6 +417,7 @@ export class AgentWidget {
    * Ages finished agents and clears those that have lingered long enough.
    */
   onTurnStart() {
+    if (this.finishedTurnAge.size === 0 && !this.widgetRegistered) return;
     // Age all finished agents
     for (const [id, age] of this.finishedTurnAge) {
       this.finishedTurnAge.set(id, age + 1);
