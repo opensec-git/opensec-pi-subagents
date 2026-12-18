@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { encodeCwd, streamToOutputFile, writeInitialEntry } from "../src/output-file.js";
+import { encodeCwd, ensureOutputFile, streamToOutputFile, writeInitialEntry } from "../src/output-file.js";
 
 describe("encodeCwd", () => {
   it("encodes a POSIX absolute path by stripping the leading slash and replacing separators", () => {
@@ -292,5 +292,13 @@ describe("streamToOutputFile", () => {
     expect(body).toContain("third answer");
     expect(body).not.toContain("first answer");
     expect(body).not.toContain("second answer");
+  });
+
+  it("ensureOutputFile recreates a removed parent directory before appending", () => {
+    const nestedDir = join(tmp, "removed-parent", "tasks");
+    const nestedPath = join(nestedDir, "agent-resume.output");
+    expect(existsSync(nestedDir)).toBe(false);
+    ensureOutputFile(nestedPath);
+    expect(existsSync(nestedPath)).toBe(true);
   });
 });

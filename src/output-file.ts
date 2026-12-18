@@ -93,7 +93,17 @@ export function createOutputFilePath(cwd: string, agentId: string, sessionId: st
 export function ensureOutputFile(path: string): void {
   try {
     appendFileSync(path, "", "utf-8");
-  } catch { /* ignore — streaming writes are best-effort too */ }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      try {
+        ensuredRootDir = undefined;
+        ensuredTaskDirs.clear();
+        const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
+        ensureTaskRootAndDir(root, join(path, ".."));
+        appendFileSync(path, "", "utf-8");
+      } catch { /* ignore — streaming writes are best-effort too */ }
+    }
+  }
 }
 
 /** Write the initial user prompt entry. */

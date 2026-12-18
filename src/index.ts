@@ -1282,9 +1282,12 @@ export default function (pi: ExtensionAPI) {
     }, 0);
     tidyTimer.unref?.();
     if (ctx.hasUI) {
-      widget.setUICtx(ctx.ui);
-      fleet.setUICtx(ctx.ui as any);
-      watchHandoffKey(ctx.ui);
+      const rpc = (ctx as { mode?: string }).mode === "rpc";
+      widget.setUICtx(ctx.ui, { statusOnly: rpc });
+      if (!rpc) {
+        fleet.setUICtx(ctx.ui as any);
+        watchHandoffKey(ctx.ui);
+      }
     }
     manager.clearCompleted(true);
     // Agents of this session from before a restart, `/resume`, `/fork` or
@@ -2287,6 +2290,7 @@ export default function (pi: ExtensionAPI) {
     outbox.onTurnEnd(event.message.role === "assistant" ? event.message.stopReason : undefined);
   });
 
+  const isRpcCtx = (ctx: ExtensionContext): boolean => (ctx as { mode?: string }).mode === "rpc";
   const isTuiCtx = (ctx: ExtensionContext): boolean =>
     Boolean(ctx.ui) && (ctx.hasUI !== false || (ctx as { mode?: string }).mode === "tui");
 
@@ -2316,9 +2320,12 @@ export default function (pi: ExtensionAPI) {
   // Grab UI context from first tool execution + clear lingering widget on new turn
   pi.on("tool_execution_start", (_event, ctx) => {
     if (isTuiCtx(ctx)) {
-      widget.setUICtx(ctx.ui as UICtx);
-      fleet.setUICtx(ctx.ui as unknown as FleetUICtx);
-      watchHandoffKey(ctx.ui);
+      const rpc = isRpcCtx(ctx);
+      widget.setUICtx(ctx.ui as UICtx, { statusOnly: rpc });
+      if (!rpc) {
+        fleet.setUICtx(ctx.ui as unknown as FleetUICtx);
+        watchHandoffKey(ctx.ui);
+      }
     }
     widget.onTurnStart();
   });
@@ -2827,7 +2834,7 @@ Terse command-style prompts produce shallow, generic work.
 
     execute: async (toolCallId, params, signal, onUpdate, ctx) => {
       // Ensure we have UI context for widget rendering (skip RPC/print modes)
-      if (isTuiCtx(ctx)) widget.setUICtx(ctx.ui as UICtx);
+      if (isTuiCtx(ctx)) widget.setUICtx(ctx.ui as UICtx, { statusOnly: isRpcCtx(ctx) });
 
       // Reload custom agents so new project/global .md files are picked up without restart
       reloadCustomAgents(false, true);

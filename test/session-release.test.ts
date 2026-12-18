@@ -10,6 +10,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agent-manager.js";
 
@@ -178,8 +179,18 @@ describe("finished sessions are released", () => {
     unsub();
     expect(typeof (oldest.session as any)?.getToolDefinition).toBe("function");
     expect((oldest.session as any).getToolDefinition("read")).toBeUndefined();
-    // Messages past the 8-stub in-memory cap must reload transparently from sessionFile.
-    expect(oldest.session!.messages).toHaveLength(1);
-    expect((oldest.session!.messages[0] as any).content).toBe("reloaded-msg-0");
+    // Messages past the 8-stub in-memory cap must reload transparently from sessionFile,
+    // and repeated reads must return the same array reference without re-reading disk.
+    const openSpy = vi.spyOn(SessionManager, "open");
+    try {
+      const firstRead = oldest.session!.messages;
+      const secondRead = oldest.session!.messages;
+      expect(firstRead).toHaveLength(1);
+      expect((firstRead[0] as any).content).toBe("reloaded-msg-0");
+      expect(secondRead).toBe(firstRead);
+      expect(openSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });

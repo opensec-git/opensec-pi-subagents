@@ -525,4 +525,32 @@ describe("AgentWidget overflow accounting", () => {
     widget.markFinished(agent.id);
     expect(render()).toContain("resumed description");
   });
+
+  it("publishes status count without registering a widget in statusOnly (RPC) mode", () => {
+    const running = record("rpc-1", "running");
+    const widget = new AgentWidget({ listAgents: () => [running] } as any, new Map(), () => "all");
+    const statuses: Array<string | undefined> = [];
+    let widgetCalls = 0;
+    widget.setUICtx(
+      {
+        setStatus: (_k: string, text: string | undefined) => {
+          statuses.push(text);
+        },
+        setWidget: () => {
+          widgetCalls++;
+        },
+      },
+      { statusOnly: true },
+    );
+
+    widget.update();
+    expect(statuses).toEqual(["1 running agent"]);
+    expect(widgetCalls).toBe(0);
+
+    running.status = "completed";
+    widget.update();
+    expect(statuses).toEqual(["1 running agent", undefined]);
+    expect(widgetCalls).toBe(0);
+    widget.dispose();
+  });
 });

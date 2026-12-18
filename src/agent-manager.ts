@@ -1073,12 +1073,27 @@ export class AgentManager {
     // AgentSession/ResourceLoader/ExtensionRunner graphs are detached at once.
     record.promise = undefined;
     let cachedMessages: AgentSession["messages"] | undefined = keepMessages ? messages : undefined;
+    const dropMessages = (): void => {
+      cachedMessages = undefined;
+    };
+    const trackStubMessages = (): void => {
+      this.releasedMessageStubs.push({ record, stub, dropMessages });
+      while (this.releasedMessageStubs.length > MAX_RELEASED_MESSAGE_STUBS) {
+        const oldest = this.releasedMessageStubs.shift();
+        if (oldest && oldest.record.session === (oldest.stub as unknown as AgentSession)) {
+          oldest.dropMessages();
+        }
+      }
+    };
     const stub = {
       get messages(): AgentSession["messages"] {
         if (cachedMessages !== undefined) return cachedMessages;
         if (sessionFile && existsSync(sessionFile)) {
           try {
-            return SessionManager.open(sessionFile).buildSessionContext().messages as AgentSession["messages"];
+            const loaded = SessionManager.open(sessionFile).buildSessionContext().messages as AgentSession["messages"];
+            cachedMessages = loaded;
+            trackStubMessages();
+            return loaded;
           } catch {
             return [];
           }
@@ -1094,19 +1109,7 @@ export class AgentManager {
     };
     record.session = stub as unknown as AgentSession;
     if (keepMessages && messages.length > 0 && sessionFile) {
-      this.releasedMessageStubs.push({
-        record,
-        stub,
-        dropMessages: () => {
-          cachedMessages = undefined;
-        },
-      });
-      while (this.releasedMessageStubs.length > MAX_RELEASED_MESSAGE_STUBS) {
-        const oldest = this.releasedMessageStubs.shift();
-        if (oldest && oldest.record.session === (oldest.stub as unknown as AgentSession)) {
-          oldest.dropMessages();
-        }
-      }
+      trackStubMessages();
     }
     void shutdownChildSession(session);
   }

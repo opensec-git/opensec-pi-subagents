@@ -324,6 +324,8 @@ export class AgentWidget {
 
   /** Whether the widget callback is currently registered with the TUI. */
   private widgetRegistered = false;
+  /** When true (RPC mode), publish only the lightweight status bar count and skip widget/ticker work. */
+  private statusOnly = false;
   /** Cached TUI reference from widget factory callback, used for requestRender(). */
   private tui: any | undefined;
   /** Last status bar text, used to avoid redundant setStatus calls. */
@@ -409,17 +411,35 @@ export class AgentWidget {
     this.update();
   }
 
-  setUICtx(ctx: UICtx) {
+  setUICtx(ctx: UICtx, options?: { statusOnly?: boolean }) {
+    const nextStatusOnly = options?.statusOnly === true;
     if (ctx !== this.uiCtx) {
       // UICtx changed — the widget registered on the old context is gone.
       // Force re-registration on next update().
       this.uiCtx = ctx;
+      this.statusOnly = nextStatusOnly;
       this.frameCache = undefined;
       this.widgetRegistered = false;
       this.tui = undefined;
       this.theme = undefined;
       this.lastSent = undefined;
       this.lastStatusText = undefined;
+      if (this.statusOnly) {
+        this.ticker.delete(this);
+        this.clearExpiryTimer();
+      }
+    } else if (nextStatusOnly !== this.statusOnly) {
+      this.statusOnly = nextStatusOnly;
+      if (this.statusOnly) {
+        this.ticker.delete(this);
+        this.clearExpiryTimer();
+        if (this.widgetRegistered) {
+          this.uiCtx.setWidget("agents", undefined);
+          this.widgetRegistered = false;
+          this.tui = undefined;
+          this.theme = undefined;
+        }
+      }
     }
   }
 
@@ -728,6 +748,27 @@ export class AgentWidget {
   update(advance = true, request = true) {
     this.frameCache = undefined;
     if (!this.uiCtx) return;
+    if (this.statusOnly) {
+      let runningCount = 0;
+      let queuedCount = 0;
+      for (const a of this.widgetAgents()) {
+        if (a.status === "running") runningCount++;
+        else if (a.status === "queued") queuedCount++;
+      }
+      let newStatusText: string | undefined;
+      if (runningCount > 0 || queuedCount > 0) {
+        const statusParts: string[] = [];
+        if (runningCount > 0) statusParts.push(`${runningCount} running`);
+        if (queuedCount > 0) statusParts.push(`${queuedCount} queued`);
+        const total = runningCount + queuedCount;
+        newStatusText = `${statusParts.join(", ")} agent${total === 1 ? "" : "s"}`;
+      }
+      if (newStatusText !== this.lastStatusText) {
+        this.uiCtx.setStatus("subagents", newStatusText);
+        this.lastStatusText = newStatusText;
+      }
+      return;
+    }
     const allAgents = this.widgetAgents();
 
     // Lightweight existence checks — full categorization happens in renderWidget()
