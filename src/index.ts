@@ -734,7 +734,13 @@ export default function (pi: ExtensionAPI) {
   let strictAgentFiles = loadSettings(process.cwd(), projectTrusted).strictAgentFiles === true;
 
   /** Reload agents from project/global custom agent dirs and merge with defaults (called on init and each Agent invocation). */
-  const reloadCustomAgents = (strict = false) => {
+  let customAgentsReloadedThisTick = false;
+  const reloadCustomAgents = (strict = false, coalesce = false) => {
+    if (!strict && coalesce) {
+      if (customAgentsReloadedThisTick) return;
+      customAgentsReloadedThisTick = true;
+      queueMicrotask(() => { customAgentsReloadedThisTick = false; });
+    }
     const userAgents = loadCustomAgents(process.cwd(), strict, { project: projectTrusted });
     registerAgents(userAgents);
   };
@@ -2824,7 +2830,7 @@ Terse command-style prompts produce shallow, generic work.
       if (isTuiCtx(ctx)) widget.setUICtx(ctx.ui as UICtx);
 
       // Reload custom agents so new project/global .md files are picked up without restart
-      reloadCustomAgents();
+      reloadCustomAgents(false, true);
 
       const rawType = params.subagent_type as SubagentType;
       // Single decision point for dispatch (#183): unknown, disabled and
@@ -3380,7 +3386,7 @@ Terse command-style prompts produce shallow, generic work.
         spinnerFrame++;
         streamUpdate();
       };
-      if (onUpdate) addFgSpinner(spinnerTick);
+      if (onUpdate && (ctx as { mode?: string }).mode !== "rpc") addFgSpinner(spinnerTick);
 
       streamUpdate();
 

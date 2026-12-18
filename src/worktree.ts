@@ -14,7 +14,7 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { readdir as readdirAsync, rm as rmAsync } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { commandExec } from "./exec-tree.js";
@@ -23,6 +23,24 @@ import { commandExec } from "./exec-tree.js";
 const repoLocks = new Map<string, Promise<void>>();
 /** Repos known to require FALLBACK_IDENTITY (missing user.name/user.email), avoids failing twice per commit. */
 const fallbackIdentityRepos = new Set<string>();
+const MAX_CONCURRENT_WORKTREE_CHECKOUTS = Math.min(8, Math.max(4, Math.floor(availableParallelism() / 4)));
+let activeWorktreeCheckouts = 0;
+const worktreeCheckoutWaiters: Array<() => void> = [];
+
+async function withCheckoutSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeWorktreeCheckouts >= MAX_CONCURRENT_WORKTREE_CHECKOUTS) {
+    await new Promise<void>((resolve) => worktreeCheckoutWaiters.push(resolve));
+  }
+  activeWorktreeCheckouts++;
+  try {
+    return await fn();
+  } finally {
+    activeWorktreeCheckouts--;
+    const next = worktreeCheckoutWaiters.shift();
+    if (next) next();
+  }
+}
+
 /** Whether installed git supports `worktree add --lock --reason` (>= 2.33); detected lazily. */
 let supportsWorktreeAddLock: boolean | undefined;
 
@@ -375,9 +393,11 @@ export async function createWorktree(
       }
       return stashTop(pi, cwd);
     });
-    // Populate working tree outside the repo lock (each worktree has its own
-    // private index & HEAD and only reads immutable git objects).
-    await git(pi, worktreePath, ["-c", "core.fsmonitor=false", "reset", "--hard", "--no-recurse-submodules", "-q", baseSha], 30000);
+    // Populate working tree outside the repo lock with bounded checkout concurrency
+    // so 20-100 parallel worktree spawns don't saturate ext4 journal locks or FD limits.
+    await withCheckoutSlot(() =>
+      git(pi, worktreePath, ["-c", "core.fsmonitor=false", "reset", "--hard", "--no-recurse-submodules", "-q", baseSha], 30000),
+    );
     return {
       path: worktreePath,
       branch,

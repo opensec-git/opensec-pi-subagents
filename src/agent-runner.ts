@@ -175,6 +175,72 @@ function builtinExtensionFactories(): InlineExtension[] {
 }
 
 /**
+ * Cooperative launch pacer for parallel subagent bursts (e.g. N=20-100 spawning in one turn).
+ * Zero overhead for 1-4 launches; spreads large bursts across macrotasks so RPC/TUI/SSE I/O stays responsive.
+ */
+const MAX_LAUNCHES_PER_TICK = 4;
+const MAX_LAUNCH_SLICE_MS = 4;
+let launchSliceCount = 0;
+let launchSliceStart = 0;
+let launchTickScheduled = false;
+const launchWaiters: Array<() => void> = [];
+const scheduleMacrotask = typeof setImmediate === "function" ? setImmediate : (fn: () => void) => setTimeout(fn, 0);
+
+function flushLaunchWaiters(): void {
+  launchTickScheduled = false;
+  launchSliceCount = 0;
+  launchSliceStart = performance.now();
+  const count = Math.min(MAX_LAUNCHES_PER_TICK, launchWaiters.length);
+  for (let i = 0; i < count; i++) {
+    launchSliceCount++;
+    launchWaiters.shift()!();
+  }
+  if (launchWaiters.length > 0 && !launchTickScheduled) {
+    launchTickScheduled = true;
+    scheduleMacrotask(flushLaunchWaiters);
+  }
+}
+
+function paceAgentLaunch(signal?: AbortSignal): Promise<void> | undefined {
+  if (signal?.aborted) return undefined;
+  const now = performance.now();
+  if (launchWaiters.length === 0 && (launchSliceCount === 0 || now - launchSliceStart < MAX_LAUNCH_SLICE_MS) && launchSliceCount < MAX_LAUNCHES_PER_TICK) {
+    if (launchSliceCount === 0) launchSliceStart = now;
+    launchSliceCount++;
+    if (!launchTickScheduled) {
+      launchTickScheduled = true;
+      scheduleMacrotask(flushLaunchWaiters);
+    }
+    return undefined;
+  }
+  return new Promise<void>((resolve) => {
+    launchWaiters.push(resolve);
+    if (!launchTickScheduled) {
+      launchTickScheduled = true;
+      scheduleMacrotask(flushLaunchWaiters);
+    }
+  });
+}
+
+const MAX_PROMPT_MEMO = 16;
+const stripToolLinesMemo = new Map<string, string>();
+
+function memoizedStripToolLines(parentPrompt: string, lacked: readonly PromptTool[]): string {
+  if (lacked.length === 0) return parentPrompt;
+  const toolSig = lacked.map((t) => `${t.name}:${t.promptGuidelines?.join("\x1f") ?? ""}`).join("\x1e");
+  const key = `${parentPrompt.length}\0${parentPrompt.slice(0, 64)}\0${parentPrompt.slice(-64)}\0${toolSig}`;
+  const cached = stripToolLinesMemo.get(key);
+  if (cached !== undefined) return cached;
+  const result = stripToolLines(parentPrompt, lacked);
+  if (stripToolLinesMemo.size >= MAX_PROMPT_MEMO) {
+    const oldest = stripToolLinesMemo.keys().next().value;
+    if (oldest !== undefined) stripToolLinesMemo.delete(oldest);
+  }
+  stripToolLinesMemo.set(key, result);
+  return result;
+}
+
+/**
  * Built-ins a subagent must not load, whatever the settings say.
  *
  * Pi's MCP is off for subagents unless the agent asks for it by naming
@@ -1090,17 +1156,61 @@ function getCreateExtensionRuntime(): (() => LoadExtensionsResult["runtime"]) | 
   }
 }
 
-/** Zero-I/O ResourceLoader for `noExtensions && noSkills` subagents (Explore, Plan, isolated). */
+/** Zero-I/O ResourceLoader for `noExtensions` subagents (Explore, Plan, isolated), optionally carrying cached skills. */
+type SkillsResult = ReturnType<ResourceLoader["getSkills"]>;
+const EMPTY_SKILLS_RESULT: SkillsResult = { skills: [], diagnostics: [] };
+const STATIC_SKILLS_TTL_MS = 5_000;
+const staticSkillsCache = new Map<string, { value: SkillsResult; at: number }>();
+const staticSkillsInFlight = new Map<string, Promise<SkillsResult>>();
+
+async function getCachedStaticSkills(
+  loaderCwd: string,
+  agentDir: string,
+  settingsManager: SettingsManager,
+  projectTrusted: boolean,
+): Promise<SkillsResult> {
+  const key = `${loaderCwd}\0${agentDir}\0${projectTrusted ? 1 : 0}`;
+  const now = Date.now();
+  const cached = staticSkillsCache.get(key);
+  if (cached && now - cached.at < STATIC_SKILLS_TTL_MS) return cached.value;
+  const inFlight = staticSkillsInFlight.get(key);
+  if (inFlight) return inFlight;
+  const load = (async (): Promise<SkillsResult> => {
+    const probe = new DefaultResourceLoader({
+      cwd: loaderCwd,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: false,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    });
+    await runInChildSessionContext(() => probe.reload());
+    const value = probe.getSkills();
+    if (staticSkillsCache.size >= 32) {
+      const oldest = staticSkillsCache.keys().next().value;
+      if (oldest !== undefined) staticSkillsCache.delete(oldest);
+    }
+    staticSkillsCache.set(key, { value, at: Date.now() });
+    return value;
+  })().finally(() => {
+    if (staticSkillsInFlight.get(key) === load) staticSkillsInFlight.delete(key);
+  });
+  staticSkillsInFlight.set(key, load);
+  return load;
+}
+
 function createStaticResourceLoader(
   systemPrompt: string,
   createRuntime: () => LoadExtensionsResult["runtime"],
+  skillsResult: SkillsResult = EMPTY_SKILLS_RESULT,
 ): ResourceLoader {
   const extensionsResult: LoadExtensionsResult = {
     extensions: [],
     errors: [],
     runtime: createRuntime(),
   };
-  const emptySkills = { skills: [], diagnostics: [] };
   const emptyPrompts = { prompts: [], diagnostics: [] };
   const emptyThemes = { themes: [], diagnostics: [] };
   const emptyAgentsFiles = { agentsFiles: [] };
@@ -1108,7 +1218,7 @@ function createStaticResourceLoader(
   const emptyAppendSources: Array<{ path: string }> = [];
   return {
     getExtensions: () => extensionsResult,
-    getSkills: () => emptySkills,
+    getSkills: () => skillsResult,
     getPrompts: () => emptyPrompts,
     getThemes: () => emptyThemes,
     getAgentsFiles: () => emptyAgentsFiles,
@@ -1153,6 +1263,8 @@ export async function runAgent(
   const configCwd = options.configCwd ?? effectiveCwd;
 
   const env = await detectEnv(options.pi, effectiveCwd);
+  const pace1 = paceAgentLaunch(options.signal);
+  if (pace1) await pace1;
   const projectTrusted = parent.projectTrusted;
 
   // Get parent system prompt for append-mode agents
@@ -1210,7 +1322,7 @@ export async function runAgent(
   // The parent's prompt lists the parent's tools and their guidelines; an
   // append-mode child inherits it, so drop the lines of tools it will not have.
   const inheritedPrompt = needsInheritedPrompt && parentSystemPrompt
-    ? stripToolLines(
+    ? memoizedStripToolLines(
         parentSystemPrompt,
         toolsChildLacks(options.pi, {
           toolNames,
@@ -1221,7 +1333,7 @@ export async function runAgent(
       ) || undefined
     : parentSystemPrompt;
 
-  // Build system prompt from agent config
+  // Build system prompt from agent config (memoized inside buildAgentPrompt)
   let systemPrompt: string;
   if (agentConfig) {
     systemPrompt = buildAgentPrompt(agentConfig, effectiveCwd, env, inheritedPrompt, extras);
@@ -1332,29 +1444,35 @@ export async function runAgent(
     && !existsSync(join(configCwd, ".pi", "extensions"))
       ? options.worktreeBase
       : configCwd;
-  const loader: ResourceLoader =
-    noExtensions && noSkills && createRuntimeFn !== undefined
-      ? createStaticResourceLoader(systemPrompt, createRuntimeFn)
-      : new DefaultResourceLoader({
-          cwd: loaderCwd,
-          agentDir,
-          settingsManager,
-          noExtensions,
-          additionalExtensionPaths,
-          extensionFactories: [
-            ...builtinExtensionFactories(),
-            ...(toolScopeGuard ? [toolScopeGuard.extension] : []),
-          ],
-          disabledBuiltinExtensions: disabledBuiltinExtensions(keepNames.has("builtin:mcp")),
-          extensionsOverride,
-          noSkills,
-          noPromptTemplates: true,
-          noThemes: true,
-          noContextFiles: true,
-          systemPromptOverride: () => systemPrompt,
-          appendSystemPromptOverride: () => [],
-        });
-  await runInChildSessionContext(() => loader.reload());
+  let loader: ResourceLoader;
+  if (noExtensions && createRuntimeFn !== undefined) {
+    const skillsResult = noSkills
+      ? EMPTY_SKILLS_RESULT
+      : await getCachedStaticSkills(loaderCwd, agentDir, settingsManager, projectTrusted);
+    loader = createStaticResourceLoader(systemPrompt, createRuntimeFn, skillsResult);
+  } else {
+    const disabledBuiltins = disabledBuiltinExtensions(keepNames.has("builtin:mcp"));
+    loader = new DefaultResourceLoader({
+      cwd: loaderCwd,
+      agentDir,
+      settingsManager,
+      noExtensions,
+      additionalExtensionPaths,
+      extensionFactories: [
+        ...builtinExtensionFactories(),
+        ...(toolScopeGuard ? [toolScopeGuard.extension] : []),
+      ],
+      disabledBuiltinExtensions: disabledBuiltins,
+      extensionsOverride,
+      noSkills,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      systemPromptOverride: () => systemPrompt,
+      appendSystemPromptOverride: () => [],
+    });
+    await runInChildSessionContext(() => loader.reload());
+  }
 
   // Plain entries in `tools:` are expected to be built-in names (extension tools
   // go through `ext:`), so an unknown name there is unambiguously a typo. Previously
@@ -1664,6 +1782,8 @@ export async function runAgent(
     effectivePrompt = parent.conversation + prompt;
   }
 
+  const pace2 = paceAgentLaunch(options.signal);
+  if (pace2) await pace2;
   let structuredRetried = false;
   const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns);
   const run = await driveSession(session, effectivePrompt, {

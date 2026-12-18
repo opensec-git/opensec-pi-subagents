@@ -37,6 +37,9 @@ export function encodeCwd(cwd: string): string {
     .replace(/^-+/, "");           // strip leading dashes (POSIX root, UNC)
 }
 
+const ensuredTaskDirs = new Set<string>();
+let ensuredRootDir: string | undefined;
+
 /**
  * The per-session scratch directory, created if missing.
  * Mirrors Claude Code's layout: /tmp/{prefix}-{uid}/{encoded-cwd}/{sessionId}/tasks
@@ -47,6 +50,10 @@ export function encodeCwd(cwd: string): string {
 export function sessionTaskDir(cwd: string, sessionId: string): string {
   const encoded = encodeCwd(cwd);
   const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
+  const dir = join(root, encoded, sessionId, "tasks");
+  if (ensuredRootDir === root && ensuredTaskDirs.has(dir)) {
+    return dir;
+  }
   mkdirSync(root, { recursive: true, mode: 0o700 });
   // chmod is a no-op on Windows and throws on some Windows filesystems.
   // On Unix we still want to enforce 0o700 past umask, so only swallow on Windows.
@@ -55,8 +62,13 @@ export function sessionTaskDir(cwd: string, sessionId: string): string {
   } catch (err) {
     if (process.platform !== "win32") throw err;
   }
-  const dir = join(root, encoded, sessionId, "tasks");
+  ensuredRootDir = root;
   mkdirSync(dir, { recursive: true });
+  if (ensuredTaskDirs.size >= 64) {
+    const oldest = ensuredTaskDirs.values().next().value;
+    if (oldest !== undefined) ensuredTaskDirs.delete(oldest);
+  }
+  ensuredTaskDirs.add(dir);
   return dir;
 }
 
@@ -90,7 +102,20 @@ export function writeInitialEntry(path: string, agentId: string, prompt: string,
     timestamp: new Date().toISOString(),
     cwd,
   };
-  writeFileSync(path, JSON.stringify(entry) + "\n", "utf-8");
+  const payload = JSON.stringify(entry) + "\n";
+  try {
+    writeFileSync(path, payload, "utf-8");
+  } catch (err) {
+    // If a cached task dir was removed externally, clear cache, recreate dir, and retry once.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      ensuredRootDir = undefined;
+      ensuredTaskDirs.clear();
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, payload, "utf-8");
+    } else {
+      throw err;
+    }
+  }
 }
 
 /**

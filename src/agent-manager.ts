@@ -516,7 +516,44 @@ interface LiveRun {
  * extension armed in `session_start` leaks once per spawn, and its next tick throws
  * `assertActive()` from a bare timer callback — an uncaughtException that kills pi (#242).
  */
-async function shutdownChildSession(session: AgentSession | undefined): Promise<void> {
+const teardownQueue: AgentSession[] = [];
+let teardownDraining = false;
+let teardownThisTick = 0;
+let teardownResetScheduled = false;
+const scheduleTeardownMacrotask = typeof setImmediate === "function" ? setImmediate : (fn: () => void) => setTimeout(fn, 0);
+
+function drainTeardownQueue(): void {
+  teardownDraining = false;
+  const batch = teardownQueue.splice(0, 4);
+  for (let i = 0; i < batch.length; i++) {
+    void shutdownChildSession(batch[i], true);
+  }
+  if (teardownQueue.length > 0 && !teardownDraining) {
+    teardownDraining = true;
+    scheduleTeardownMacrotask(drainTeardownQueue);
+  }
+}
+
+async function shutdownChildSession(session: AgentSession | undefined, immediate = false): Promise<void> {
+  if (!session) return;
+  if (!immediate) {
+    if (!teardownResetScheduled) {
+      teardownResetScheduled = true;
+      scheduleTeardownMacrotask(() => {
+        teardownResetScheduled = false;
+        teardownThisTick = 0;
+      });
+    }
+    if (teardownThisTick >= 4) {
+      teardownQueue.push(session);
+      if (!teardownDraining) {
+        teardownDraining = true;
+        scheduleTeardownMacrotask(drainTeardownQueue);
+      }
+      return;
+    }
+    teardownThisTick++;
+  }
   try {
     const runner = session?.extensionRunner;
     // Optional all the way down: on a pi without the getter, or a stubbed session from a
@@ -2185,7 +2222,7 @@ export class AgentManager {
     const problem = this.svc().sessionFileProblem(entry.sessionFile);
     if (problem) {
       // Gone for good: a row that can only ever fail is worse than none.
-      if (!existsSync(entry.sessionFile)) this.tombstones.delete(entry.id);
+      if (!existsSync(entry.sessionFile)) this.deleteTombstoneEntry(entry.id);
       throw new Error(`Cannot resume agent ${entry.id}: ${problem}.`);
     }
     const typeProblem = options?.checkType?.(entry.type);
@@ -2674,7 +2711,9 @@ export class AgentManager {
     // the sense that matters here. A new session means new handles, or
     // `@explore` would silently reach an agent the user never started. Claude
     // Code resets its registry on `/clear` for the same reason.
-    this.tombstones.clear();
+    for (const id of [...this.tombstones.keys()]) {
+      this.deleteTombstoneEntry(id);
+    }
   }
 
   /**
@@ -2816,6 +2855,6 @@ export class AgentManager {
     // Awaited, unlike the eviction path: pi awaits this extension's `session_shutdown`
     // handler and the process exits right after it returns, so anything left unawaited
     // here never runs at all. Bounded — each call carries its own ceiling, concurrently.
-    await Promise.all(sessions.map(session => shutdownChildSession(session)));
+    await Promise.all(sessions.map(session => shutdownChildSession(session, true)));
   }
 }
