@@ -61,6 +61,7 @@ export function fauxModelBackend(model: Model<string>): {
       registerNativeProvider: () => {},
       unregisterProvider: () => {},
       refresh: async () => ({}),
+      settleCredentialWrites: async () => {},
       // The faux provider registers itself in pi-ai's global api-provider
       // registry, so compat's dispatcher reaches it by `model.api`.
       stream: streamSimple,
