@@ -87,7 +87,13 @@ let markChildStarted: () => void;
 /** The parent's replies, by the last user message it saw. */
 let parentTurns: string[];
 
+// These runtimes stand in for an interactive host that keeps the session open
+// across a switch; an SDK runtime reports pi's default "print" mode, where the
+// extension's headless hold would keep the spawning run open until its agents
+// finish. Switched off here: the hold is covered by headless-hold.test.ts.
+const prevHoldEnv = process.env.PI_SUBAGENTS_HOLD;
 beforeEach(() => {
+  process.env.PI_SUBAGENTS_HOLD = "0";
   home = mkdtempSync(join(tmpdir(), "subagents-switch-home-"));
   cwd = mkdtempSync(join(tmpdir(), "subagents-switch-cwd-"));
   prev = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME, cwd: process.cwd() };
@@ -102,6 +108,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  if (prevHoldEnv === undefined) delete process.env.PI_SUBAGENTS_HOLD;
+  else process.env.PI_SUBAGENTS_HOLD = prevHoldEnv;
   release();
   try { await runtime?.dispose(); } catch { /* already disposed */ }
   runtime = undefined;

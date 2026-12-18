@@ -50,6 +50,8 @@ export type CompactionInfo = { reason: "manual" | "threshold" | "overflow"; toke
 export interface ManagerObservers {
   onComplete?: OnAgentComplete;
   onStart?: OnAgentStart;
+  /** A fresh run's session exists: `record.sessionFile` is set (resumed runs already have it at `onStart`). */
+  onSession?: OnAgentStart;
   onCompact?: OnAgentCompact;
   onUsage?: OnAgentUsage;
 }
@@ -723,6 +725,7 @@ export class AgentManager {
   private cleanupInterval: ReturnType<typeof setInterval>;
   private onComplete?: OnAgentComplete;
   private onStart?: OnAgentStart;
+  private onSession?: OnAgentStart;
   private onCompact?: OnAgentCompact;
   private onUsage?: OnAgentUsage;
   private maxConcurrent: number;
@@ -816,6 +819,7 @@ export class AgentManager {
   setObservers(observers: ManagerObservers): void {
     this.onComplete = observers.onComplete;
     this.onStart = observers.onStart;
+    this.onSession = observers.onSession;
     this.onCompact = observers.onCompact;
     this.onUsage = observers.onUsage;
   }
@@ -1506,6 +1510,7 @@ export class AgentManager {
         // and take the whole spawn down with it.
         record.sessionFile = session.sessionManager?.getSessionFile?.();
         recordRunModel(record, session);
+        try { this.onSession?.(record); } catch { /* a session observer must not fail the run */ }
         // Flush any steers that arrived before the session was ready
         if (record.pendingSteers?.length) {
           for (const msg of record.pendingSteers) {

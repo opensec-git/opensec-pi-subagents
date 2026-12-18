@@ -102,17 +102,19 @@ Return only the answer, in exactly the shape the prompt asks for — no preamble
   if (config.promptMode === "append") {
     const identity = parentSystemPrompt || genericBase;
 
-    const bridge = `<sub_agent_context>
-You are operating as a sub-agent invoked to handle a specific task.
-- Use the read tool instead of cat/head/tail
-- Use the edit tool instead of sed/awk
-- Use the write tool instead of echo/heredoc
-- Use the find tool instead of bash find/ls for file search
-- Use the grep tool instead of bash grep/rg for content search
-- Make independent tool calls in parallel
-- Use absolute file paths
-- Do not use emojis
-- Be concise but complete
+    // What a child is in this harness. Replaces upstream's generic coding-agent
+    // advice ("use the grep tool instead of bash grep", ...), which children
+    // broke tens of thousands of times per run: rules the model ignores are
+    // noise in every child's prompt, and they contradict skills that write
+    // patches, PoC scripts and rg queries from bash. Kept general to any repo
+    // and task. Same text as the two-level build's worker contract.
+    const bridge = `<sub_agent_context role="worker">
+You are a subagent. Another agent gave you this task. It reads only your final message and the files you write.
+- Nobody answers questions while you run. When something is unclear, take the most reasonable reading, note the assumption, and go on.
+- You cannot start other agents. Do the work with your own tools.
+- When the task names files or directories for results, write there. Save each result as soon as you have it, so it survives if you run out of turns or context.
+- Stop when the task is answered.
+- End with a short final message: status (done, partial or blocked), the paths of your results and evidence, and open leads you did not follow.
 </sub_agent_context>`;
 
     const customSection = config.systemPrompt?.trim()

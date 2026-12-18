@@ -68,6 +68,11 @@ export const RESULT_ARG_SHAPE: ToolArgShape = {
   required: ["agent_id"],
 };
 
+export const LIST_ARG_SHAPE: ToolArgShape = {
+  strings: ["status"],
+  numbers: ["limit"],
+};
+
 export const STEER_ARG_SHAPE: ToolArgShape = {
   strings: ["agent_id", "message"],
   multiline: ["message"],

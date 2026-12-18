@@ -49,6 +49,19 @@ export class GroupJoinManager {
     }
   }
 
+  /** A finished agent whose result is held until its group reports (read-only; for list_subagents). */
+  isHeld(agentId: string): boolean {
+    const groupId = this.agentToGroup.get(agentId);
+    const group = groupId ? this.groups.get(groupId) : undefined;
+    return !!group && !group.delivered && group.completedRecords.has(agentId);
+  }
+
+  /** Whether any group holds a finished agent's result for a later notification (read-only; for the headless hold). */
+  hasHeld(): boolean {
+    for (const group of this.groups.values()) if (!group.delivered && group.completedRecords.size > 0) return true;
+    return false;
+  }
+
   /**
    * Called when an agent completes.
    * Returns:

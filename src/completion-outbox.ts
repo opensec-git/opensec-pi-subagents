@@ -78,6 +78,12 @@ export class CompletionOutbox {
     if (this.items.length > 0) this.arm();
   }
 
+  /** Stop a send already scheduled; what is pending stays (the headless hold takes it itself). */
+  disarm(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
   /** Ids of everything still waiting to be sent. */
   pendingIds(): string[] {
     return this.items.flatMap(item => item.ids);
@@ -97,16 +103,27 @@ export class CompletionOutbox {
     }, NOTIFICATION_HOLD_MS);
   }
 
-  private flush(): void {
+  /**
+   * Everything pending as one message, removed from the outbox without being
+   * sent — for a caller that delivers it itself: a headless parent's
+   * `agent_before_settle` hold returns it as an entry that continues the run
+   * (from upstream pi-subagents 0.26.3, #452).
+   */
+  take(): OutboxMessage | undefined {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     const items = this.items;
     this.items = [];
     const messages = items.map(item => item.build(item.ids));
-    if (messages.length === 0) return;
+    return messages.length > 0 ? combine(messages) : undefined;
+  }
+
+  private flush(): void {
+    const message = this.take();
+    if (!message) return;
     // A send from a timer can outlive the session it was meant for (pi -p
     // tearing down): pi throws on the stale context, and nothing is left to tell.
-    try { this.send(combine(messages)); } catch { /* stale context */ }
+    try { this.send(message); } catch { /* stale context */ }
   }
 }
 
