@@ -21,11 +21,11 @@ jobs:
       - run: npm run test
 
   # The earliest Pi the peerDependencies claim (`>=1.1.0`). The devDependencies, and the
-  # `overrides` that keep npm from mixing in a newer pi-agent-core, pin exactly that floor, so
-  # this job runs the suite on the pinned install. It is NOT continue-on-error: a green run
-  # here is the evidence behind the peer range. (Earlier floors: 0.80.0 -> 0.81.0 for
-  # `toolResult.usage` in getSessionStats, 0.81.0 -> 0.84.0 for `constrainedSampling` and
-  # `stripTerminalSequences`, 0.84.0 -> 1.1.0 for the session-transcript model the @handle
+  # `overrides` that keep npm from mixing Pi versions, pin the Pi that Pi-Bolt ships (1.10.0);
+  # this job pins every @earendil-works package to the floor instead and runs the suite on that
+  # install. It is NOT continue-on-error: a green run here is the evidence behind the peer range.
+  # (Earlier floors: 0.80.0 -> 0.81.0 for `toolResult.usage` in getSessionStats, 0.81.0 ->
+  # 0.84.0 for `constrainedSampling` and `stripTerminalSequences`, 0.84.0 -> 1.1.0 for the session-transcript model the @handle
   # clone is built on, upstream tintinweb/pi-subagents#384.)
   compat-floor-pi:
     runs-on: ubuntu-latest
@@ -35,7 +35,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - name: Install the floor Pi
+        run: |
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));for(const s of ['devDependencies','overrides'])for(const k in p[s])if(k.startsWith('@earendil-works/'))p[s][k]='1.1.0';fs.writeFileSync('package.json',JSON.stringify(p,null,2))"
+          npm install --no-audit --no-fund
       - name: Pi is the floor
         run: node -e "const v=JSON.parse(require('fs').readFileSync('node_modules/@earendil-works/pi-coding-agent/package.json','utf8')).version; if (v!=='1.1.0') { console.error('expected Pi 1.1.0, got '+v); process.exit(1) }"
       - name: Typecheck against floor Pi
