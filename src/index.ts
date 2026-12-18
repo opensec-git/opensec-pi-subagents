@@ -37,11 +37,11 @@ import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { orchestrationSettingsAsWritten, setWatchdogExemptTools } from "./orchestration.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
-import { isProjectCodeTrusted, isProjectTrustedBy, predictProjectTrust, TRUST_PROJECT_HINT } from "./project-trust.js";
+import { isProjectCodeTrusted, isProjectTrustedBy, predictProjectCodeTrust, TRUST_PROJECT_HINT } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { readSavedResult } from "./session-file.js";
-import { appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
+import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
 import { AGENT_ARG_SHAPE, argumentRepair, RESULT_ARG_SHAPE, STEER_ARG_SHAPE } from "./tool-args.js";
@@ -63,6 +63,7 @@ import {
   getPromptModeLabel,
   SPINNER,
   type Theme,
+  truncateLine,
   type UICtx,
 } from "./ui/agent-widget.js";
 import { ConversationViewer, getConversationOverlayOptions, type ViewerBackgroundAction, type ViewerRenderOptions } from "./ui/conversation-viewer.js";
@@ -153,7 +154,9 @@ function formatLifetimeTokens(o: { lifetimeUsage: LifetimeUsage }): string {
  * Create an AgentActivity state and spawn callbacks for tracking tool usage.
  * Used by both foreground and background paths to avoid duplication.
  */
-function createActivityTracker(maxTurns?: number) {
+let activityToolSeq = 0;
+
+function createActivityTracker(maxTurns?: number, onMeaningfulChange?: () => void) {
   const state: AgentActivity = {
     activeTools: new Map(),
     toolUses: 0,
@@ -162,23 +165,41 @@ function createActivityTracker(maxTurns?: number) {
     responseText: "",
     session: undefined,
   };
+  let lastFullTextLen = 0;
+  let previewLocked = false;
 
   const callbacks = {
     onToolActivity: (activity: { type: "start" | "end"; toolName: string }) => {
       if (activity.type === "start") {
-        state.activeTools.set(activity.toolName + "_" + Date.now(), activity.toolName);
+        state.activeTools.set(`${activity.toolName}_${++activityToolSeq}`, activity.toolName);
       } else {
         for (const [key, name] of state.activeTools) {
           if (name === activity.toolName) { state.activeTools.delete(key); break; }
         }
         state.toolUses++;
       }
+      onMeaningfulChange?.();
     },
     onTextDelta: (_delta: string, fullText: string) => {
-      state.responseText = fullText;
+      const len = fullText.length;
+      if (len < lastFullTextLen) {
+        previewLocked = false;
+      }
+      lastFullTextLen = len;
+      if (previewLocked) return;
+      const preview = truncateLine(fullText);
+      const changed = preview !== state.responseText;
+      state.responseText = preview;
+      if (preview.length > 0 && (preview.endsWith("…") || fullText.includes("\n", fullText.indexOf(preview[0])))) {
+        previewLocked = true;
+      }
+      if (changed) onMeaningfulChange?.();
     },
     onTurnEnd: (turnCount: number) => {
       state.turnCount = turnCount;
+      previewLocked = false;
+      lastFullTextLen = 0;
+      onMeaningfulChange?.();
     },
     onSessionCreated: (session: any) => {
       state.session = session;
@@ -458,18 +479,27 @@ export function formatInterruptedNotice(agents: readonly InterruptedAgent[]): st
  */
 async function stopParkedAgents(manager: AgentManager, entry: ParkedSubagents, write?: EntryWriter): Promise<void> {
   manager.setObservers({});
+  const byFile = new Map<string, Array<{ customType: string; data: unknown }>>();
   const put = (record: AgentRecord, pending: boolean): void => {
     const [type, data] = isTopLevelAgent(record)
       ? [RECORD_ENTRY_TYPE, recordEntryData(record, pending)]
       : [RESUME_ENTRY_TYPE, resumeEntryData(record)];
     if (!data) return;
-    if (!write?.(record.ownerSession, type, data)) appendToSessionFile(record.ownerSession, type, data);
+    if (write?.(record.ownerSession, type, data)) return;
+    if (!record.ownerSession) return;
+    let bucket = byFile.get(record.ownerSession);
+    if (!bucket) {
+      bucket = [];
+      byFile.set(record.ownerSession, bucket);
+    }
+    bucket.push({ customType: type, data });
   };
   for (const record of entry.completed.splice(0) as AgentRecord[]) put(record, isTopLevelAgent(record) && !record.resultConsumed);
   const interrupted = manager.listAllAgents().filter(r => r.status === "running" || r.status === "queued");
   manager.abortAll("session-end");
   await manager.awaitWorktreeCleanup(15_000);
   for (const record of interrupted) put(record, false);
+  for (const [file, entries] of byFile) appendEntriesToSessionFile(file, entries);
   await manager.dispose();
 }
 
@@ -481,9 +511,17 @@ async function stopParkedAgents(manager: AgentManager, entry: ParkedSubagents, w
  */
 function recordParkedAgentsAtExit(manager: AgentManager, entry: ParkedSubagents): void {
   manager.setObservers({});
+  const byFile = new Map<string, Array<{ customType: string; data: unknown }>>();
   const put = (record: AgentRecord, pending: boolean): void => {
     const data = isTopLevelAgent(record) ? recordEntryData(record, pending) : resumeEntryData(record);
-    if (data) appendToSessionFile(record.ownerSession, isTopLevelAgent(record) ? RECORD_ENTRY_TYPE : RESUME_ENTRY_TYPE, data);
+    if (!data || !record.ownerSession) return;
+    const customType = isTopLevelAgent(record) ? RECORD_ENTRY_TYPE : RESUME_ENTRY_TYPE;
+    let bucket = byFile.get(record.ownerSession);
+    if (!bucket) {
+      bucket = [];
+      byFile.set(record.ownerSession, bucket);
+    }
+    bucket.push({ customType, data });
   };
   for (const record of entry.completed.splice(0) as AgentRecord[]) put(record, isTopLevelAgent(record) && !record.resultConsumed);
   for (const record of manager.listAllAgents()) {
@@ -493,6 +531,7 @@ function recordParkedAgentsAtExit(manager: AgentManager, entry: ParkedSubagents)
     record.completedAt ??= Date.now();
     put(record, false);
   }
+  for (const [file, entries] of byFile) appendEntriesToSessionFile(file, entries);
 }
 
 /**
@@ -586,6 +625,7 @@ export default function (pi: ExtensionAPI) {
   // would create another manager and leak handlers. Nested orchestration is
   // injected as scoped custom tools by the existing manager instead.
   if (inChildSessionContext()) return;
+  (pi as { registerCapabilities?: (c: { messagesReadOnly: boolean }) => void }).registerCapabilities?.({ messagesReadOnly: true });
 
   // opensec-pi-subagents and opensec-pi-swarm (a fork of it) register the same
   // tool names, `subagents:*` RPC events and process-global manager registry,
@@ -687,14 +727,20 @@ export default function (pi: ExtensionAPI) {
   // user agreed to it (see isProjectCodeTrusted). The extension activates before
   // Pi has asked the user about trust, so startup goes by Pi's predicted decision
   // and session_start replaces it with the real one (`syncProjectTrust`).
-  let projectTrusted = isProjectCodeTrusted(predictProjectTrust(process.cwd()), process.cwd());
+  let projectTrusted = predictProjectCodeTrust(process.cwd());
 
   // Read directly rather than waiting for applyAndEmitLoaded below: this decides
   // the initial load, which happens hundreds of lines before settings are applied.
   let strictAgentFiles = loadSettings(process.cwd(), projectTrusted).strictAgentFiles === true;
 
   /** Reload agents from project/global custom agent dirs and merge with defaults (called on init and each Agent invocation). */
-  const reloadCustomAgents = (strict = false) => {
+  let customAgentsReloadedThisTick = false;
+  const reloadCustomAgents = (strict = false, coalesce = false) => {
+    if (!strict && coalesce) {
+      if (customAgentsReloadedThisTick) return;
+      customAgentsReloadedThisTick = true;
+      queueMicrotask(() => { customAgentsReloadedThisTick = false; });
+    }
     const userAgents = loadCustomAgents(process.cwd(), strict, { project: projectTrusted });
     registerAgents(userAgents);
   };
@@ -805,6 +851,7 @@ export default function (pi: ExtensionAPI) {
   const QUEUE_WAIT_POLL_MS = Math.floor(NOTIFICATION_HOLD_MS / 4);
 
   function sendIndividualNudge(record: AgentRecord) {
+    const activity = agentActivity.get(record.id);
     agentActivity.delete(record.id);
     widget.markFinished(record.id);
     fleet.onAgentFinished(record.id);
@@ -814,7 +861,7 @@ export default function (pi: ExtensionAPI) {
       const footer = record.outputFile ? `\nFull transcript available at: ${record.outputFile}` : '';
       const message = {
         content: formatTaskNotification(record, 500, showCost) + footer,
-        details: buildNotificationDetails(record, 500, agentActivity.get(record.id)),
+        details: buildNotificationDetails(record, 500, activity),
       };
       outbox.add({ ids: [record.id], build: () => message });
     } catch { /* ignore stale completion side-effect errors */ }
@@ -824,13 +871,12 @@ export default function (pi: ExtensionAPI) {
   // ---- Group join manager (`group` join mode only) ----
   const groupJoin = new GroupJoinManager(
     (records, partial) => {
-      for (const r of records) { agentActivity.delete(r.id); widget.markFinished(r.id); fleet.onAgentFinished(r.id); }
-
       const members = records.filter(r => !r.resultConsumed).flatMap(r => {
         try {
           return [{ id: r.id, text: formatTaskNotification(r, 300, showCost), details: buildNotificationDetails(r, 300, agentActivity.get(r.id)) }];
         } catch { return []; /* as in sendIndividualNudge */ }
       });
+      for (const r of records) { agentActivity.delete(r.id); widget.markFinished(r.id); fleet.onAgentFinished(r.id); }
       if (members.length > 0) {
         outbox.add({
           ids: members.map(m => m.id),
@@ -1003,7 +1049,7 @@ export default function (pi: ExtensionAPI) {
 
     // A `group` spawn whose turn has not ended yet: its group is registered at
     // that turn's end, which picks this completion up retroactively.
-    if (turnGroupSpawns.includes(record.id)) {
+    if (turnGroupSpawns.has(record.id)) {
       widget.update();
       return;
     }
@@ -1011,10 +1057,10 @@ export default function (pi: ExtensionAPI) {
     const result = groupJoin.onAgentComplete(record);
     if (result === 'pass') {
       sendIndividualNudge(record);
+      return;
     }
-    // 'held' → do nothing, group will fire later
-    // 'delivered' → group callback already fired
-    widget.update();
+    // 'held' → refresh widget; 'delivered' → group callback already updated it
+    if (result === 'held') widget.update();
   }
 
   function onAgentStart(record: AgentRecord): void {
@@ -1231,11 +1277,17 @@ export default function (pi: ExtensionAPI) {
     manager.setVisibleOwner(currentSession);
     syncProjectTrust(ctx);
     noticeSkippedProjectAgents(ctx);
-    void tidyAgentWorktrees(ctx);
+    const tidyTimer = setTimeout(() => {
+      if (!disposed && currentCtx === ctx) void tidyAgentWorktrees(ctx);
+    }, 0);
+    tidyTimer.unref?.();
     if (ctx.hasUI) {
-      widget.setUICtx(ctx.ui);
-      fleet.setUICtx(ctx.ui as any);
-      watchHandoffKey(ctx.ui);
+      const rpc = (ctx as { mode?: string }).mode === "rpc";
+      widget.setUICtx(ctx.ui, { statusOnly: rpc });
+      if (!rpc) {
+        fleet.setUICtx(ctx.ui as any);
+        watchHandoffKey(ctx.ui);
+      }
     }
     manager.clearCompleted(true);
     // Agents of this session from before a restart, `/resume`, `/fork` or
@@ -1245,13 +1297,13 @@ export default function (pi: ExtensionAPI) {
     manager.restoreTombstones(resumeStatesFromEntries(branch));
     // Results of this session's agents that finished while another session
     // was open, recorded here for delivery now.
-    deliverPendingResults(branch);
+    const pendingResults = deliverPendingResults(branch);
     // Agents the last end of this session interrupted, named once to the next
     // run so it resumes them rather than starting fresh ones. Not those whose
     // result is about to be delivered, nor any running again (a /reload).
-    const pendingIds = new Set(pendingResultsFromEntries(branch).map((r) => r.id));
+    const pendingIds = pendingResults.length > 0 ? new Set(pendingResults.map((r) => r.id)) : undefined;
     interruptedNotice = interruptedAgentsFromEntries(branch).filter((a) => {
-      if (pendingIds.has(a.id)) return false;
+      if (pendingIds?.has(a.id)) return false;
       const live = manager.getRecord(a.id);
       return !(live && (live.status === "running" || live.status === "queued" || manager.isRunActive(a.id)));
     });
@@ -1284,6 +1336,7 @@ export default function (pi: ExtensionAPI) {
             if (manager.isRunActive(record.id)) return false;
             record.resultConsumed = true;
             outbox.cancel(record.id);
+            groupJoin.remove(record.id);
             return true;
           },
         },
@@ -1629,14 +1682,14 @@ export default function (pi: ExtensionAPI) {
    * as for any background completion. Marked delivered at once, so a second
    * start does not repeat it.
    */
-  function deliverPendingResults(branch: readonly unknown[]): void {
+  function deliverPendingResults(branch: readonly unknown[]): ReturnType<typeof pendingResultsFromEntries> {
     const pending = pendingResultsFromEntries(branch);
-    if (pending.length === 0) return;
+    if (pending.length === 0) return pending;
     const ids = pending.map(r => r.id);
     try {
       pi.appendEntry(DELIVERED_ENTRY_TYPE, { ids });
     } catch {
-      return;
+      return pending;
     }
     // The record still in memory carries more (context, compactions) than its entry.
     const records = pending.map(entry => {
@@ -1681,6 +1734,7 @@ export default function (pi: ExtensionAPI) {
       });
     }
     widget.update();
+    return pending;
   }
 
   // On shutdown: on a session switch, background agents keep running (parked
@@ -1773,7 +1827,7 @@ export default function (pi: ExtensionAPI) {
     // Neither may fire into a torn-down instance (or hold `pi -p` open).
     outbox.dispose();
     groupJoin.dispose();
-    turnGroupSpawns = [];
+    turnGroupSpawns.clear();
     fleet.dispose();
     unsubHandoffKey?.();
     unsubHandoffKey = undefined;
@@ -1989,6 +2043,7 @@ export default function (pi: ExtensionAPI) {
   // State lives in agent-types.ts (isDefaultsDisabled) because registerAgents
   // needs it; this wrapper just re-registers after flipping it.
   function setDisableDefaultAgents(b: boolean): void {
+    if (b === isDefaultsDisabled()) return;
     setDefaultsDisabled(b);
     reloadCustomAgents(); // re-register with new setting
   }
@@ -2006,31 +2061,41 @@ export default function (pi: ExtensionAPI) {
   // the batch boundary: every `Agent` call of the batch has returned by then,
   // so a spawn whose startup failed has already thrown and was never recorded,
   // and a slow worktree copy cannot split the batch.
-  let turnGroupSpawns: string[] = [];
+  const turnGroupSpawns = new Set<string>();
   let turnGroupCounter = 0;
 
   /** Record a `group`-mode spawn made inside a parent turn. */
   function joinTurnGroup(id: string, joinMode: JoinMode | undefined) {
     // Outside a parent turn (an `@handle` mention) no turn end is coming, and a
     // group of one is delivered exactly like a single completion.
-    if (joinMode === 'group' && parentTurnActive()) turnGroupSpawns.push(id);
+    if (joinMode === 'group' && parentTurnActive()) turnGroupSpawns.add(id);
   }
 
   /** Register the ending turn's `group` spawns, two or more, as one group. */
   function registerTurnGroup() {
-    const ids = turnGroupSpawns;
-    turnGroupSpawns = [];
+    if (turnGroupSpawns.size === 0) return;
+    const ids = [...turnGroupSpawns];
+    turnGroupSpawns.clear();
     // One spawn is no group: it reports like any single completion.
     if (ids.length < 2) {
       const record = ids.length === 1 ? manager.getRecord(ids[0]) : undefined;
       if (record?.completedAt != null && !record.resultConsumed) sendIndividualNudge(record);
       return;
     }
+    const activeIds = ids.filter((id) => {
+      const r = manager.getRecord(id);
+      return r !== undefined && !r.resultConsumed;
+    });
+    if (activeIds.length < 2) {
+      const record = activeIds.length === 1 ? manager.getRecord(activeIds[0]) : undefined;
+      if (record?.completedAt != null && !record.resultConsumed) sendIndividualNudge(record);
+      return;
+    }
     const groupId = `turn-${++turnGroupCounter}`;
-    groupJoin.registerGroup(groupId, ids);
+    groupJoin.registerGroup(groupId, activeIds);
     // Members that finished before their turn ended had their completion
     // deferred (see the manager's onComplete); feed them in now.
-    for (const id of ids) {
+    for (const id of activeIds) {
       const record = manager.getRecord(id);
       if (!record) continue;
       record.groupId = groupId;
@@ -2225,11 +2290,43 @@ export default function (pi: ExtensionAPI) {
     outbox.onTurnEnd(event.message.role === "assistant" ? event.message.stopReason : undefined);
   });
 
+  const isRpcCtx = (ctx: ExtensionContext): boolean => (ctx as { mode?: string }).mode === "rpc";
+  const isTuiCtx = (ctx: ExtensionContext): boolean =>
+    Boolean(ctx.ui) && (ctx.hasUI !== false || (ctx as { mode?: string }).mode === "tui");
+
+  // Shared foreground-spinner multiplexer: dynamically retunes between 80 ms
+  // (<= 5 foreground agents) and 240 ms (> 5 foreground agents) as agents enter
+  // and leave, syncing spinner ticks into one RefreshTicker slot.
+  const fgSpinnerOwner = {};
+  const fgSpinnerCallbacks = new Set<() => void>();
+  const syncFgSpinnerTicker = (): void => {
+    if (fgSpinnerCallbacks.size === 0) {
+      refreshTicker.delete(fgSpinnerOwner);
+      return;
+    }
+    const period = fgSpinnerCallbacks.size > 5 ? 240 : 80;
+    refreshTicker.set(fgSpinnerOwner, period, () => {
+      for (const cb of [...fgSpinnerCallbacks]) cb();
+    });
+  };
+  const addFgSpinner = (cb: () => void): void => {
+    fgSpinnerCallbacks.add(cb);
+    syncFgSpinnerTicker();
+  };
+  const removeFgSpinner = (cb: () => void): void => {
+    if (fgSpinnerCallbacks.delete(cb)) syncFgSpinnerTicker();
+  };
+
   // Grab UI context from first tool execution + clear lingering widget on new turn
-  pi.on("tool_execution_start", async (_event, ctx) => {
-    widget.setUICtx(ctx.ui as UICtx);
-    fleet.setUICtx(ctx.ui as unknown as FleetUICtx);
-    watchHandoffKey(ctx.ui);
+  pi.on("tool_execution_start", (_event, ctx) => {
+    if (isTuiCtx(ctx)) {
+      const rpc = isRpcCtx(ctx);
+      widget.setUICtx(ctx.ui as UICtx, { statusOnly: rpc });
+      if (!rpc) {
+        fleet.setUICtx(ctx.ui as unknown as FleetUICtx);
+        watchHandoffKey(ctx.ui);
+      }
+    }
     widget.onTurnStart();
   });
 
@@ -2432,10 +2529,11 @@ export default function (pi: ExtensionAPI) {
     ? `\n- isolation: "worktree" gives the agent its own git worktree (removed on completion); changes land on a branch named in the result.`
     : "";
 
-  // Compact Agent tool description (#91, `toolDescriptionMode: "compact"`) —
-  // the same load-bearing facts as the full version at ~75% fewer tokens, for
-  // small/local models. Per-option details live in the param descriptions.
-  const compactAgentToolDescription = `Launch an autonomous agent for complex, multi-step tasks. Agent types:
+  // Compute typeListText at most once across Agent + SubagentWorkflow tool descriptions.
+  let cachedTypeListText: string | undefined;
+  const getTypeListText = (): string => (cachedTypeListText ??= buildTypeListText());
+
+  const buildCompactAgentToolDescription = (): string => `Launch an autonomous agent for complex, multi-step tasks. Agent types:
 ${buildCompactTypeListText()}
 
 Custom agents: .pi/agents/<name>.md (project) or ${getAgentDir()}/agents/<name>.md (global).
@@ -2447,10 +2545,10 @@ Notes:
 - The result is not shown to the user — summarize it for them. Verify an agent's claimed code changes before reporting work done.
 - resume continues a previous agent by ID; steer_subagent messages a running one.${isolationCompactGuideline}`;
 
-  const fullAgentToolDescription = `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
+  const buildFullAgentToolDescription = (): string => `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
 
 Available agent types and the tools they have access to:
-${buildTypeListText()}
+${getTypeListText()}
 
 Custom agents can be defined in .pi/agents/<name>.md (project) or ${getAgentDir()}/agents/<name>.md (global) — they are picked up automatically. Project-level agents override global ones. Creating a .md file with the same name as a default agent overrides it.
 
@@ -2494,7 +2592,7 @@ Terse command-style prompts produce shallow, generic work.
   // is customizable — the parameter schema stays code-owned.
   const renderToolDescriptionTemplate = (template: string): string => {
     const vars: Record<string, () => string> = {
-      typeList: buildTypeListText,
+      typeList: getTypeListText,
       compactTypeList: buildCompactTypeListText,
       agentDir: getAgentDir,
       isolationGuideline: () => isolationGuideline,
@@ -2528,13 +2626,13 @@ Terse command-style prompts produce shallow, generic work.
 
   const agentToolDescription = (() => {
     const mode = getToolDescriptionMode();
-    if (mode === "compact") return compactAgentToolDescription;
+    if (mode === "compact") return buildCompactAgentToolDescription();
     if (mode === "custom") {
       const custom = loadCustomToolDescription();
       if (custom) return custom;
       console.warn('[pi-subagents] toolDescriptionMode is "custom" but no agent-tool-description.md found — using "full"');
     }
-    return fullAgentToolDescription;
+    return buildFullAgentToolDescription();
   })();
 
   // Held rather than registered inline: the mention clone reuses this exact
@@ -2620,7 +2718,12 @@ Terse command-style prompts produce shallow, generic work.
         restoreBackground: rowBackground,
         bold: true,
       });
-      return new Text(rowBackground + "▸ " + name + (desc ? "  " + theme.fg("muted", desc) : ""), 0, 0);
+      const nextText = rowBackground + "▸ " + name + (desc ? "  " + theme.fg("muted", desc) : "");
+      if (context.lastComponent instanceof Text) {
+        context.lastComponent.setText(nextText);
+        return context.lastComponent;
+      }
+      return new Text(nextText, 0, 0);
     },
 
     renderResult(result, { expanded, isPartial }, theme, renderContext) {
@@ -2683,11 +2786,13 @@ Terse command-style prompts produce shallow, generic work.
         if (expanded) {
           const resultText = result.content[0]?.type === "text" ? result.content[0].text : "";
           if (resultText) {
-            const lines = resultText.split("\n").slice(0, 50);
-            for (const l of lines) {
-              line += "\n" + theme.fg("dim", `  ${l}`);
+            const split = resultText.split("\n", 51);
+            const hasMore = split.length > 50;
+            const limit = hasMore ? 50 : split.length;
+            for (let i = 0; i < limit; i++) {
+              line += "\n" + theme.fg("dim", `  ${split[i]}`);
             }
-            if (resultText.split("\n").length > 50) {
+            if (hasMore) {
               line += "\n" + theme.fg("muted", "  ... (use get_subagent_result with verbose for full output)");
             }
           }
@@ -2728,11 +2833,11 @@ Terse command-style prompts produce shallow, generic work.
     // ---- Execute ----
 
     execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-      // Ensure we have UI context for widget rendering
-      widget.setUICtx(ctx.ui as UICtx);
+      // Ensure we have UI context for widget rendering (skip RPC/print modes)
+      if (isTuiCtx(ctx)) widget.setUICtx(ctx.ui as UICtx, { statusOnly: isRpcCtx(ctx) });
 
       // Reload custom agents so new project/global .md files are picked up without restart
-      reloadCustomAgents();
+      reloadCustomAgents(false, true);
 
       const rawType = params.subagent_type as SubagentType;
       // Single decision point for dispatch (#183): unknown, disabled and
@@ -3178,20 +3283,31 @@ Terse command-style prompts produce shallow, generic work.
       // always when the limit is unset.
       let queuedAhead: number | undefined;
 
+      let cachedBaseInvocation: unknown = Symbol();
+      let cachedBase: ReturnType<typeof detailBaseFor> | undefined;
+      let lastStreamUpdateAt = 0;
+      let leadingQueued = false;
+
       const streamUpdate = () => {
-        if (backgrounded) return;
+        if (backgrounded || !onUpdate) return;
+        lastStreamUpdateAt = Date.now();
         // Spend from the record, everything else from the live tracker. `fgId`
         // is set in onSessionCreated below, which fires before the first
         // assistant message — so nothing is spent while this reads zero.
         const fgRecord = fgId ? manager.getRecord(fgId) : undefined;
+        const inv = fgRecord?.invocation;
+        if (cachedBase === undefined || inv !== cachedBaseInvocation) {
+          cachedBase = detailBaseFor(fgRecord);
+          cachedBaseInvocation = inv;
+        }
         const details: AgentDetails = {
-          ...detailBaseFor(fgRecord),
+          ...cachedBase,
           toolUses: fgState.toolUses,
           tokens: fgRecord ? formatLifetimeTokens(fgRecord) : "",
           cost: fgRecord ? getLifetimeCost(fgRecord.lifetimeUsage) : 0,
           turnCount: fgState.turnCount,
           maxTurns: fgState.maxTurns,
-          durationMs: Date.now() - startedAt,
+          durationMs: lastStreamUpdateAt - startedAt,
           // Deliberately still "running" while queued: the renderer routes any
           // status it doesn't know to raw text (see the catch-all below), which
           // would drop the spinner and read as hung. Only the activity line
@@ -3206,15 +3322,26 @@ Terse command-style prompts produce shallow, generic work.
           // pending (a Map iterates in insertion order). The key takes them all.
           backgroundHint: handoffId !== undefined && foregroundHandoffs.keys().next().value === handoffId,
         };
-        onUpdate?.({
+        onUpdate({
           content: [{ type: "text", text: `${fgState.toolUses} tool uses...` }],
           details: details as any,
         });
       };
 
-      // No per-event push: the spinner frame below sends the latest state, so
-      // a token-rate stream costs one update per frame, not one per token.
-      const { state: fgState, callbacks: fgCallbacks } = createActivityTracker(effectiveMaxTurns);
+      const scheduleLeadingUpdate = () => {
+        if (backgrounded || !onUpdate || leadingQueued) return;
+        const minGap = fgSpinnerCallbacks.size > 5 ? 240 : 80;
+        if (Date.now() - lastStreamUpdateAt < minGap) return;
+        leadingQueued = true;
+        queueMicrotask(() => {
+          leadingQueued = false;
+          if (!backgrounded) streamUpdate();
+        });
+      };
+
+      // Coalesced per-frame progress with microtask leading-edge delivery on first preview/tool transitions:
+      // zero synchronous updates per token burst, <1ms latency on meaningful transitions.
+      const { state: fgState, callbacks: fgCallbacks } = createActivityTracker(effectiveMaxTurns, scheduleLeadingUpdate);
 
       // Wire session creation: register in widget + stream to output file.
       // The output file path is set synchronously after spawn (below),
@@ -3229,14 +3356,26 @@ Terse command-style prompts produce shallow, generic work.
           queuedAhead = undefined;
           streamUpdate();
         }
-        for (const a of manager.listAgents()) {
-          if (a.session === session) {
-            fgId = a.id;
-            agentActivity.set(a.id, fgState);
-            widget.ensureTimer();
+        if (handoffId) {
+          const rec = manager.getRecord(handoffId);
+          if (rec && rec.session === session) {
+            fgId = rec.id;
+            agentActivity.set(rec.id, fgState);
+            if (getWidgetMode() === "all") widget.ensureTimer();
             fleet.ensureTimer();
             fleet.update();
-            break;
+          }
+        }
+        if (!fgId) {
+          for (const a of manager.listAgentsReadonly()) {
+            if (a.session === session) {
+              fgId = a.id;
+              agentActivity.set(a.id, fgState);
+              if (getWidgetMode() === "all") widget.ensureTimer();
+              fleet.ensureTimer();
+              fleet.update();
+              break;
+            }
           }
         }
         // Stream conversation to output file (foreground agent logging)
@@ -3248,13 +3387,13 @@ Terse command-style prompts produce shallow, generic work.
         }
       };
 
-      // Animate spinner at ~80ms (smooth rotation through 10 braille frames),
-      // on the clock the widget and fleet list share, so their redraws coincide.
-      const spinnerOwner = {};
-      refreshTicker.set(spinnerOwner, 80, () => {
+      // Animate spinner at ~80ms (or 240ms when >5 foreground subagents run concurrently),
+      // dynamically retuned via the shared foreground spinner multiplexer.
+      const spinnerTick = () => {
         spinnerFrame++;
         streamUpdate();
-      });
+      };
+      if (onUpdate && (ctx as { mode?: string }).mode !== "rpc") addFgSpinner(spinnerTick);
 
       streamUpdate();
 
@@ -3311,13 +3450,13 @@ Terse command-style prompts produce shallow, generic work.
         // Runs on both paths, so a startup throw — which now propagates, see
         // the background spawn above (#179) — no longer leaves the spinner
         // ticking or a finished agent on the widget.
-        refreshTicker.delete(spinnerOwner);
+        if (onUpdate) removeFgSpinner(spinnerTick);
         if (handoffId !== undefined) foregroundHandoffs.delete(handoffId);
         // A handed-off run is still working: its row stays, and the
         // background settle in `onComplete` tears it down when it really ends.
         if (fgId && !backgrounded) {
           agentActivity.delete(fgId);
-          widget.markFinished(fgId);
+          if (getWidgetMode() === "all") widget.markFinished(fgId);
           fleet.onAgentFinished(fgId);
         }
       }
@@ -3423,20 +3562,26 @@ Terse command-style prompts produce shallow, generic work.
    * the progress log rather than on the record, so they are derived per call
    * the same way the card derives them.
    */
-  function fleetWorkflows(): FleetWorkflow[] {
+  const EMPTY_FLEET_WORKFLOWS: readonly FleetWorkflow[] = [];
+  function fleetWorkflows(): readonly FleetWorkflow[] {
+    if (workflowTasks.size === 0) return EMPTY_FLEET_WORKFLOWS;
     // Cached counters only, no derivation: the fleet list calls this on a
     // 200ms tick and reads the roster several times per update, so walking a
     // run's progress log here would put O(log) work in the render loop.
-    return [...workflowTasks.values()].map(task => ({
-      id: task.id,
-      name: task.meta?.name ?? task.workflowName ?? task.id,
-      status: task.status,
-      doneCount: task.doneCount,
-      totalCount: task.agentCount,
-      startedAt: task.startTime,
-      ...(task.endTime !== undefined ? { completedAt: task.endTime } : {}),
-      tokens: task.totalTokens,
-    }));
+    const out: FleetWorkflow[] = [];
+    for (const task of workflowTasks.values()) {
+      out.push({
+        id: task.id,
+        name: task.meta?.name ?? task.workflowName ?? task.id,
+        status: task.status,
+        doneCount: task.doneCount,
+        totalCount: task.agentCount,
+        startedAt: task.startTime,
+        ...(task.endTime !== undefined ? { completedAt: task.endTime } : {}),
+        tokens: task.totalTokens,
+      });
+    }
+    return out;
   }
 
   /**
@@ -3504,11 +3649,9 @@ Terse command-style prompts produce shallow, generic work.
     outbox.add({ ids: [task.id], build: () => message });
   }
 
-  // Defined unconditionally, registered only when the feature is on — the same
-  // shape the Agent tool uses. Keeping the definition out of the `if` means the
-  // switch changes exactly one thing: whether pi is ever told about the tool.
-  const workflowTool = defineTool({
-    name: SUBAGENT_TOOL_NAMES.WORKFLOW,
+  const workflowTool = isWorkflowsEnabled()
+    ? defineTool({
+        name: SUBAGENT_TOOL_NAMES.WORKFLOW,
     label: "SubagentWorkflow",
     description: renderToolDescriptionTemplate(workflowToolDescription(isModelOverrideAllowed())),
     promptSnippet: "Run a deterministic script that orchestrates many subagents",
@@ -3564,11 +3707,12 @@ Terse command-style prompts produce shallow, generic work.
       // Parse `meta` only once the arguments stop streaming (or on a replayed
       // call, which arrives with its result): every delta is a new prefix.
       const parse = !context || context.argsComplete || context.executionStarted || !context.isPartial;
-      return new Text(
-        `${theme.fg("toolTitle", "▸ ")}${theme.bold(theme.fg("toolTitle", "SubagentWorkflow"))}  ${theme.fg("muted", workflowCallName(args, { parse }))}`,
-        0,
-        0,
-      );
+      const nextText = `${theme.fg("toolTitle", "▸ ")}${theme.bold(theme.fg("toolTitle", "SubagentWorkflow"))}  ${theme.fg("muted", workflowCallName(args, { parse }))}`;
+      if (context?.lastComponent instanceof Text) {
+        context.lastComponent.setText(nextText);
+        return context.lastComponent;
+      }
+      return new Text(nextText, 0, 0);
     },
 
     renderResult(result, _options, theme, renderContext) {
@@ -3698,9 +3842,10 @@ Terse command-style prompts produce shallow, generic work.
         details: { taskId: runId },
       };
     },
-  });
+  })
+    : undefined;
 
-  if (isWorkflowsEnabled()) pi.registerTool(workflowTool);
+  if (workflowTool) pi.registerTool(workflowTool);
 
   /**
    * Act on {@link decideWorkflowCollision} — the half that needs the host.
@@ -3736,7 +3881,7 @@ Terse command-style prompts produce shallow, generic work.
     };
 
     try {
-      if (!isWorkflowsEnabled()) return;
+      if (!isWorkflowsEnabled() || !workflowTool) return;
 
       const verdict = decideWorkflowCollision({
         tools: pi.getAllTools(),
@@ -3991,6 +4136,7 @@ Terse command-style prompts produce shallow, generic work.
       if (!active) {
         record.resultConsumed = true;
         outbox.cancel(record.id);
+        groupJoin.remove(record.id);
       }
 
       // Verbose: include full conversation

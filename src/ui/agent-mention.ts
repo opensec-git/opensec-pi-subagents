@@ -131,7 +131,7 @@ export function createMentionProvider(
     triggerCharacters: ["@"],
 
     async getSuggestions(lines, cursorLine, cursorCol, options): Promise<AutocompleteSuggestions | null> {
-      const mine = isEnabled() ? mentionItems(roster(), lines[cursorLine] ?? "", cursorCol) : null;
+      const mine = isEnabled() ? mentionItems(roster, lines[cursorLine] ?? "", cursorCol) : null;
       // Asked unconditionally: pi owns `@` and must keep answering for it even
       // when a handle matches too. That is the same work vanilla pi does on any
       // `@` keystroke — a capped `fd` search, or nothing at all when the host
@@ -179,13 +179,13 @@ export function createMentionProvider(
 }
 
 /** Suggestions for the `@…` token under the cursor, or null when it names no agent. */
-function mentionItems(roster: MentionTarget[], line: string, cursorCol: number): AutocompleteSuggestions | null {
+function mentionItems(getRoster: () => MentionTarget[], line: string, cursorCol: number): AutocompleteSuggestions | null {
   const match = MENTION_TRIGGER.exec(line.slice(0, cursorCol));
   if (!match) return null;
 
   const typed = match[2].toLowerCase();
   const items: AutocompleteItem[] = [];
-  for (const target of roster) {
+  for (const target of getRoster()) {
     if (!target.handle.toLowerCase().startsWith(typed)) continue;
     items.push({ value: `@${target.handle}`, label: `@${target.handle}`, description: describeTarget(target) });
   }

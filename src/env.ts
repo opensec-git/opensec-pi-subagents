@@ -2,6 +2,8 @@
  * env.ts — Detect environment info (git, platform) for subagent system prompts.
  */
 
+import { readFile, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { commandExec } from "./exec-tree.js";
 import type { EnvInfo } from "./types.js";
@@ -29,7 +31,60 @@ export function detectEnv(pi: ExtensionAPI, cwd: string): Promise<EnvInfo> {
   return env;
 }
 
+const DETACHED_SHA_RE = /^[0-9a-f]{40,64}$/i;
+
+/**
+ * Fast async pure-FS git detection for real directories: walks up from `cwd`
+ * looking for `.git` (plain directory or worktree/submodule `gitdir:` file)
+ * and reads `<gitdir>/HEAD` directly without spawning two `git` subprocesses.
+ * Returns `undefined` if `cwd` does not exist on disk or `.git/HEAD` is
+ * unusual (bare repo, reftable, unreadable), letting the caller fall back to `git`.
+ */
+async function detectEnvFast(cwd: string): Promise<EnvInfo | undefined> {
+  try {
+    await stat(cwd);
+  } catch {
+    return undefined;
+  }
+  let dir = resolve(cwd);
+  while (true) {
+    const dotGit = join(dir, ".git");
+    try {
+      const st = await stat(dotGit);
+      let gitDir: string | undefined;
+      if (st.isDirectory()) {
+        gitDir = dotGit;
+      } else if (st.isFile()) {
+        const line = (await readFile(dotGit, "utf-8")).trim();
+        if (line.startsWith("gitdir:")) {
+          const raw = line.slice("gitdir:".length).trim();
+          gitDir = isAbsolute(raw) ? raw : resolve(dir, raw);
+        }
+      }
+      if (!gitDir) return undefined;
+      const head = (await readFile(join(gitDir, "HEAD"), "utf-8")).trim();
+      if (head.startsWith("ref: refs/heads/")) {
+        return { isGitRepo: true, branch: head.slice("ref: refs/heads/".length), platform: process.platform };
+      }
+      if (DETACHED_SHA_RE.test(head)) {
+        return { isGitRepo: true, branch: "", platform: process.platform };
+      }
+      return undefined;
+    } catch {
+      // No .git at this level; walk up.
+    }
+    const parent = dirname(dir);
+    if (parent === dir) {
+      return { isGitRepo: false, branch: "", platform: process.platform };
+    }
+    dir = parent;
+  }
+}
+
 async function detectEnvUncached(pi: ExtensionAPI, cwd: string): Promise<EnvInfo> {
+  const fast = await detectEnvFast(cwd);
+  if (fast !== undefined) return fast;
+
   let isGitRepo = false;
   let branch = "";
 

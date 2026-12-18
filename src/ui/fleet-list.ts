@@ -96,6 +96,10 @@ export function formatFleetTokens(count: number): string {
 function rightAlign(left: string, right: string, width: number): string {
   const rightW = visibleWidth(right);
   const maxLeft = Math.max(0, width - rightW - 1);
+  const leftW = visibleWidth(left);
+  if (leftW <= maxLeft && leftW + 1 + rightW <= width) {
+    return left + " ".repeat(width - leftW - rightW) + right;
+  }
   const leftClamped = truncateToWidth(left, maxLeft);
   const gap = Math.max(1, width - visibleWidth(leftClamped) - rightW);
   return truncateToWidth(leftClamped + " ".repeat(gap) + right, width);
@@ -209,16 +213,32 @@ export class FleetList {
   }
 
   /** Re-register/refresh the below-editor widget; clears it when nothing remains. */
+  private barRevision = 0;
+  private barFrameCache: {
+    width: number;
+    theme: Theme;
+    revision: number;
+    secondBucket: number;
+    active: boolean;
+    selectedIndex: number;
+    lines: string[];
+  } | undefined;
+
+  private lastUpdateRoster: { revision: number; roster: FleetEntry[] } | undefined;
+
   update(): void {
+    this.barRevision++;
     if (!this.ui) return;
     // A run with no agents of its own left in the list is still worth a row —
     // it is the thing the user opens to see what its children did. Read off the
     // roster for the same reason activation does: two counts of "is there
     // anything here" drifted apart once before.
-    const roster = this.roster();
+    const now = Date.now();
+    const roster = this.roster(now);
     const hasRows = this.enabled && roster.length > 1;
 
     if (!hasRows) {
+      this.lastUpdateRoster = undefined;
       if (this.widgetRegistered) {
         this.ui.setWidget(FLEET_KEY, undefined);
         this.widgetRegistered = false;
@@ -230,46 +250,55 @@ export class FleetList {
       return;
     }
 
-    this.clampSelection();
+    this.lastUpdateRoster = { revision: this.barRevision, roster };
+    this.clampSelection(roster);
     // Tick only while a row's clock runs or a finished row still has to drop
     // out. The agent an open overlay keeps in the list is static once it has
     // finished, and ticking for it redrew the overlay every 200 ms forever.
-    if (roster.some(entry => this.isLive(entry))) this.ensureTimer();
+    if (roster.some(entry => this.isLive(entry, now))) this.ensureTimer();
     else this.ticker.delete(this);
 
     if (!this.widgetRegistered) {
       this.ui.setWidget(FLEET_KEY, (tui, theme) => {
         this.tui = tui;
+        this.barFrameCache = undefined;
         return {
           render: (w: number) => this.renderBar(w, theme),
-          invalidate: () => { this.widgetRegistered = false; this.tui = undefined; },
+          invalidate: () => { this.widgetRegistered = false; this.tui = undefined; this.barFrameCache = undefined; },
         };
       }, { placement: "belowEditor" });
       this.widgetRegistered = true;
-    } else {
+    } else if (!this.viewerClose && !this.viewingWorkflowId) {
       this.tui?.requestRender();
     }
   }
 
   // ---- Roster ----
 
-  /**
-   * Agents shown in the list, ordered earliest-launched first so the ones you
-   * started sooner sit at the top. Every row is openable (has a session), so Enter
-   * never dead-ends. Included: running/queued, plus the agent currently being
-   * viewed, plus recently-finished ones (they linger briefly before dropping out).
-   * Pending agents with no session yet are hidden until they start.
-   * (`listAgents()` is newest-first, so we re-sort.)
-   */
-  private agentRecords(): AgentRecord[] {
-    const now = Date.now();
-    return this.manager.listAgents()
-      .filter(a => isTopLevelAgent(a) && a.session && (
-        a.status === "running" || a.status === "queued"
-        || a.id === this.viewingAgentId
-        || (a.completedAt != null && now - a.completedAt < FINISHED_LINGER_MS)
-      ))
-      .sort((a, b) => a.startedAt - b.startedAt);
+  private agentRecords(now = Date.now()): AgentRecord[] {
+    const list = (this.manager as { listAgentsReadonly?: () => readonly AgentRecord[] }).listAgentsReadonly?.() ?? this.manager.listAgents();
+    const out: AgentRecord[] = [];
+    let ordered = true;
+    let prevStart = -Infinity;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (
+        isTopLevelAgent(a)
+        && a.session
+        && (
+          a.status === "running"
+          || a.status === "queued"
+          || a.id === this.viewingAgentId
+          || (a.completedAt != null && now - a.completedAt < FINISHED_LINGER_MS)
+        )
+      ) {
+        if (a.startedAt < prevStart) ordered = false;
+        prevStart = a.startedAt;
+        out.push(a);
+      }
+    }
+    if (!ordered) out.sort((a, b) => a.startedAt - b.startedAt);
+    return out;
   }
 
   /**
@@ -289,16 +318,23 @@ export class FleetList {
   }
 
   /** Live runs, plus recently settled ones — the same linger the agents get. */
-  private workflows(): FleetWorkflow[] {
+  private workflows(now = Date.now()): FleetWorkflow[] {
     if (!this.workflowSource) return [];
-    const now = Date.now();
-    return [...this.workflowSource()]
-      .filter(run =>
+    const src = this.workflowSource();
+    if (src.length === 0) return [];
+    const out: FleetWorkflow[] = [];
+    for (let i = 0; i < src.length; i++) {
+      const run = src[i];
+      if (
         run.status === "running"
         || run.status === "paused"
         || (run.completedAt != null && now - run.completedAt < FINISHED_LINGER_MS)
-      )
-      .sort((a, b) => a.startedAt - b.startedAt);
+      ) {
+        out.push(run);
+      }
+    }
+    if (out.length > 1) out.sort((a, b) => a.startedAt - b.startedAt);
+    return out;
   }
 
   /**
@@ -306,17 +342,17 @@ export class FleetList {
    * most of the agents under it, so listing the container first is what makes
    * the list read as a hierarchy rather than a shuffle.
    */
-  private roster(): FleetEntry[] {
-    return [
-      { kind: "main" },
-      ...this.workflows().map(workflow => ({ kind: "workflow" as const, workflow })),
-      ...this.agentRecords().map(record => ({ kind: "agent" as const, record })),
-    ];
+  private roster(now = Date.now()): FleetEntry[] {
+    const entries: FleetEntry[] = [{ kind: "main" }];
+    const wfs = this.workflows(now);
+    for (let i = 0; i < wfs.length; i++) entries.push({ kind: "workflow", workflow: wfs[i] });
+    const agents = this.agentRecords(now);
+    for (let i = 0; i < agents.length; i++) entries.push({ kind: "agent", record: agents[i] });
+    return entries;
   }
 
   /** Whether a row changes with time: a running clock, or a linger that has not expired yet. */
-  private isLive(entry: FleetEntry): boolean {
-    const now = Date.now();
+  private isLive(entry: FleetEntry, now = Date.now()): boolean {
     if (entry.kind === "agent") {
       const r = entry.record;
       return r.status === "running" || r.status === "queued" || (r.completedAt != null && now - r.completedAt < FINISHED_LINGER_MS);
@@ -328,8 +364,8 @@ export class FleetList {
     return false;
   }
 
-  private clampSelection(): void {
-    const max = this.roster().length - 1;
+  private clampSelection(roster?: FleetEntry[]): void {
+    const max = (roster ?? this.roster()).length - 1;
     if (this.selectedIndex > max) this.selectedIndex = Math.max(0, max);
     if (this.selectedIndex < 0) this.selectedIndex = 0;
   }
@@ -339,6 +375,8 @@ export class FleetList {
   /** Returns `{consume:true}` to swallow a key, or undefined to let it through. */
   handleKey(data: string): { consume?: boolean; data?: string } | undefined {
     if (!this.enabled || !this.ui) return undefined;
+    // Fast O(1) exit on every keystroke when no fleet bar is visible and navigation is inactive.
+    if (!this.active && !this.widgetRegistered) return undefined;
     // Input listeners receive BOTH key-press and key-release (the kitty protocol
     // emits both, and matchesKey matches either) — act on press only, or every
     // tap would move/fire twice. Repeats still pass through for held-key nav.
@@ -359,10 +397,8 @@ export class FleetList {
     if (!this.active) {
       // Activate: ↓ or ← at an empty prompt moves focus into the list.
       const isActivator = matchesKey(data, "down") || matchesKey(data, "left");
-      // Gated on the roster, not the agents: a session whose only row is a
-      // workflow run still has somewhere to go, and requiring an agent would
-      // render the row but refuse to move into it.
-      if (isActivator && this.roster().length > 1 && this.ui.getEditorText() === "") {
+      // Check editor text (O(1)) before computing the roster.
+      if (isActivator && this.ui.getEditorText() === "" && this.roster().length > 1) {
         this.active = true;
         this.selectedIndex = 0;
         this.update();
@@ -496,8 +532,27 @@ export class FleetList {
   // ---- Rendering ----
 
   private renderBar(width: number, theme: Theme): string[] {
-    const rows = this.roster().slice(1) as (WorkflowEntry | AgentEntry)[];
-    if (rows.length === 0) return [];
+    const secondBucket = Math.floor(Date.now() / 1000);
+    const cached = this.barFrameCache;
+    if (
+      cached &&
+      cached.width === width &&
+      cached.theme === theme &&
+      cached.revision === this.barRevision &&
+      cached.secondBucket === secondBucket &&
+      cached.active === this.active &&
+      cached.selectedIndex === this.selectedIndex
+    ) {
+      return cached.lines;
+    }
+    const fullRoster = this.lastUpdateRoster?.revision === this.barRevision
+      ? this.lastUpdateRoster.roster
+      : this.roster();
+    const rows = fullRoster.slice(1) as (WorkflowEntry | AgentEntry)[];
+    if (rows.length === 0) {
+      this.barFrameCache = undefined;
+      return [];
+    }
     // Clamp locally so a render between a roster shrink and the next update()
     // (e.g. on terminal resize) never loses the selection marker.
     const sel = Math.min(this.selectedIndex, rows.length);
@@ -529,6 +584,15 @@ export class FleetList {
     // pi stacks below-editor widgets directly on its footer with no spacer (#351).
     lines.push("");
 
+    this.barFrameCache = {
+      width,
+      theme,
+      revision: this.barRevision,
+      secondBucket,
+      active: this.active,
+      selectedIndex: this.selectedIndex,
+      lines,
+    };
     return lines;
   }
 

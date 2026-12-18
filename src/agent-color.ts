@@ -119,29 +119,47 @@ function relativeLuminance({ r, g, b }: Rgb): number {
  * by WCAG contrast here instead, so each palette entry stays readable. Invalid
  * or omitted colors preserve the caller's existing theme styling.
  */
+const badgeLabelCache = new WeakMap<AgentNameTheme, Map<string, string>>();
+const MAX_BADGE_CACHE = 256;
+
 export function renderAgentNameLabel(
   name: string,
   color: string | undefined,
   theme: AgentNameTheme,
   style: AgentNameStyle = {},
 ): string {
+  const colorMode = theme.getColorMode?.() ?? "truecolor";
+  let byKey = badgeLabelCache.get(theme);
+  const key = `${name}\0${color ?? ""}\0${colorMode}\0${style.fallbackColor ?? ""}\0${style.restoreBackground ?? ""}\0${style.bold ? 1 : 0}`;
+  const cached = byKey?.get(key);
+  if (cached !== undefined) return cached;
+
   const resolved = resolveAgentColor(color);
+  let out: string;
   if (!resolved) {
     const text = style.bold ? theme.bold(name) : name;
-    return style.fallbackColor ? theme.fg(style.fallbackColor, text) : text;
+    out = style.fallbackColor ? theme.fg(style.fallbackColor, text) : text;
+  } else {
+    const rgb = parseHex(resolved);
+    const quantized = colorMode === "256color" ? rgbTo256(rgb) : undefined;
+    const shown = quantized?.rgb ?? rgb;
+    const contrasting = relativeLuminance(shown) > 0.179 ? BLACK : WHITE;
+    const label = style.bold ? theme.bold(` ${name} `) : ` ${name} `;
+
+    out = ansiColor("background", quantized?.index ?? rgb)
+      + ansiColor("foreground", quantized ? rgbTo256(contrasting).index : contrasting)
+      + label
+      + "\u001b[39m"
+      + (style.restoreBackground ?? "\u001b[49m");
   }
 
-  const rgb = parseHex(resolved);
-  const quantized = (theme.getColorMode?.() ?? "truecolor") === "256color" ? rgbTo256(rgb) : undefined;
-  const shown = quantized?.rgb ?? rgb;
-  const contrasting = relativeLuminance(shown) > 0.179 ? BLACK : WHITE;
-  const label = style.bold ? theme.bold(` ${name} `) : ` ${name} `;
-
-  return ansiColor("background", quantized?.index ?? rgb)
-    + ansiColor("foreground", quantized ? rgbTo256(contrasting).index : contrasting)
-    + label
-    + "\u001b[39m"
-    + (style.restoreBackground ?? "\u001b[49m");
+  if (!byKey) {
+    byKey = new Map();
+    badgeLabelCache.set(theme, byKey);
+  }
+  if (byKey.size >= MAX_BADGE_CACHE) byKey.clear();
+  byKey.set(key, out);
+  return out;
 }
 
 /** Whether an agent renders as a badge — i.e. it has a valid configured color. */

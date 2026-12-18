@@ -29,6 +29,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { createDiscoveryCache } from "./discovery-cache.js";
 import type { ModelEntry } from "./model-resolver.js";
 
 /** Minimal registry shape — only the methods resolveEnabledModels actually calls. */
@@ -45,12 +46,19 @@ function settingsPaths(cwd: string): [project: string, global: string] {
   ];
 }
 
+const readEnabledModelsFile = createDiscoveryCache<string[] | undefined>(
+  (path) => {
+    const raw = JSON.parse(readFileSync(path, "utf-8"));
+    return Array.isArray(raw?.enabledModels) ? (raw.enabledModels as string[]) : undefined;
+  },
+  64,
+);
+
 /** Read `enabledModels` from a single settings.json file. Undefined when missing or absent. */
 function readField(path: string): string[] | undefined {
   if (!existsSync(path)) return undefined;
   try {
-    const raw = JSON.parse(readFileSync(path, "utf-8"));
-    if (Array.isArray(raw?.enabledModels)) return raw.enabledModels as string[];
+    return readEnabledModelsFile(path);
   } catch {
     /* corrupt file — silent */
   }
@@ -68,25 +76,9 @@ export function readEnabledModels(cwd: string): string[] | undefined {
   return readField(project) ?? readField(global);
 }
 
-/**
- * Resolve enabledModels patterns → Set<"provider/modelId"> (lowercase keys).
- *
- * Only exact `provider/modelId` patterns are matched (case-insensitive).
- * Patterns without a slash, with glob characters, or with a `:thinking`
- * suffix are silently dropped. See module-level docstring for rationale.
- *
- * Cache: keyed on JSON.stringify(patterns) + mtime/size of *both*
- * project and global settings.json files. Re-resolves when either file
- * changes or the patterns argument differs.
- *
- * Returns undefined when no patterns are provided or no patterns match
- * (scope check becomes a no-op at the call site).
- */
-
-// Module-level cache — invalidated when either settings.json changes or patterns differ.
-let cachedAllowed: Set<string> | undefined;
-let cachedHash = "";
-let cachedPatternsKey = "";
+// Per-cwd bounded cache — invalidated when either settings.json changes or patterns differ.
+const MAX_RESOLVE_CACHE = 32;
+const resolveCache = new Map<string, { fileHash: string; patternsKey: string; allowed: Set<string> | undefined }>();
 
 /** mtime+size hash of one file, or "missing" if absent. */
 function hashOf(path: string): string {
@@ -108,40 +100,44 @@ export function resolveEnabledModels(
   const [project, global] = settingsPaths(cwd);
   const fileHash = `${hashOf(project)};${hashOf(global)}`;
 
-  if (fileHash === cachedHash && patternsKey === cachedPatternsKey) {
-    return cachedAllowed;
+  const cached = resolveCache.get(cwd);
+  if (cached && cached.fileHash === fileHash && cached.patternsKey === patternsKey) {
+    return cached.allowed;
   }
 
   // Cache miss — resolve
-  if (!patterns || patterns.length === 0) {
-    cachedHash = fileHash;
-    cachedPatternsKey = patternsKey;
-    cachedAllowed = undefined;
-    return undefined;
+  let result: Set<string> | undefined;
+  if (patterns && patterns.length > 0) {
+    const available = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
+    const availableKeys = new Set<string>();
+    for (let i = 0; i < available.length; i++) {
+      availableKeys.add(modelKey(available[i]));
+    }
+    const allowed = new Set<string>();
+    for (let i = 0; i < patterns.length; i++) {
+      const trimmed = patterns[i].trim();
+      if (!trimmed) continue;
+      if (trimmed.indexOf("/") === -1) continue;
+      const key = trimmed.toLowerCase();
+      if (availableKeys.has(key)) {
+        allowed.add(key);
+      }
+    }
+    result = allowed.size > 0 ? allowed : undefined;
   }
 
-  const available = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
-  const allowed = new Set<string>();
-
-  for (const pattern of patterns) {
-    const trimmed = pattern.trim();
-    if (!trimmed) continue;  // skip empty/whitespace
-    resolveExact(trimmed, available, allowed);
+  resolveCache.set(cwd, { fileHash, patternsKey, allowed: result });
+  if (resolveCache.size > MAX_RESOLVE_CACHE) {
+    const oldest = resolveCache.keys().next().value;
+    if (oldest !== undefined) resolveCache.delete(oldest);
   }
-
-  const result = allowed.size > 0 ? allowed : undefined;
-  cachedHash = fileHash;
-  cachedPatternsKey = patternsKey;
-  cachedAllowed = result;
   return result;
 }
-
-
 
 /**
  * True when `model` is in the allowed set. Centralizes the key format
  * (`provider/id` lowercase) so callers don't have to reproduce it —
- * both set-building (resolveExact) and lookup go through `modelKey`.
+ * both set-building and lookup go through `modelKey`.
  */
 export function isModelInScope(
   model: { provider: string; id: string },
@@ -153,28 +149,6 @@ export function isModelInScope(
 /** Canonical lowercase `provider/id` key for the allowed set. */
 function modelKey(model: { provider: string; id: string }): string {
   return `${model.provider}/${model.id}`.toLowerCase();
-}
-
-/**
- * Resolve exact model pattern. Example: "google/gemma-4-31b-it".
- */
-function resolveExact(
-  pattern: string,
-  available: ModelEntry[],
-  allowed: Set<string>,
-): void {
-  // "provider/modelId" — exact (colon is part of id, not split)
-  const slashIdx = pattern.indexOf("/");
-  if (slashIdx === -1) return; // bare modelId not supported
-
-  const provider = pattern.slice(0, slashIdx).toLowerCase();
-  const modelId = pattern.slice(slashIdx + 1).toLowerCase();
-  const exact = available.find(
-    m => m.provider.toLowerCase() === provider && m.id.toLowerCase() === modelId,
-  );
-  if (exact) {
-    allowed.add(modelKey(exact));
-  }
 }
 
 

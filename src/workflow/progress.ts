@@ -235,22 +235,38 @@ export function appendProgress(progress: WorkflowEntry[], entries: readonly Work
  * Agent entries collapse by index (last write wins); logs accumulate in order;
  * phase titles are a lookup for grouping.
  */
+/**
+ * Collapse cache keyed by the progress array reference and its length + tail entry.
+ * Avoids repeating O(N log N) collapse+sort across card/dialog/stats calls within
+ * the same render frame.
+ */
+const collapseCache = new WeakMap<readonly WorkflowEntry[], { len: number; last: WorkflowEntry | undefined; value: CollapsedProgress }>();
+
 export function collapse(progress: readonly WorkflowEntry[]): CollapsedProgress {
+  const len = progress.length;
+  const last = len > 0 ? progress[len - 1] : undefined;
+  const cached = collapseCache.get(progress);
+  if (cached && cached.len === len && cached.last === last) {
+    return cached.value;
+  }
   const agents = new Map<number, WorkflowAgentEntry>();
   const logs: string[] = [];
   const phaseTitles = new Map<number, string>();
 
-  for (const entry of progress) {
+  for (let i = 0; i < len; i++) {
+    const entry = progress[i];
     if (entry.type === "workflow_agent") agents.set(entry.index, entry);
     else if (entry.type === "workflow_log") logs.push(entry.message);
     else phaseTitles.set(entry.index, entry.title);
   }
 
-  return {
+  const value: CollapsedProgress = {
     agents: [...agents.values()].sort((a, b) => a.index - b.index),
     logs,
     phaseTitles,
   };
+  collapseCache.set(progress, { len, last, value });
+  return value;
 }
 
 /**
@@ -385,8 +401,9 @@ function mergePhases(
 export function buildPhaseGroups(
   progress: readonly WorkflowEntry[],
   declared?: readonly WorkflowPhaseMeta[],
+  preCollapsed?: CollapsedProgress,
 ): PhaseGroup[] {
-  const { agents, phaseTitles } = collapse(progress);
+  const { agents, phaseTitles } = preCollapsed ?? collapse(progress);
   const observed = groupByPhase(agents, phaseTitles) ?? [];
   const merged = mergePhases(declared, observed);
   if (merged.length === 0 && agents.length > 0) {

@@ -52,12 +52,15 @@ export class RefreshTicker {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     this.timerPeriod = period;
-    if (period > 0) this.timer = setInterval(() => this.tick(), period);
+    if (period > 0) {
+      this.timer = setInterval(() => this.tick(), period);
+      this.timer.unref?.();
+    }
   }
 
   private tick(): void {
     const now = Date.now();
-    for (const [owner, sub] of [...this.subs]) {
+    for (const [owner, sub] of this.subs) {
       if (this.subs.get(owner) !== sub) continue; // removed by an earlier callback this tick
       // Half a base period of slack: a 1 s subscriber on an 80 ms base fires on
       // the tick nearest its period instead of a whole tick late.

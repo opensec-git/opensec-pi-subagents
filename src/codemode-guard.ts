@@ -154,13 +154,17 @@ function rawOutput(event: ToolResultEvent): { body: string; meta: string[] } {
  * tool call; the note then says the raw outputs could not be saved.
  */
 export function createCodemodeAudit(): CodemodeAudit {
-  const scripts = new Map<string, { file: string; calls: number; bytes: number; capped: boolean; failed?: string }>();
+  const scripts = new Map<string, { file: string; dir: string; dirCreated: boolean; maxBytes: number; calls: number; bytes: number; capped: boolean; failed?: string }>();
 
   const recordCall = (event: ToolCallLike, ctx?: HandlerCtx): void => {
     if (event.toolName !== CODEMODE_TOOL_NAME) return;
     const session = safe(ctx?.sessionManager?.getSessionId?.() ?? "session");
+    const dir = join(codemodeAuditRoot(), session);
     scripts.set(event.toolCallId, {
-      file: join(codemodeAuditRoot(), session, `${safe(event.toolCallId)}.log`),
+      file: join(dir, `${safe(event.toolCallId)}.log`),
+      dir,
+      dirCreated: false,
+      maxBytes: auditMaxBytes(),
       calls: 0,
       bytes: 0,
       capped: false,
@@ -178,23 +182,29 @@ export function createCodemodeAudit(): CodemodeAudit {
         `input: ${JSON.stringify(event.input ?? {})}`,
         ...meta,
       ].join("\n");
-      const max = auditMaxBytes();
+      const max = script.maxBytes;
       let entry: string;
+      let entryBytes: number;
       if (script.capped) {
         entry = `${head}\n[output not saved: log cap of ${max} bytes reached]\n\n`;
+        entryBytes = Buffer.byteLength(entry);
       } else {
         entry = `${head}\n${body}\n\n`;
-        const size = Buffer.byteLength(entry);
-        if (script.bytes + size > max) {
+        entryBytes = Buffer.byteLength(entry);
+        if (script.bytes + entryBytes > max) {
           const room = Math.max(0, max - script.bytes - Buffer.byteLength(head) - 200);
           const kept = Buffer.from(body).subarray(0, room).toString();
           entry = `${head}\n${kept}\n[log cap of ${max} bytes reached: the rest of this output and later outputs are not saved]\n\n`;
+          entryBytes = Buffer.byteLength(entry);
           script.capped = true;
         }
       }
-      script.bytes += Buffer.byteLength(entry);
+      script.bytes += entryBytes;
       try {
-        mkdirSync(join(script.file, ".."), { recursive: true, mode: 0o700 });
+        if (!script.dirCreated) {
+          mkdirSync(script.dir, { recursive: true, mode: 0o700 });
+          script.dirCreated = true;
+        }
         appendFileSync(script.file, entry, { mode: 0o600 });
       } catch (error) {
         script.failed ??= String((error as { code?: string })?.code ?? error);

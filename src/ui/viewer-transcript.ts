@@ -111,7 +111,51 @@ export function cleanForTerminal<T>(value: T, depth = 0): T {
   return (out ?? value) as T;
 }
 
-/** Pi's built-in tool renderers by name, for a tool the subagent's session no longer defines. */
+const streamSanitizeCache = new WeakMap<object, { field: "text" | "thinking"; len: number; clean: string }>();
+
+function cleanStreamingMessage(msg: any): any {
+  if (!msg || typeof msg !== "object" || !Array.isArray(msg.content)) {
+    return cleanForTerminal(msg);
+  }
+  let contentOut: any[] | undefined;
+  for (let i = 0; i < msg.content.length; i++) {
+    const block = msg.content[i];
+    if (block && typeof block === "object" && (block.type === "text" || block.type === "thinking")) {
+      const field = block.type === "text" ? "text" : "thinking";
+      const raw = block[field];
+      if (typeof raw === "string") {
+        const cached = streamSanitizeCache.get(block);
+        let cleanedStr: string;
+        if (cached && cached.field === field && raw.length >= cached.len) {
+          if (raw.length === cached.len) {
+            cleanedStr = cached.clean;
+          } else {
+            const tail = sanitizeTerminalText(raw.slice(cached.len));
+            cleanedStr = cached.clean + tail;
+            cached.len = raw.length;
+            cached.clean = cleanedStr;
+          }
+        } else {
+          cleanedStr = sanitizeTerminalText(raw);
+          streamSanitizeCache.set(block, { field, len: raw.length, clean: cleanedStr });
+        }
+        if (cleanedStr !== raw) {
+          const out: any[] = contentOut ?? (msg.content as any[]).slice();
+          contentOut = out;
+          out[i] = { ...block, [field]: cleanedStr };
+        }
+        continue;
+      }
+    }
+    const cleanedBlock = cleanForTerminal(block, 1);
+    if (cleanedBlock !== block) {
+      const out: any[] = contentOut ?? (msg.content as any[]).slice();
+      contentOut = out;
+      out[i] = cleanedBlock;
+    }
+  }
+  return contentOut ? { ...msg, content: contentOut } : msg;
+}
 const builtInRenderers = new Map<string, ToolRenderers | undefined>();
 
 /**
@@ -187,6 +231,8 @@ interface ToolState {
   block: Block;
   /** Index of the entry (assistant message) that lists this block; undefined while only streamed. */
   entry?: number;
+  /** Last arguments reference passed to updateArgs, to skip redundant re-renders while streaming. */
+  lastArgs?: unknown;
   /** A final result (from a toolResult message or the assistant's error) has been applied. */
   done: boolean;
   /** The latest partial result applied, kept to stop a renderer's timer on dispose. */
@@ -500,7 +546,7 @@ export class PiTranscript {
       case "assistant": {
         // The stream this message finished is replaced by the final rendering.
         this.endStream();
-        const clean = cleanForTerminal(msg);
+        const clean = cleanStreamingMessage(msg);
         entry.blocks.push(this.block(this.assistantComponent(clean, false), false));
         const failed = clean.stopReason === "aborted" || clean.stopReason === "error";
         for (const content of clean.content) {
@@ -584,15 +630,18 @@ export class PiTranscript {
   private toolFor(name: string, id: string, args: unknown): ToolState {
     const existing = this.tools.get(id);
     if (existing) {
-      existing.component.updateArgs(args);
-      this.markDirty(existing.block);
+      if (existing.lastArgs !== args) {
+        existing.lastArgs = args;
+        existing.component.updateArgs(args);
+        this.markDirty(existing.block);
+      }
       return existing;
     }
     const ui = { requestRender: () => {} };
     // Images stay Pi's text placeholder: an inline image cannot be clipped to a scrolled overlay.
     const component = new ToolExecutionComponent(name, id, args, { showImages: false, outputPad: this.pad() }, this.toolDefinition(name), ui as unknown as TUI, this.cwd);
     component.setExpanded(this.expanded);
-    const tool: ToolState = { id, component, block: this.block(component, false, component), done: false };
+    const tool: ToolState = { id, component, block: this.block(component, false, component), done: false, lastArgs: args };
     tool.block.tool = tool;
     // A renderer's own redraw (bash's elapsed clock, an edit preview landing) marks just this block.
     ui.requestRender = () => this.markDirty(tool.block);
@@ -670,7 +719,7 @@ export class PiTranscript {
       this.streamChanged = false;
       return;
     }
-    const clean = cleanForTerminal(msg);
+    const clean = cleanStreamingMessage(msg);
     let stream = this.stream;
     if (!stream) {
       stream = { assistant: this.assistantComponent(clean, true), blocks: [] };
@@ -751,19 +800,28 @@ export class PiTranscript {
   private renderBlock(block: Block): void {
     this.renders++;
     const width = this.width;
-    let rendered: string[];
+    let rendered: readonly string[];
     try {
       rendered = block.component.render(width);
     } catch {
       // A renderer is arbitrary extension code; one that throws must not take the overlay down.
       rendered = [];
     }
+    const prevLines = block.lines;
+    const prevWidths = block.widths;
+    const offset = block.spaceBefore ? 1 : 0;
     const lines: string[] = block.spaceBefore ? [""] : [];
     const widths: number[] = block.spaceBefore ? [0] : [];
     const last = rendered.length - 1;
     for (let i = 0; i <= last; i++) {
       let line = rendered[i];
       if ((i === 0 || i === last) && line.includes("\x1b]133;")) line = line.replace(OSC133, "");
+      const prevIdx = i + offset;
+      if (prevIdx < prevLines.length && prevLines[prevIdx] === line && prevWidths[prevIdx] <= width) {
+        lines.push(line);
+        widths.push(prevWidths[prevIdx]);
+        continue;
+      }
       let w = visibleWidth(line);
       if (w > width) {
         line = truncateToWidth(line, width);

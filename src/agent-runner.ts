@@ -2,11 +2,13 @@
  * agent-runner.ts — Core execution engine: creates sessions, runs agents, collects results.
  */
 
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
-import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, LoadExtensionsResult, ResourceLoader } from "@earendil-works/pi-coding-agent";
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import {
   type AgentSession,
   type AgentSessionEvent,
@@ -27,6 +29,7 @@ import { runInChildSessionContext } from "./child-context.js";
 import { boundCodemodeTimeout, CODEMODE_TOOL_NAME, codemodeDeadlineSeconds, createCodemodeAudit, getCodemodeTimeoutSeconds } from "./codemode-guard.js";
 import { buildParentContext, extractText } from "./context.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
+import { createDiscoveryCache } from "./discovery-cache.js";
 import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { unresolvedModelNote } from "./model-resolver.js";
@@ -90,20 +93,25 @@ export function extensionCanonicalName(extPath: string): string {
  * as `@tintinweb/pi-subagents`, so a looser rule would misattribute every
  * co-located file to `pi-subagents`.
  */
+const MAX_EXT_PKG_NAME_CACHE = 512;
+const extPkgNameCache = new Map<string, string | undefined>();
+
 function extensionPackageName(extPath: string): string | undefined {
   // `builtin:<name>` names no file; climbing from it would read the process cwd's manifest.
   if (extPath.startsWith("builtin:")) return undefined;
   const entry = resolve(extPath);
+  if (extPkgNameCache.has(entry)) return extPkgNameCache.get(entry);
   let dir = dirname(extPath);
+  let resolved: string | undefined;
   for (;;) {
     // Climbing into node_modules means we've left the owning package's tree.
-    if (basename(dir) === "node_modules") return undefined;
+    if (basename(dir) === "node_modules") break;
     let pkg: { name?: unknown; pi?: { extensions?: unknown } };
     try {
       pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf-8"));
     } catch {
       const parent = dirname(dir);
-      if (parent === dir) return undefined; // walked to the filesystem root
+      if (parent === dir) break; // walked to the filesystem root
       dir = parent;
       continue;
     }
@@ -115,10 +123,16 @@ function extensionPackageName(extPath: string): string | undefined {
       entries.some((e) => typeof e === "string" && resolve(dir, e) === entry)
     ) {
       const short = pkg.name.startsWith("@") ? pkg.name.slice(pkg.name.indexOf("/") + 1) : pkg.name;
-      return short.toLowerCase();
+      resolved = short.toLowerCase();
     }
-    return undefined;
+    break;
   }
+  if (extPkgNameCache.size >= MAX_EXT_PKG_NAME_CACHE) {
+    const oldest = extPkgNameCache.keys().next().value;
+    if (oldest !== undefined) extPkgNameCache.delete(oldest);
+  }
+  extPkgNameCache.set(entry, resolved);
+  return resolved;
 }
 
 /**
@@ -159,6 +173,72 @@ function builtinExtensionFactories(): InlineExtension[] {
     { name: "tool-search", factory: createToolSearchExtension(), builtin: true, replaceable: true },
     { name: "mcp", factory: createMcpExtension(), builtin: true, replaceable: true },
   ];
+}
+
+/**
+ * Cooperative launch pacer for parallel subagent bursts (e.g. N=20-100 spawning in one turn).
+ * Zero overhead for 1-4 launches; spreads large bursts across macrotasks so RPC/TUI/SSE I/O stays responsive.
+ */
+const MAX_LAUNCHES_PER_TICK = 4;
+const MAX_LAUNCH_SLICE_MS = 4;
+let launchSliceCount = 0;
+let launchSliceStart = 0;
+let launchTickScheduled = false;
+const launchWaiters: Array<() => void> = [];
+const scheduleMacrotask = typeof setImmediate === "function" ? setImmediate : (fn: () => void) => setTimeout(fn, 0);
+
+function flushLaunchWaiters(): void {
+  launchTickScheduled = false;
+  launchSliceCount = 0;
+  launchSliceStart = performance.now();
+  const count = Math.min(MAX_LAUNCHES_PER_TICK, launchWaiters.length);
+  for (let i = 0; i < count; i++) {
+    launchSliceCount++;
+    launchWaiters.shift()!();
+  }
+  if (launchWaiters.length > 0 && !launchTickScheduled) {
+    launchTickScheduled = true;
+    scheduleMacrotask(flushLaunchWaiters);
+  }
+}
+
+function paceAgentLaunch(signal?: AbortSignal): Promise<void> | undefined {
+  if (signal?.aborted) return undefined;
+  const now = performance.now();
+  if (launchWaiters.length === 0 && (launchSliceCount === 0 || now - launchSliceStart < MAX_LAUNCH_SLICE_MS) && launchSliceCount < MAX_LAUNCHES_PER_TICK) {
+    if (launchSliceCount === 0) launchSliceStart = now;
+    launchSliceCount++;
+    if (!launchTickScheduled) {
+      launchTickScheduled = true;
+      scheduleMacrotask(flushLaunchWaiters);
+    }
+    return undefined;
+  }
+  return new Promise<void>((resolve) => {
+    launchWaiters.push(resolve);
+    if (!launchTickScheduled) {
+      launchTickScheduled = true;
+      scheduleMacrotask(flushLaunchWaiters);
+    }
+  });
+}
+
+const MAX_PROMPT_MEMO = 16;
+const stripToolLinesMemo = new Map<string, string>();
+
+function memoizedStripToolLines(parentPrompt: string, lacked: readonly PromptTool[]): string {
+  if (lacked.length === 0) return parentPrompt;
+  const toolSig = lacked.map((t) => `${t.name}:${t.promptGuidelines?.join("\x1f") ?? ""}`).join("\x1e");
+  const key = `${parentPrompt.length}\0${createHash("sha256").update(parentPrompt).digest("hex")}\0${toolSig}`;
+  const cached = stripToolLinesMemo.get(key);
+  if (cached !== undefined) return cached;
+  const result = stripToolLines(parentPrompt, lacked);
+  if (stripToolLinesMemo.size >= MAX_PROMPT_MEMO) {
+    const oldest = stripToolLinesMemo.keys().next().value;
+    if (oldest !== undefined) stripToolLinesMemo.delete(oldest);
+  }
+  stripToolLinesMemo.set(key, result);
+  return result;
 }
 
 /**
@@ -283,6 +363,7 @@ export function createToolScopeGuard(): ToolScopeGuard {
       name: TOOL_SCOPE_GUARD_NAME,
       hidden: true,
       factory: (pi) => {
+        (pi as { registerCapabilities?: (c: { messagesReadOnly: boolean }) => void }).registerCapabilities?.({ messagesReadOnly: true });
         const audit = createCodemodeAudit();
         pi.on("tool_call", (event, ctx) => {
           if (inScope && !inScope().has(event.toolName)) {
@@ -355,15 +436,24 @@ export function installExtensionToolScope(
   const { loader, toolNames, disallowedSet, extNames, narrowing, readmitToolNames, guard } = ctx;
   // A loaded extension's manifest is fixed for the session; read each once, not per tool call.
   const canonsByPath = new Map<string, string[]>();
+  let cachedScope: Set<string> | undefined;
+  let cachedExtCount = -1;
+  let cachedToolCount = -1;
 
   // The names allowed right now. Mirrors the `ext:` opt-in flip: when any `ext:`
   // selector is present, extension tools become an explicit allowlist — a loaded
   // extension not named by a selector contributes nothing (its handlers still ran),
   // and `ext:foo/bar` narrows `foo` to just `bar`.
   const inScope = (): Set<string> => {
+    const loadedExts = loader.getExtensions().extensions;
+    let totalTools = 0;
+    for (let i = 0; i < loadedExts.length; i++) totalTools += loadedExts[i].tools.size;
+    if (cachedScope !== undefined && cachedExtCount === loadedExts.length && cachedToolCount === totalTools) {
+      return cachedScope;
+    }
     const keep = new Set(toolNames.filter((t) => !disallowedSet?.has(t)));
     const optInActive = extNames.size > 0;
-    for (const extension of loader.getExtensions().extensions) {
+    for (const extension of loadedExts) {
       if (extension.path === TOOL_SCOPE_GUARD_PATH) continue;
       const canons = canonsByPath.get(extension.path) ?? extensionCanonicalNames(extension.path);
       canonsByPath.set(extension.path, canons);
@@ -383,6 +473,9 @@ export function installExtensionToolScope(
     // block them. Already vetted against `disallowed_tools` by the caller,
     // which is the only place that knows which kind may be taken back.
     for (const name of readmitToolNames) keep.add(name);
+    cachedScope = keep;
+    cachedExtCount = loadedExts.length;
+    cachedToolCount = totalTools;
     return keep;
   };
 
@@ -396,24 +489,52 @@ export function installExtensionToolScope(
   // with `defaultActive: false`. `codemode`/`deferred` tools (Pi's MCP tools by
   // default) stay undeclared until their extension or `tool_search` activates
   // them — so an already-active in-scope tool is kept, or turn_end would undo that.
+  let lastAllowed: Set<string> | undefined;
+  let lastActive: string[] | undefined;
   const renarrow = () => {
     const allowed = inScope();
     const current = session.getActiveToolNames();
+    // Steady-state fast path: when neither the allowed set nor active tool list
+    // changed since the previous turn, skip `session.getAllTools()` (which copies
+    // and shallow-clones annotations for every registered tool).
+    if (
+      allowed === lastAllowed
+      && lastActive !== undefined
+      && current.length === lastActive.length
+    ) {
+      let same = true;
+      for (let i = 0; i < current.length; i++) {
+        if (current[i] !== lastActive[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
     const active = new Set(current);
-    const next = session
-      .getAllTools()
-      .filter(({ name, exposure = "direct" }) => {
-        if (!allowed.has(name)) return false;
-        if (active.has(name)) return true;
-        if (exposure !== "direct" && exposure !== "model-only") return false;
-        return named.has(name) || session.getToolDefinition(name)?.defaultActive !== false;
-      })
-      .map((t) => t.name);
+    const allTools = session.getAllTools();
+    const next: string[] = [];
+    for (let i = 0; i < allTools.length; i++) {
+      const { name, exposure = "direct" } = allTools[i];
+      if (!allowed.has(name)) continue;
+      if (active.has(name)) {
+        next.push(name);
+        continue;
+      }
+      if (exposure !== "direct" && exposure !== "model-only") continue;
+      if (named.has(name) || session.getToolDefinition(name)?.defaultActive !== false) {
+        next.push(name);
+      }
+    }
     // setActiveToolsByName unconditionally rebuilds the system prompt, so skip
     // the no-op that steady-state turns would otherwise pay for every turn.
     if (next.length !== current.length || next.some((n, i) => n !== current[i])) {
       session.setActiveToolsByName(next);
+      lastActive = next;
+    } else {
+      lastActive = current;
     }
+    lastAllowed = allowed;
   };
 
   // Activate what registered during session_start (eager MCP servers); pi would
@@ -592,6 +713,32 @@ const toolCallBoundSessions = new WeakSet<object>();
  * abort does not end the run (the tool ignores its signal), it escalates:
  * after `escalateMs` it resolves `stuck`, and the caller stops waiting.
  */
+const sharedWatchdogTimers = new Map<number, { timer: ReturnType<typeof setInterval>; checks: Set<(now: number) => void> }>();
+
+function registerWatchdogCheck(intervalMs: number, check: (now: number) => void): () => void {
+  let group = sharedWatchdogTimers.get(intervalMs);
+  if (!group) {
+    const checks = new Set<(now: number) => void>();
+    const timer = setInterval(() => {
+      const now = Date.now();
+      for (const fn of checks) fn(now);
+    }, intervalMs);
+    (timer as { unref?: () => void }).unref?.();
+    group = { timer, checks };
+    sharedWatchdogTimers.set(intervalMs, group);
+  }
+  group.checks.add(check);
+  return () => {
+    const g = sharedWatchdogTimers.get(intervalMs);
+    if (!g) return;
+    g.checks.delete(check);
+    if (g.checks.size === 0) {
+      clearInterval(g.timer);
+      sharedWatchdogTimers.delete(intervalMs);
+    }
+  };
+}
+
 export function installToolTimeouts(session: AgentSession, limitSeconds = toolTimeoutSeconds): {
   takeHung(): HungTool | undefined;
   /** Resolves when an aborted run is still stuck after the escalation delay. */
@@ -623,12 +770,13 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     if (event.type === "tool_execution_end") running.delete(event.toolCallId);
     if (event.type === "agent_end") running.clear();
   });
-  const timer = setInterval(() => {
-    const now = Date.now();
+  let unregisterWatchdog: (() => void) | undefined;
+  const check = (now: number) => {
     if (hung) {
       // Aborted and still not back: escalate rather than wait forever.
       if (now - hungAt >= watchdogTiming.escalateMs) {
-        clearInterval(timer);
+        unregisterWatchdog?.();
+        unregisterWatchdog = undefined;
         resolveStuck();
       }
       return;
@@ -641,8 +789,8 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
       void session.abort().catch(() => {});
       return;
     }
-  }, watchdogTiming.intervalMs);
-  (timer as { unref?: () => void }).unref?.();
+  };
+  unregisterWatchdog = registerWatchdogCheck(watchdogTiming.intervalMs, check);
 
   return {
     takeHung() {
@@ -652,7 +800,8 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     },
     stuck,
     dispose() {
-      clearInterval(timer);
+      unregisterWatchdog?.();
+      unregisterWatchdog = undefined;
       unsubscribe();
       if (patchBeforeToolCall) session.agent.beforeToolCall = priorBeforeToolCall;
     },
@@ -665,7 +814,7 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
  */
 export function resolveDefaultModel(
   parentModel: Model<any> | undefined,
-  registry: { find(provider: string, modelId: string): Model<any> | undefined; getAvailable?(): Model<any>[] },
+  registry: { find(provider: string, modelId: string): Model<any> | undefined; getAvailable?(): Model<any>[]; hasConfiguredAuth?(model: Model<any>): boolean },
   configModel?: string,
 ): Model<any> | undefined {
   if (configModel) {
@@ -673,17 +822,17 @@ export function resolveDefaultModel(
     if (slashIdx !== -1) {
       const provider = configModel.slice(0, slashIdx);
       const modelId = configModel.slice(slashIdx + 1);
-
-      // Build a set of available model keys for fast lookup
-      const available = registry.getAvailable?.();
-      const availableKeys = available
-        ? new Set(available.map((m: any) => `${m.provider}/${m.id}`))
-        : undefined;
-      const isAvailable = (p: string, id: string) =>
-        !availableKeys || availableKeys.has(`${p}/${id}`);
-
       const found = registry.find(provider, modelId);
-      if (found && isAvailable(provider, modelId)) return found;
+      if (found) {
+        if (typeof registry.hasConfiguredAuth === "function") {
+          if (registry.hasConfiguredAuth(found)) return found;
+        } else {
+          const available = registry.getAvailable?.();
+          if (!available || available.some((m: any) => m.provider === provider && m.id === modelId)) {
+            return found;
+          }
+        }
+      }
     }
   }
 
@@ -832,26 +981,6 @@ export interface RunResult {
 }
 
 /**
- * Subscribe to a session and collect the last assistant message text.
- * Returns an object with a `getText()` getter and an `unsubscribe` function.
- */
-function collectResponseText(session: AgentSession) {
-  let text = "";
-  const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-    // message_start also fires for user and toolResult messages — resetting on
-    // those would wipe assistant text already collected. Reset only when a new
-    // ASSISTANT message begins, so getText() is the last assistant message's text.
-    if (event.type === "message_start" && event.message.role === "assistant") {
-      text = "";
-    }
-    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-      text += event.assistantMessageEvent.delta;
-    }
-  });
-  return { getText: () => text, unsubscribe };
-}
-
-/**
  * Get the last non-empty assistant text produced during THIS invocation.
  * `startIndex` is the message count captured before the prompt, so the walk-back
  * never crosses into a previous turn: on a resume whose new turn failed empty,
@@ -963,6 +1092,144 @@ export function toolsChildLacks(
   return all.filter(lacks).map((tool) => ({ name: tool.name, promptGuidelines: tool.promptGuidelines }));
 }
 
+const readRawSettingsFile = createDiscoveryCache<string>(
+  (path) => readFileSync(path, "utf-8"),
+  64,
+);
+
+function readCachedSettingsText(path: string): string | undefined {
+  if (!existsSync(path)) return undefined;
+  try {
+    return readRawSettingsFile(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Lock-free, stat-cached SettingsStorage for child sessions. Avoids 4x
+ * `proper-lockfile` lock/read/unlock cycles (and up to 200 ms synchronous
+ * spin-waits under concurrency) per spawn, while staying fresh on edits and
+ * keeping any child writes isolated in memory.
+ */
+function createCachedChildSettingsManager(
+  configCwd: string,
+  agentDir: string,
+  projectTrusted: boolean,
+): SettingsManager {
+  if (typeof SettingsManager.fromStorage !== "function") {
+    return SettingsManager.create(configCwd, agentDir, { projectTrusted });
+  }
+  const globalPath = join(agentDir, "settings.json");
+  const projectPath = join(configCwd, ".pi", "settings.json");
+  let localGlobal: string | undefined;
+  let localProject: string | undefined;
+  const storage: Parameters<typeof SettingsManager.fromStorage>[0] = {
+    withLock(scope, fn) {
+      const targetPath = scope === "global" ? globalPath : projectPath;
+      const current = scope === "global"
+        ? (localGlobal ?? readCachedSettingsText(globalPath))
+        : (localProject ?? readCachedSettingsText(projectPath));
+      const next = fn(current);
+      if (next !== undefined) {
+        if (scope === "global") localGlobal = next;
+        else localProject = next;
+        mkdirSync(dirname(targetPath), { recursive: true });
+        writeFileSync(targetPath, next, "utf-8");
+      }
+    },
+  };
+  return SettingsManager.fromStorage(storage, { projectTrusted });
+}
+
+/**
+ * Safely resolve optional `createExtensionRuntime` export (may be omitted in
+ * partial unit-test `vi.mock("@earendil-works/pi-coding-agent")` proxies).
+ */
+function getCreateExtensionRuntime(): (() => LoadExtensionsResult["runtime"]) | undefined {
+  try {
+    const fn = (piCodingAgent as { createExtensionRuntime?: () => LoadExtensionsResult["runtime"] }).createExtensionRuntime;
+    return typeof fn === "function" ? fn : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Zero-I/O ResourceLoader for `noExtensions` subagents (Explore, Plan, isolated), optionally carrying cached skills. */
+type SkillsResult = ReturnType<ResourceLoader["getSkills"]>;
+const EMPTY_SKILLS_RESULT: SkillsResult = { skills: [], diagnostics: [] };
+const STATIC_SKILLS_TTL_MS = 5_000;
+const staticSkillsCache = new Map<string, { value: SkillsResult; at: number }>();
+const staticSkillsInFlight = new Map<string, Promise<SkillsResult>>();
+
+async function getCachedStaticSkills(
+  loaderCwd: string,
+  agentDir: string,
+  settingsManager: SettingsManager,
+  projectTrusted: boolean,
+): Promise<SkillsResult> {
+  const key = `${loaderCwd}\0${agentDir}\0${projectTrusted ? 1 : 0}`;
+  const now = Date.now();
+  const cached = staticSkillsCache.get(key);
+  if (cached && now - cached.at < STATIC_SKILLS_TTL_MS) return cached.value;
+  const inFlight = staticSkillsInFlight.get(key);
+  if (inFlight) return inFlight;
+  const load = (async (): Promise<SkillsResult> => {
+    const probe = new DefaultResourceLoader({
+      cwd: loaderCwd,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: false,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    });
+    await runInChildSessionContext(() => probe.reload());
+    const value = probe.getSkills();
+    if (staticSkillsCache.size >= 32) {
+      const oldest = staticSkillsCache.keys().next().value;
+      if (oldest !== undefined) staticSkillsCache.delete(oldest);
+    }
+    staticSkillsCache.set(key, { value, at: Date.now() });
+    return value;
+  })().finally(() => {
+    if (staticSkillsInFlight.get(key) === load) staticSkillsInFlight.delete(key);
+  });
+  staticSkillsInFlight.set(key, load);
+  return load;
+}
+
+function createStaticResourceLoader(
+  systemPrompt: string,
+  createRuntime: () => LoadExtensionsResult["runtime"],
+  skillsResult: SkillsResult = EMPTY_SKILLS_RESULT,
+): ResourceLoader {
+  const extensionsResult: LoadExtensionsResult = {
+    extensions: [],
+    errors: [],
+    runtime: createRuntime(),
+  };
+  const emptyPrompts = { prompts: [], diagnostics: [] };
+  const emptyThemes = { themes: [], diagnostics: [] };
+  const emptyAgentsFiles = { agentsFiles: [] };
+  const emptyAppend: string[] = [];
+  const emptyAppendSources: Array<{ path: string }> = [];
+  return {
+    getExtensions: () => extensionsResult,
+    getSkills: () => skillsResult,
+    getPrompts: () => emptyPrompts,
+    getThemes: () => emptyThemes,
+    getAgentsFiles: () => emptyAgentsFiles,
+    getSystemPrompt: () => systemPrompt,
+    getSystemPromptSource: () => undefined,
+    getAppendSystemPrompt: () => emptyAppend,
+    getAppendSystemPromptSources: () => emptyAppendSources,
+    extendResources: () => {},
+    reload: async () => {},
+  };
+}
+
 export async function runAgent(
   ctx: ExtensionContext,
   type: SubagentType,
@@ -971,6 +1238,7 @@ export async function runAgent(
 ): Promise<RunResult> {
   const config = getConfig(type);
   const agentConfig = getAgentConfig(type);
+  const needsInheritedPrompt = (agentConfig?.promptMode ?? config.promptMode) === "append";
 
   // Everything this run needs from the parent's context, read before the first
   // await: a background agent keeps running across a session switch, and Pi
@@ -979,7 +1247,7 @@ export async function runAgent(
   const parent = {
     cwd: ctx.cwd,
     projectTrusted: isProjectTrustedBy(ctx),
-    systemPrompt: ctx.getSystemPrompt(),
+    systemPrompt: needsInheritedPrompt ? ctx.getSystemPrompt() : undefined,
     model: ctx.model,
     modelRegistry: ctx.modelRegistry,
     thinkingLevel: ctx.thinkingLevel,
@@ -994,6 +1262,8 @@ export async function runAgent(
   const configCwd = options.configCwd ?? effectiveCwd;
 
   const env = await detectEnv(options.pi, effectiveCwd);
+  const pace1 = paceAgentLaunch(options.signal);
+  if (pace1) await pace1;
   const projectTrusted = parent.projectTrusted;
 
   // Get parent system prompt for append-mode agents
@@ -1050,8 +1320,8 @@ export async function runAgent(
 
   // The parent's prompt lists the parent's tools and their guidelines; an
   // append-mode child inherits it, so drop the lines of tools it will not have.
-  const inheritedPrompt = parentSystemPrompt
-    ? stripToolLines(
+  const inheritedPrompt = needsInheritedPrompt && parentSystemPrompt
+    ? memoizedStripToolLines(
         parentSystemPrompt,
         toolsChildLacks(options.pi, {
           toolNames,
@@ -1062,7 +1332,7 @@ export async function runAgent(
       ) || undefined
     : parentSystemPrompt;
 
-  // Build system prompt from agent config
+  // Build system prompt from agent config (memoized inside buildAgentPrompt)
   let systemPrompt: string;
   if (agentConfig) {
     systemPrompt = buildAgentPrompt(agentConfig, effectiveCwd, env, inheritedPrompt, extras);
@@ -1161,27 +1431,47 @@ export async function runAgent(
   // not load the project extensions, settings (`shellCommandPrefix`, packages)
   // or skills its parent refused. One manager, shared by the loader and the
   // session, so both read the project through the same decision.
-  const settingsManager = SettingsManager.create(configCwd, agentDir, { projectTrusted });
-  const loader = new DefaultResourceLoader({
-    cwd: configCwd,
-    agentDir,
-    settingsManager,
-    noExtensions,
-    additionalExtensionPaths,
-    extensionFactories: [
-      ...builtinExtensionFactories(),
-      ...(toolScopeGuard ? [toolScopeGuard.extension] : []),
-    ],
-    disabledBuiltinExtensions: disabledBuiltinExtensions(keepNames.has("builtin:mcp")),
-    extensionsOverride,
-    noSkills,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    systemPromptOverride: () => systemPrompt,
-    appendSystemPromptOverride: () => [],
-  });
-  await runInChildSessionContext(() => loader.reload());
+  const settingsManager = createCachedChildSettingsManager(configCwd, agentDir, projectTrusted);
+  const createRuntimeFn = getCreateExtensionRuntime();
+  // Anchor worktree loader cwd to `worktreeBase` when no worktree-local `.pi/extensions`
+  // overrides exist, preventing Pi's global jiti `extensionCache` from clearing on every
+  // worktree spawn.
+  const loaderCwd =
+    options.worktreeBase
+    && !options.configCwd
+    && createRuntimeFn !== undefined
+    && !existsSync(join(configCwd, ".pi", "extensions"))
+      ? options.worktreeBase
+      : configCwd;
+  let loader: ResourceLoader;
+  if (noExtensions && createRuntimeFn !== undefined) {
+    const skillsResult = noSkills
+      ? EMPTY_SKILLS_RESULT
+      : await getCachedStaticSkills(loaderCwd, agentDir, settingsManager, projectTrusted);
+    loader = createStaticResourceLoader(systemPrompt, createRuntimeFn, skillsResult);
+  } else {
+    const disabledBuiltins = disabledBuiltinExtensions(keepNames.has("builtin:mcp"));
+    loader = new DefaultResourceLoader({
+      cwd: loaderCwd,
+      agentDir,
+      settingsManager,
+      noExtensions,
+      additionalExtensionPaths,
+      extensionFactories: [
+        ...builtinExtensionFactories(),
+        ...(toolScopeGuard ? [toolScopeGuard.extension] : []),
+      ],
+      disabledBuiltinExtensions: disabledBuiltins,
+      extensionsOverride,
+      noSkills,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      systemPromptOverride: () => systemPrompt,
+      appendSystemPromptOverride: () => [],
+    });
+    await runInChildSessionContext(() => loader.reload());
+  }
 
   // Plain entries in `tools:` are expected to be built-in names (extension tools
   // go through `ext:`), so an unknown name there is unambiguously a typo. Previously
@@ -1473,7 +1763,7 @@ export async function runAgent(
   // `registerTool` writes into those same maps, so late arrivals are judged too.
   if (!noExtensions) {
     installExtensionToolScope(session, {
-      loader,
+      loader: loader as DefaultResourceLoader,
       toolNames,
       disallowedSet,
       extNames,
@@ -1491,6 +1781,8 @@ export async function runAgent(
     effectivePrompt = parent.conversation + prompt;
   }
 
+  const pace2 = paceAgentLaunch(options.signal);
+  if (pace2) await pace2;
   let structuredRetried = false;
   const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns);
   const run = await driveSession(session, effectivePrompt, {
@@ -1574,50 +1866,63 @@ export async function driveSession(session: AgentSession, prompt: string, option
   let softLimitReached = false;
   let aborted = false;
 
-  let currentMessageText = "";
+  let collectedText = "";
+  const onTextDelta = options.onTextDelta;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
-    if (event.type === "turn_end") {
-      turnCount++;
-      options.onTurnEnd?.(turnCount);
-      if (maxTurns != null) {
-        if (!softLimitReached && turnCount >= maxTurns) {
-          softLimitReached = true;
-          session.steer("You have reached your turn limit. Wrap up immediately — provide your final answer now.");
-        } else if (softLimitReached && turnCount >= maxTurns + graceTurns) {
-          aborted = true;
-          session.abort();
+    switch (event.type) {
+      case "message_update":
+        if (event.assistantMessageEvent.type === "text_delta") {
+          const delta = event.assistantMessageEvent.delta;
+          collectedText += delta;
+          if (onTextDelta) {
+            onTextDelta(delta, collectedText);
+          }
         }
-      }
-    }
-    if (event.type === "message_start") {
-      currentMessageText = "";
-    }
-    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-      currentMessageText += event.assistantMessageEvent.delta;
-      options.onTextDelta?.(event.assistantMessageEvent.delta, currentMessageText);
-    }
-    if (event.type === "tool_execution_start") {
-      options.onToolActivity?.({ type: "start", toolName: event.toolName });
-    }
-    if (event.type === "tool_execution_end") {
-      options.onToolActivity?.({ type: "end", toolName: event.toolName });
-    }
-    if (event.type === "message_end" && event.message.role === "assistant") {
-      const u = (event.message as any).usage;
-      if (u) options.onAssistantUsage?.({
-        input: u.input ?? 0,
-        output: u.output ?? 0,
-        cacheWrite: u.cacheWrite ?? 0,
-        cacheRead: u.cacheRead ?? 0,
-        cost: u.cost?.total ?? 0,
-      });
-    }
-    if (event.type === "compaction_end" && !event.aborted && event.result) {
-      options.onCompaction?.({ reason: event.reason, tokensBefore: event.result.tokensBefore });
+        break;
+      case "message_start":
+        if (event.message.role === "assistant") {
+          collectedText = "";
+        }
+        break;
+      case "tool_execution_start":
+        options.onToolActivity?.({ type: "start", toolName: event.toolName });
+        break;
+      case "tool_execution_end":
+        options.onToolActivity?.({ type: "end", toolName: event.toolName });
+        break;
+      case "turn_end":
+        turnCount++;
+        options.onTurnEnd?.(turnCount);
+        if (maxTurns != null) {
+          if (!softLimitReached && turnCount >= maxTurns) {
+            softLimitReached = true;
+            session.steer("You have reached your turn limit. Wrap up immediately — provide your final answer now.");
+          } else if (softLimitReached && turnCount >= maxTurns + graceTurns) {
+            aborted = true;
+            session.abort();
+          }
+        }
+        break;
+      case "message_end":
+        if (event.message.role === "assistant") {
+          const u = (event.message as any).usage;
+          if (u) options.onAssistantUsage?.({
+            input: u.input ?? 0,
+            output: u.output ?? 0,
+            cacheWrite: u.cacheWrite ?? 0,
+            cacheRead: u.cacheRead ?? 0,
+            cost: u.cost?.total ?? 0,
+          });
+        }
+        break;
+      case "compaction_end":
+        if (!event.aborted && event.result) {
+          options.onCompaction?.({ reason: event.reason, tokensBefore: event.result.tokensBefore });
+        }
+        break;
     }
   });
 
-  const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
 
   // Boundary for the history fallback: only assistant text produced from here
@@ -1658,12 +1963,11 @@ export async function driveSession(session: AgentSession, prompt: string, option
   } finally {
     toolTimeouts.dispose();
     unsubTurns();
-    collector.unsubscribe();
     cleanupAbort();
   }
 
   return {
-    responseText: collector.getText().trim() || getLastAssistantText(session, startLen),
+    responseText: collectedText.trim() || getLastAssistantText(session, startLen),
     aborted,
     steered: softLimitReached,
     failure: finalTurnError(session, startLen),

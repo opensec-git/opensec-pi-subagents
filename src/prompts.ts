@@ -2,6 +2,7 @@
  * prompts.ts — System prompt builder for agents.
  */
 
+import { createHash } from "node:crypto";
 import type { AgentConfig, EnvInfo } from "./types.js";
 
 /** Extra sections to inject into the system prompt (memory, skills, etc.). */
@@ -52,6 +53,9 @@ export interface PromptExtras {
  * @param parentSystemPrompt  The parent agent's effective system prompt (for append mode).
  * @param extras  Optional extra sections to inject (memory, preloaded skills).
  */
+const MAX_AGENT_PROMPT_MEMO = 16;
+const agentPromptMemo = new Map<string, string>();
+
 export function buildAgentPrompt(
   config: AgentConfig,
   cwd: string,
@@ -59,6 +63,15 @@ export function buildAgentPrompt(
   parentSystemPrompt?: string,
   extras?: PromptExtras,
 ): string {
+  const canMemo = !extras?.memoryBlock && (!extras?.skillBlocks || extras.skillBlocks.length === 0);
+  let memoKey: string | undefined;
+  if (canMemo) {
+    const sysHash = createHash("sha256").update(config.systemPrompt).digest("hex");
+    const parentHash = parentSystemPrompt !== undefined ? createHash("sha256").update(parentSystemPrompt).digest("hex") : "";
+    memoKey = `${config.name}\0${config.promptMode ?? ""}\0${config.systemPrompt.length}\0${sysHash}\0${cwd}\0${env.isGitRepo ? 1 : 0}\0${env.branch ?? ""}\0${env.platform}\0${extras?.worktreeBase ?? ""}\0${extras?.workflowChild ? 1 : 0}\0${parentSystemPrompt?.length ?? -1}\0${parentHash}`;
+    const cached = agentPromptMemo.get(memoKey);
+    if (cached !== undefined) return cached;
+  }
   const activeAgentTag = `<active_agent name="${config.name}"/>\n\n`;
 
   const envBlock = `# Environment
@@ -124,7 +137,15 @@ You are operating as a sub-agent invoked to handle a specific task.
     // placed verbatim (no wrapper tag) so it forms an identical byte prefix
     // with the parent session, maximising KV cache hits. The <active_agent>
     // tag and env block vary per call and are placed after the cached prefix.
-    return identity + "\n\n" + bridge + "\n\n" + activeAgentTag + envBlock + worktreeBlock + workflowBlock + customSection + extrasSuffix;
+    const out = identity + "\n\n" + bridge + "\n\n" + activeAgentTag + envBlock + worktreeBlock + workflowBlock + customSection + extrasSuffix;
+    if (memoKey !== undefined) {
+      if (agentPromptMemo.size >= MAX_AGENT_PROMPT_MEMO) {
+        const oldest = agentPromptMemo.keys().next().value;
+        if (oldest !== undefined) agentPromptMemo.delete(oldest);
+      }
+      agentPromptMemo.set(memoKey, out);
+    }
+    return out;
   }
 
   // "replace" mode — env header + the config's full system prompt
@@ -133,7 +154,15 @@ You have been invoked to handle a specific task autonomously.
 
 ${envBlock}`;
 
-  return activeAgentTag + replaceHeader + worktreeBlock + workflowBlock + "\n\n" + config.systemPrompt + extrasSuffix;
+  const out = activeAgentTag + replaceHeader + worktreeBlock + workflowBlock + "\n\n" + config.systemPrompt + extrasSuffix;
+  if (memoKey !== undefined) {
+    if (agentPromptMemo.size >= MAX_AGENT_PROMPT_MEMO) {
+      const oldest = agentPromptMemo.keys().next().value;
+      if (oldest !== undefined) agentPromptMemo.delete(oldest);
+    }
+    agentPromptMemo.set(memoKey, out);
+  }
+  return out;
 }
 
 /** Fallback base prompt when parent system prompt is unavailable in append mode. */

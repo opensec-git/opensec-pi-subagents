@@ -194,6 +194,10 @@ export class ConversationViewer implements Component, Focusable {
         }, STREAM_FRAME_MS);
         return;
       }
+      if (this.streamRenderTimer !== undefined) {
+        clearTimeout(this.streamRenderTimer);
+        this.streamRenderTimer = undefined;
+      }
       this.tui.requestRender();
     });
   }

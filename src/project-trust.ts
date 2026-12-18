@@ -9,13 +9,54 @@
  * global subagents.json trusts every project, as before 0.20.1.
  */
 
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import {
   getAgentDir,
   hasTrustRequiringProjectResources,
   ProjectTrustStore,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { createDiscoveryCache } from "./discovery-cache.js";
 import { globalProjectTrustMode } from "./settings.js";
+
+const readTrustJson = createDiscoveryCache<{
+  raw: Record<string, boolean | null>;
+  lower: Map<string, boolean | null>;
+}>(
+  (path) => {
+    const text = readFileSync(path, "utf-8");
+    const parsed = JSON.parse(text.startsWith("\uFEFF") ? text.slice(1) : text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("Invalid trust store");
+    }
+    const raw = parsed as Record<string, boolean | null>;
+    const lower = new Map<string, boolean | null>();
+    for (const [key, val] of Object.entries(raw)) {
+      const k = key.toLowerCase();
+      if (!lower.has(k) || val === false) lower.set(k, val);
+    }
+    return { raw, lower };
+  },
+  16,
+);
+
+const readDefaultTrustSetting = createDiscoveryCache<string | undefined>(
+  (path) => {
+    const raw = readFileSync(path, "utf-8");
+    const parsed = JSON.parse(raw.startsWith("\uFEFF") ? raw.slice(1) : raw);
+    return typeof parsed?.defaultProjectTrust === "string" ? parsed.defaultProjectTrust : undefined;
+  },
+  16,
+);
+
+function canonicalizeCwd(cwd: string): string {
+  const abs = resolve(cwd);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
 
 /** Whether Pi's trust decision applies (`projectTrust: "pi"`, the default); otherwise every project is trusted. */
 function followsPiTrust(): boolean {
@@ -49,11 +90,33 @@ export function isProjectTrustedBy(ctx: { isProjectTrusted?: () => boolean } | u
 }
 
 function savedDecision(cwd: string): boolean | null {
-  return new ProjectTrustStore(getAgentDir()).get(cwd);
+  const agentDir = getAgentDir();
+  const trustPath = join(resolve(agentDir), "trust.json");
+  if (!existsSync(trustPath)) return null;
+  try {
+    const { raw, lower } = readTrustJson(trustPath);
+    const caseInsensitive = process.platform === "win32";
+    let currentDir = canonicalizeCwd(cwd);
+    while (true) {
+      const value = caseInsensitive ? lower.get(currentDir.toLowerCase()) : raw[currentDir];
+      if (value === true || value === false) return value;
+      const parentDir = dirname(currentDir);
+      if (parentDir === currentDir) return null;
+      currentDir = parentDir;
+    }
+  } catch {
+    return new ProjectTrustStore(agentDir).get(cwd);
+  }
 }
 
-function defaultTrustIsAlways(cwd: string): boolean {
-  return SettingsManager.create(cwd, getAgentDir(), { projectTrusted: false }).getDefaultProjectTrust() === "always";
+function defaultTrustIsAlways(): boolean {
+  const settingsPath = join(getAgentDir(), "settings.json");
+  if (!existsSync(settingsPath)) return false;
+  try {
+    return readDefaultTrustSetting(settingsPath) === "always";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -71,7 +134,28 @@ export function predictProjectTrust(cwd: string): boolean {
     if (!hasTrustRequiringProjectResources(cwd)) return true;
     const saved = savedDecision(cwd);
     if (saved !== null) return saved;
-    return defaultTrustIsAlways(cwd);
+    return defaultTrustIsAlways();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Single-pass equivalent of `isProjectCodeTrusted(predictProjectTrust(cwd), cwd)`
+ * for extension activation: avoids evaluating `hasTrustRequiringProjectResources`,
+ * `savedDecision`, and `defaultTrustIsAlways` twice back-to-back.
+ */
+export function predictProjectCodeTrust(cwd: string): boolean {
+  if (!followsPiTrust()) return true;
+  try {
+    if (hasTrustRequiringProjectResources(cwd)) {
+      const saved = savedDecision(cwd);
+      if (saved !== null) return saved;
+      return defaultTrustIsAlways();
+    }
+    if (approvedOnCommandLine()) return true;
+    if (defaultTrustIsAlways()) return true;
+    return savedDecision(cwd) === true;
   } catch {
     return false;
   }
@@ -96,8 +180,9 @@ export function isProjectCodeTrusted(trusted: boolean, cwd: string): boolean {
   if (!followsPiTrust()) return true;
   if (!trusted) return false;
   try {
-    return hasTrustRequiringProjectResources(cwd) || savedDecision(cwd) === true || defaultTrustIsAlways(cwd)
-      || approvedOnCommandLine();
+    if (approvedOnCommandLine()) return true;
+    if (defaultTrustIsAlways()) return true;
+    return hasTrustRequiringProjectResources(cwd) || savedDecision(cwd) === true;
   } catch {
     return false;
   }
