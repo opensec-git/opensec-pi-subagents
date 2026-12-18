@@ -2,7 +2,8 @@
  * agent-runner.ts — Core execution engine: creates sessions, runs agents, collects results.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
@@ -228,7 +229,7 @@ const stripToolLinesMemo = new Map<string, string>();
 function memoizedStripToolLines(parentPrompt: string, lacked: readonly PromptTool[]): string {
   if (lacked.length === 0) return parentPrompt;
   const toolSig = lacked.map((t) => `${t.name}:${t.promptGuidelines?.join("\x1f") ?? ""}`).join("\x1e");
-  const key = `${parentPrompt.length}\0${parentPrompt.slice(0, 64)}\0${parentPrompt.slice(-64)}\0${toolSig}`;
+  const key = `${parentPrompt.length}\0${createHash("sha256").update(parentPrompt).digest("hex")}\0${toolSig}`;
   const cached = stripToolLinesMemo.get(key);
   if (cached !== undefined) return cached;
   const result = stripToolLines(parentPrompt, lacked);
@@ -1125,6 +1126,7 @@ function createCachedChildSettingsManager(
   let localProject: string | undefined;
   const storage: Parameters<typeof SettingsManager.fromStorage>[0] = {
     withLock(scope, fn) {
+      const targetPath = scope === "global" ? globalPath : projectPath;
       const current = scope === "global"
         ? (localGlobal ?? readCachedSettingsText(globalPath))
         : (localProject ?? readCachedSettingsText(projectPath));
@@ -1132,15 +1134,12 @@ function createCachedChildSettingsManager(
       if (next !== undefined) {
         if (scope === "global") localGlobal = next;
         else localProject = next;
+        mkdirSync(dirname(targetPath), { recursive: true });
+        writeFileSync(targetPath, next, "utf-8");
       }
     },
   };
-  const manager = SettingsManager.fromStorage(storage, { projectTrusted });
-  // Finished subagents waiting in the release window must not fire idle cache-warming requests.
-  if (typeof manager.getSettings === "function" && manager.getSettings().cacheWarming === "idle") {
-    manager.applyOverrides({ cacheWarming: "off" });
-  }
-  return manager;
+  return SettingsManager.fromStorage(storage, { projectTrusted });
 }
 
 /**

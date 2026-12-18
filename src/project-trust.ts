@@ -19,14 +19,23 @@ import {
 import { createDiscoveryCache } from "./discovery-cache.js";
 import { globalProjectTrustMode } from "./settings.js";
 
-const readTrustJson = createDiscoveryCache<Record<string, boolean | null>>(
+const readTrustJson = createDiscoveryCache<{
+  raw: Record<string, boolean | null>;
+  lower: Map<string, boolean | null>;
+}>(
   (path) => {
-    const raw = readFileSync(path, "utf-8");
-    const parsed = JSON.parse(raw.startsWith("\uFEFF") ? raw.slice(1) : raw);
+    const text = readFileSync(path, "utf-8");
+    const parsed = JSON.parse(text.startsWith("\uFEFF") ? text.slice(1) : text);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error("Invalid trust store");
     }
-    return parsed as Record<string, boolean | null>;
+    const raw = parsed as Record<string, boolean | null>;
+    const lower = new Map<string, boolean | null>();
+    for (const [key, val] of Object.entries(raw)) {
+      const k = key.toLowerCase();
+      if (!lower.has(k) || val === false) lower.set(k, val);
+    }
+    return { raw, lower };
   },
   16,
 );
@@ -85,10 +94,11 @@ function savedDecision(cwd: string): boolean | null {
   const trustPath = join(resolve(agentDir), "trust.json");
   if (!existsSync(trustPath)) return null;
   try {
-    const data = readTrustJson(trustPath);
+    const { raw, lower } = readTrustJson(trustPath);
+    const caseInsensitive = process.platform === "win32";
     let currentDir = canonicalizeCwd(cwd);
     while (true) {
-      const value = data[currentDir];
+      const value = caseInsensitive ? lower.get(currentDir.toLowerCase()) : raw[currentDir];
       if (value === true || value === false) return value;
       const parentDir = dirname(currentDir);
       if (parentDir === currentDir) return null;

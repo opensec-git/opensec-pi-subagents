@@ -132,4 +132,54 @@ describe("finished sessions are released", () => {
     expect(resumeAgent).toHaveBeenCalledTimes(1);
     expect(session.dispose).not.toHaveBeenCalled();
   });
+
+  it("provides subscribe/getToolDefinition on released stubs and reloads messages from sessionFile after LRU eviction", async () => {
+    const files: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const f = join(dir, `s-${i}.jsonl`);
+      writeFileSync(
+        f,
+        [
+          JSON.stringify({ type: "session", version: 3, id: `00000000-0000-4000-8000-00000000000${i}`, timestamp: new Date(0).toISOString(), cwd: dir }),
+          JSON.stringify({
+            type: "message",
+            id: `m-${i}`,
+            parentId: null,
+            timestamp: new Date(1).toISOString(),
+            message: { role: "user", content: `reloaded-msg-${i}`, timestamp: 1 },
+          }),
+        ].join("\n") + "\n",
+      );
+      files.push(f);
+    }
+
+    let idx = 0;
+    vi.mocked(runAgent).mockImplementation(async (_c: any, _t: any, _p: any, o: any) => {
+      const f = files[idx++];
+      const s = liveSession(f);
+      o.onSessionCreated?.(s);
+      return { responseText: `res-${idx}`, session: s, aborted: false, steered: false } as any;
+    });
+
+    m = new AgentManager(undefined, 15);
+    m.setSessionReleaseMs(1);
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const id = m.spawn(pi, ctx, "general-purpose", `task ${i}`, { description: `A${i}`, isBackground: true });
+      ids.push(id);
+      await m.getRecord(id)!.promise;
+    }
+    await sleep(30);
+
+    const oldest = m.getRecord(ids[0])!;
+    expect(typeof oldest.session?.subscribe).toBe("function");
+    const unsub = oldest.session!.subscribe(() => {});
+    expect(typeof unsub).toBe("function");
+    unsub();
+    expect(typeof (oldest.session as any)?.getToolDefinition).toBe("function");
+    expect((oldest.session as any).getToolDefinition("read")).toBeUndefined();
+    // Messages past the 8-stub in-memory cap must reload transparently from sessionFile.
+    expect(oldest.session!.messages).toHaveLength(1);
+    expect((oldest.session!.messages[0] as any).content).toBe("reloaded-msg-0");
+  });
 });

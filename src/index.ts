@@ -1281,7 +1281,7 @@ export default function (pi: ExtensionAPI) {
       if (!disposed && currentCtx === ctx) void tidyAgentWorktrees(ctx);
     }, 0);
     tidyTimer.unref?.();
-    if (ctx.hasUI && (ctx as { mode?: string }).mode !== "rpc") {
+    if (ctx.hasUI) {
       widget.setUICtx(ctx.ui);
       fleet.setUICtx(ctx.ui as any);
       watchHandoffKey(ctx.ui);
@@ -2288,7 +2288,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   const isTuiCtx = (ctx: ExtensionContext): boolean =>
-    Boolean(ctx.ui) && (ctx as { mode?: string }).mode !== "rpc" && (ctx.hasUI !== false || (ctx as { mode?: string }).mode === "tui");
+    Boolean(ctx.ui) && (ctx.hasUI !== false || (ctx as { mode?: string }).mode === "tui");
 
   // Shared foreground-spinner multiplexer: dynamically retunes between 80 ms
   // (<= 5 foreground agents) and 240 ms (> 5 foreground agents) as agents enter

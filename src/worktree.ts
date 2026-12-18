@@ -28,7 +28,7 @@ let activeWorktreeCheckouts = 0;
 const worktreeCheckoutWaiters: Array<() => void> = [];
 
 async function withCheckoutSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeWorktreeCheckouts >= MAX_CONCURRENT_WORKTREE_CHECKOUTS) {
+  while (activeWorktreeCheckouts >= MAX_CONCURRENT_WORKTREE_CHECKOUTS) {
     await new Promise<void>((resolve) => worktreeCheckoutWaiters.push(resolve));
   }
   activeWorktreeCheckouts++;
@@ -542,11 +542,13 @@ async function commitAndRemove(
       } else {
         try {
           await git(pi, worktree.path, commitArgs, 10000);
-        } catch {
+        } catch (err) {
           // Most often "Please tell me who you are": no user.name/user.email on
           // this machine. Commit as a placeholder author rather than lose the work.
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const isIdentityMissing = /please tell me who you are|author identity unknown|unable to auto-detect email|empty ident name/i.test(errMsg);
           await git(pi, worktree.path, [...FALLBACK_IDENTITY, ...commitArgs], 10000);
-          fallbackIdentityRepos.add(lockKey);
+          if (isIdentityMissing) fallbackIdentityRepos.add(lockKey);
         }
       }
       head = await readWorktreeHead(pi, worktree.path);

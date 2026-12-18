@@ -47,13 +47,7 @@ let ensuredRootDir: string | undefined;
  * Shared with the workflow tool, which persists each invocation's script here so
  * iterating on one is edit-file-then-rerun — the same convention, one directory.
  */
-export function sessionTaskDir(cwd: string, sessionId: string): string {
-  const encoded = encodeCwd(cwd);
-  const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
-  const dir = join(root, encoded, sessionId, "tasks");
-  if (ensuredRootDir === root && ensuredTaskDirs.has(dir)) {
-    return dir;
-  }
+function ensureTaskRootAndDir(root: string, dir: string): void {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   // chmod is a no-op on Windows and throws on some Windows filesystems.
   // On Unix we still want to enforce 0o700 past umask, so only swallow on Windows.
@@ -62,8 +56,18 @@ export function sessionTaskDir(cwd: string, sessionId: string): string {
   } catch (err) {
     if (process.platform !== "win32") throw err;
   }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+export function sessionTaskDir(cwd: string, sessionId: string): string {
+  const encoded = encodeCwd(cwd);
+  const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
+  const dir = join(root, encoded, sessionId, "tasks");
+  if (ensuredRootDir === root && ensuredTaskDirs.has(dir)) {
+    return dir;
+  }
+  ensureTaskRootAndDir(root, dir);
   ensuredRootDir = root;
-  mkdirSync(dir, { recursive: true });
   if (ensuredTaskDirs.size >= 64) {
     const oldest = ensuredTaskDirs.values().next().value;
     if (oldest !== undefined) ensuredTaskDirs.delete(oldest);
@@ -106,11 +110,12 @@ export function writeInitialEntry(path: string, agentId: string, prompt: string,
   try {
     writeFileSync(path, payload, "utf-8");
   } catch (err) {
-    // If a cached task dir was removed externally, clear cache, recreate dir, and retry once.
+    // If a cached task dir was removed externally, clear cache, recreate root + dir with 0o700, and retry once.
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
       ensuredRootDir = undefined;
       ensuredTaskDirs.clear();
-      mkdirSync(join(path, ".."), { recursive: true });
+      const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
+      ensureTaskRootAndDir(root, join(path, ".."));
       writeFileSync(path, payload, "utf-8");
     } else {
       throw err;

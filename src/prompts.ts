@@ -2,6 +2,7 @@
  * prompts.ts — System prompt builder for agents.
  */
 
+import { createHash } from "node:crypto";
 import type { AgentConfig, EnvInfo } from "./types.js";
 
 /** Extra sections to inject into the system prompt (memory, skills, etc.). */
@@ -65,7 +66,9 @@ export function buildAgentPrompt(
   const canMemo = !extras?.memoryBlock && (!extras?.skillBlocks || extras.skillBlocks.length === 0);
   let memoKey: string | undefined;
   if (canMemo) {
-    memoKey = `${config.name}\0${config.promptMode ?? ""}\0${config.systemPrompt.length}\0${config.systemPrompt.slice(0, 48)}\0${config.systemPrompt.slice(-32)}\0${cwd}\0${env.isGitRepo ? 1 : 0}\0${env.branch ?? ""}\0${env.platform}\0${extras?.worktreeBase ?? ""}\0${extras?.workflowChild ? 1 : 0}\0${parentSystemPrompt?.length ?? -1}\0${parentSystemPrompt?.slice(0, 32) ?? ""}\0${parentSystemPrompt?.slice(-32) ?? ""}`;
+    const sysHash = createHash("sha256").update(config.systemPrompt).digest("hex");
+    const parentHash = parentSystemPrompt !== undefined ? createHash("sha256").update(parentSystemPrompt).digest("hex") : "";
+    memoKey = `${config.name}\0${config.promptMode ?? ""}\0${config.systemPrompt.length}\0${sysHash}\0${cwd}\0${env.isGitRepo ? 1 : 0}\0${env.branch ?? ""}\0${env.platform}\0${extras?.worktreeBase ?? ""}\0${extras?.workflowChild ? 1 : 0}\0${parentSystemPrompt?.length ?? -1}\0${parentHash}`;
     const cached = agentPromptMemo.get(memoKey);
     if (cached !== undefined) return cached;
   }

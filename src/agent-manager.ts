@@ -18,7 +18,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
-import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type AgentSession, type ExtensionAPI, type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { extractText } from "./context.js";
@@ -820,7 +820,7 @@ export class AgentManager {
   /** Records whose finished session was released (shut down and disposed). */
   private released = new WeakSet<AgentRecord>();
   /** Ordered queue of top-level released stubs currently pinning `messages` in memory. */
-  private releasedMessageStubs: Array<{ record: AgentRecord; stub: { messages: unknown[] } }> = [];
+  private releasedMessageStubs: Array<{ record: AgentRecord; stub: object; dropMessages: () => void }> = [];
   /** Pending releases, by record (insertion-ordered for O(1) LRU cap). */
   private releaseTimers = new Map<AgentRecord, ReturnType<typeof setTimeout>>();
   private sessionReleaseMs = DEFAULT_SESSION_RELEASE_MS;
@@ -1072,20 +1072,39 @@ export class AgentManager {
     // Swap record.session synchronously before async shutdown so heavy
     // AgentSession/ResourceLoader/ExtensionRunner graphs are detached at once.
     record.promise = undefined;
+    let cachedMessages: AgentSession["messages"] | undefined = keepMessages ? messages : undefined;
     const stub = {
-      messages,
+      get messages(): AgentSession["messages"] {
+        if (cachedMessages !== undefined) return cachedMessages;
+        if (sessionFile && existsSync(sessionFile)) {
+          try {
+            return SessionManager.open(sessionFile).buildSessionContext().messages as AgentSession["messages"];
+          } catch {
+            return [];
+          }
+        }
+        return [];
+      },
       isStreaming: false,
+      subscribe: () => () => {},
+      getToolDefinition: () => undefined,
       sessionManager: { getSessionFile: () => sessionFile },
       ...(stats !== undefined ? { getSessionStats: () => stats } : {}),
       ...(contextUsage !== undefined ? { getContextUsage: () => contextUsage } : {}),
     };
     record.session = stub as unknown as AgentSession;
     if (keepMessages && messages.length > 0 && sessionFile) {
-      this.releasedMessageStubs.push({ record, stub });
+      this.releasedMessageStubs.push({
+        record,
+        stub,
+        dropMessages: () => {
+          cachedMessages = undefined;
+        },
+      });
       while (this.releasedMessageStubs.length > MAX_RELEASED_MESSAGE_STUBS) {
         const oldest = this.releasedMessageStubs.shift();
         if (oldest && oldest.record.session === (oldest.stub as unknown as AgentSession)) {
-          oldest.stub.messages = [];
+          oldest.dropMessages();
         }
       }
     }
