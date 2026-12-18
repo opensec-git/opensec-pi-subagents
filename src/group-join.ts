@@ -90,6 +90,7 @@ export class GroupJoinManager {
       group.timeoutHandle = setTimeout(() => {
         this.onTimeout(group);
       }, timeout);
+      group.timeoutHandle.unref?.();
     }
 
     return 'held';
@@ -142,6 +143,33 @@ export class GroupJoinManager {
   /** Check if an agent is in a group. */
   isGrouped(agentId: string): boolean {
     return this.agentToGroup.has(agentId);
+  }
+
+  /**
+   * Remove an agent whose result was consumed (e.g. via `get_subagent_result`)
+   * so remaining siblings do not stall waiting 30s for it and the group does
+   * not leak in `groups`/`agentToGroup`.
+   */
+  remove(agentId: string): void {
+    const groupId = this.agentToGroup.get(agentId);
+    if (!groupId) return;
+    this.agentToGroup.delete(agentId);
+    const group = this.groups.get(groupId);
+    if (!group || group.delivered) return;
+    group.agentIds.delete(agentId);
+    group.completedRecords.delete(agentId);
+    if (group.agentIds.size === 0) {
+      if (group.timeoutHandle) {
+        clearTimeout(group.timeoutHandle);
+        group.timeoutHandle = undefined;
+      }
+      group.delivered = true;
+      this.groups.delete(groupId);
+      return;
+    }
+    if (group.completedRecords.size >= group.agentIds.size) {
+      this.deliver(group, false);
+    }
   }
 
   dispose(): void {

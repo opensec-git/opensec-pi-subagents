@@ -18,7 +18,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
-import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type AgentSession, type ExtensionAPI, type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { extractText } from "./context.js";
@@ -476,6 +476,10 @@ const INLINE_STOP_WAIT_MS = 3_000;
  * reuses the live session, which is faster.
  */
 const DEFAULT_SESSION_RELEASE_MS = 60_000;
+/** Maximum finished live sessions kept resident at once (prevents 50-100 session graphs sitting in RAM for 60s). */
+const MAX_LIVE_FINISHED_SESSIONS = 8;
+/** Maximum released top-level stubs that retain full `messages` arrays in memory; older persisted stubs drop them. */
+const MAX_RELEASED_MESSAGE_STUBS = 8;
 
 /**
  * A run the manager is still responsible for: from the moment it takes its
@@ -514,7 +518,44 @@ interface LiveRun {
  * extension armed in `session_start` leaks once per spawn, and its next tick throws
  * `assertActive()` from a bare timer callback — an uncaughtException that kills pi (#242).
  */
-async function shutdownChildSession(session: AgentSession | undefined): Promise<void> {
+const teardownQueue: AgentSession[] = [];
+let teardownDraining = false;
+let teardownThisTick = 0;
+let teardownResetScheduled = false;
+const scheduleTeardownMacrotask = typeof setImmediate === "function" ? setImmediate : (fn: () => void) => setTimeout(fn, 0);
+
+function drainTeardownQueue(): void {
+  teardownDraining = false;
+  const batch = teardownQueue.splice(0, 4);
+  for (let i = 0; i < batch.length; i++) {
+    void shutdownChildSession(batch[i], true);
+  }
+  if (teardownQueue.length > 0 && !teardownDraining) {
+    teardownDraining = true;
+    scheduleTeardownMacrotask(drainTeardownQueue);
+  }
+}
+
+async function shutdownChildSession(session: AgentSession | undefined, immediate = false): Promise<void> {
+  if (!session) return;
+  if (!immediate) {
+    if (!teardownResetScheduled) {
+      teardownResetScheduled = true;
+      scheduleTeardownMacrotask(() => {
+        teardownResetScheduled = false;
+        teardownThisTick = 0;
+      });
+    }
+    if (teardownThisTick >= 4) {
+      teardownQueue.push(session);
+      if (!teardownDraining) {
+        teardownDraining = true;
+        scheduleTeardownMacrotask(drainTeardownQueue);
+      }
+      return;
+    }
+    teardownThisTick++;
+  }
   try {
     const runner = session?.extensionRunner;
     // Optional all the way down: on a pi without the getter, or a stubbed session from a
@@ -770,7 +811,8 @@ export class AgentManager {
    * promise to await, and pi has no tool-execution timeout to bail the caller
    * out.
    */
-  private queue: { id: string; pool: Pool; start: () => Promise<void>; release: () => void }[] = [];
+  private bgQueue = new Map<string, { id: string; pool: Pool; start: () => Promise<void>; release: () => void }>();
+  private fgQueue = new Map<string, { id: string; pool: Pool; start: () => Promise<void>; release: () => void }>();
   /** Number of currently running background agents. */
   private runningBackground = 0;
   /** Number of currently running foreground (blocking) agents. */
@@ -780,9 +822,22 @@ export class AgentManager {
   private stopGraceMs = DEFAULT_STOP_GRACE_MS;
   /** Records whose finished session was released (shut down and disposed). */
   private released = new WeakSet<AgentRecord>();
-  /** Pending releases, by record. */
+  /** Ordered queue of top-level released stubs currently pinning `messages` in memory. */
+  private releasedMessageStubs: Array<{ record: AgentRecord; stub: object; dropMessages: () => void }> = [];
+  /** Pending releases, by record (insertion-ordered for O(1) LRU cap). */
   private releaseTimers = new Map<AgentRecord, ReturnType<typeof setTimeout>>();
   private sessionReleaseMs = DEFAULT_SESSION_RELEASE_MS;
+  /** Incremental parent -> owned children index for O(1) abortOwnedChildren. */
+  private childrenByParent = new Map<string, Set<string>>();
+  /** Incremental handle/alias refcounts across live records and tombstones for O(1) takenHandles. */
+  private handleCounts = new Map<string, number>();
+  private takenHandleSet = new Set<string>();
+  /** Incremental tombstone counters for O(1) fast-path in trimTombstones. */
+  private topLevelTombstoneCount = 0;
+  private ownedTombstoneCount = 0;
+  /** Cached sorted lists invalidated on agents add/delete/clear or visibleOwner change. */
+  private allAgentsCache: AgentRecord[] | undefined;
+  private visibleAgentsCache: AgentRecord[] | undefined;
   /** Set by an instance that adopted this manager; see {@link ManagerServices}. */
   private services?: ManagerServices;
   /**
@@ -840,7 +895,85 @@ export class AgentManager {
    * nested tools, the workflow host — just not listed or addressable here.
    */
   setVisibleOwner(owner: string | undefined | null): void {
+    if (this.visibleOwner === owner) return;
     this.visibleOwner = owner;
+    this.visibleAgentsCache = undefined;
+  }
+
+  private invalidateAgentCaches(): void {
+    this.allAgentsCache = undefined;
+    this.visibleAgentsCache = undefined;
+  }
+
+  private addTakenHandle(h: string | undefined): void {
+    if (!h) return;
+    const prev = this.handleCounts.get(h) ?? 0;
+    this.handleCounts.set(h, prev + 1);
+    if (prev === 0) this.takenHandleSet.add(h);
+  }
+
+  private removeTakenHandle(h: string | undefined): void {
+    if (!h) return;
+    const prev = this.handleCounts.get(h) ?? 0;
+    if (prev <= 1) {
+      this.handleCounts.delete(h);
+      this.takenHandleSet.delete(h);
+    } else {
+      this.handleCounts.set(h, prev - 1);
+    }
+  }
+
+  private trackRecordInserted(record: AgentRecord): void {
+    this.addTakenHandle(record.handle);
+    this.addTakenHandle(record.alias);
+    if (record.parentAgentId !== undefined) {
+      let set = this.childrenByParent.get(record.parentAgentId);
+      if (!set) {
+        set = new Set();
+        this.childrenByParent.set(record.parentAgentId, set);
+      }
+      set.add(record.id);
+    }
+    this.invalidateAgentCaches();
+  }
+
+  private trackRecordRemoved(record: AgentRecord): void {
+    this.removeTakenHandle(record.handle);
+    this.removeTakenHandle(record.alias);
+    if (record.parentAgentId !== undefined) {
+      const set = this.childrenByParent.get(record.parentAgentId);
+      if (set) {
+        set.delete(record.id);
+        if (set.size === 0) this.childrenByParent.delete(record.parentAgentId);
+      }
+    }
+    this.invalidateAgentCaches();
+  }
+
+  private setTombstoneEntry(state: AgentResumeState): void {
+    const prev = this.tombstones.get(state.id);
+    if (prev) {
+      this.removeTakenHandle(prev.handle);
+      this.removeTakenHandle(prev.alias);
+      if (isTopLevelAgent(prev)) this.topLevelTombstoneCount--;
+      else this.ownedTombstoneCount--;
+    }
+    this.tombstones.set(state.id, state);
+    this.addTakenHandle(state.handle);
+    this.addTakenHandle(state.alias);
+    if (isTopLevelAgent(state)) this.topLevelTombstoneCount++;
+    else this.ownedTombstoneCount++;
+  }
+
+  private deleteTombstoneEntry(id: string): boolean {
+    const prev = this.tombstones.get(id);
+    if (!prev) return false;
+    this.tombstones.delete(id);
+    this.removeTakenHandle(prev.handle);
+    this.removeTakenHandle(prev.alias);
+    if (isTopLevelAgent(prev)) this.topLevelTombstoneCount--;
+    else this.ownedTombstoneCount--;
+    return true;
   }
 
   /** Whether the record belongs to the session the surfaces show. */
@@ -899,12 +1032,25 @@ export class AgentManager {
   private scheduleRelease(record: AgentRecord): void {
     this.cancelRelease(record);
     if (!record.session || !record.sessionFile) return;
+    // Non-top-level children (workflow/nested) have no interactive `@handle`
+    // viewer and only reopen from disk on workflow `resume`, so release promptly.
+    const delay = isTopLevelAgent(record) ? this.sessionReleaseMs : 0;
     const timer = setTimeout(() => {
       this.releaseTimers.delete(record);
       this.releaseSession(record);
-    }, this.sessionReleaseMs);
+    }, delay);
     (timer as { unref?: () => void }).unref?.();
     this.releaseTimers.set(record, timer);
+    // Cap concurrently resident live finished sessions so 50-100 agent bursts
+    // don't pin dozens of full AgentSession/ExtensionRunner graphs for 60s.
+    if (this.releaseTimers.size > MAX_LIVE_FINISHED_SESSIONS) {
+      for (const oldest of this.releaseTimers.keys()) {
+        if (oldest === record) break;
+        this.cancelRelease(oldest);
+        this.releaseSession(oldest);
+        if (this.releaseTimers.size <= MAX_LIVE_FINISHED_SESSIONS) break;
+      }
+    }
   }
 
   private cancelRelease(record: AgentRecord): void {
@@ -914,12 +1060,61 @@ export class AgentManager {
     this.releaseTimers.delete(record);
   }
 
-  /** Shut down and dispose a finished agent's session, keeping it readable. */
+  /** Shut down and dispose a finished agent's session, keeping only a lightweight read-only snapshot for the viewer. */
   private releaseSession(record: AgentRecord): void {
     const session = record.session;
     if (!session || this.released.has(record)) return;
     if (this.agents.get(record.id) !== record || this.isRunActive(record.id) || session.isStreaming === true) return;
     this.released.add(record);
+    const keepMessages = isTopLevelAgent(record);
+    const messages = keepMessages ? session.messages : [];
+    const sessionFile = record.sessionFile ?? session.sessionManager?.getSessionFile?.();
+    let stats: ReturnType<AgentSession["getSessionStats"]> | undefined;
+    try { stats = session.getSessionStats?.(); } catch { /* ignore */ }
+    let contextUsage: ReturnType<AgentSession["getContextUsage"]> | undefined;
+    try { contextUsage = (session as { getContextUsage?: () => ReturnType<AgentSession["getContextUsage"]> }).getContextUsage?.(); } catch { /* ignore */ }
+    // Swap record.session synchronously before async shutdown so heavy
+    // AgentSession/ResourceLoader/ExtensionRunner graphs are detached at once.
+    record.promise = undefined;
+    let cachedMessages: AgentSession["messages"] | undefined = keepMessages ? messages : undefined;
+    const dropMessages = (): void => {
+      cachedMessages = undefined;
+    };
+    const trackStubMessages = (): void => {
+      this.releasedMessageStubs.push({ record, stub, dropMessages });
+      while (this.releasedMessageStubs.length > MAX_RELEASED_MESSAGE_STUBS) {
+        const oldest = this.releasedMessageStubs.shift();
+        if (oldest && oldest.record.session === (oldest.stub as unknown as AgentSession)) {
+          oldest.dropMessages();
+        }
+      }
+    };
+    const stub = {
+      get messages(): AgentSession["messages"] {
+        if (cachedMessages !== undefined) return cachedMessages;
+        if (sessionFile && existsSync(sessionFile)) {
+          try {
+            const loaded = SessionManager.open(sessionFile).buildSessionContext().messages as AgentSession["messages"];
+            cachedMessages = loaded;
+            trackStubMessages();
+            return loaded;
+          } catch {
+            return [];
+          }
+        }
+        return [];
+      },
+      isStreaming: false,
+      subscribe: () => () => {},
+      getToolDefinition: () => undefined,
+      sessionManager: { getSessionFile: () => sessionFile },
+      ...(stats !== undefined ? { getSessionStats: () => stats } : {}),
+      ...(contextUsage !== undefined ? { getContextUsage: () => contextUsage } : {}),
+    };
+    record.session = stub as unknown as AgentSession;
+    if (keepMessages && messages.length > 0 && sessionFile) {
+      trackStubMessages();
+    }
     void shutdownChildSession(session);
   }
 
@@ -1157,11 +1352,13 @@ export class AgentManager {
         : sessionFileOf(ctx),
     };
     this.agents.set(id, record);
+    this.trackRecordInserted(record);
     // After the insert, so `takenHandles()` already counts this record's own
     // handle — a spawn named after its own type gets `explore-2`, not a
     // duplicate `explore` that would make resolution ambiguous.
     if (record.handle !== undefined && record.alias === undefined && options.name !== undefined) {
       record.alias = assignHandle(handleBase(options.name), this.takenHandles());
+      this.addTakenHandle(record.alias);
     }
 
     const args: SpawnArgs = { pi, ctx, type, prompt, options };
@@ -1178,13 +1375,13 @@ export class AgentManager {
       if (!this.armQueuedAbort(id, options.signal)) return id;
       let release!: () => void;
       record.startGate = new Promise<void>(resolve => { release = resolve; });
-      this.queue.push({
+      const pos = this.enqueue({
         id,
         pool,
         start: () => this.launch(id, record, args, pool),
         release: () => release(),
       });
-      options.onQueued?.(id, this.queue.filter(e => e.pool === pool).length - 1);
+      options.onQueued?.(id, pos);
       return id;
     }
 
@@ -1265,6 +1462,7 @@ export class AgentManager {
           this.notifyComplete(record);
         } else {
           this.agents.delete(id);
+          this.trackRecordRemoved(record);
         }
         // The agent never kept its slot (startAgent gives it back on failure),
         // so anything queued behind it can go now.
@@ -1658,55 +1856,61 @@ export class AgentManager {
    * covered transitively — each abort lands in that child's own settle path.
    */
   private abortOwnedChildren(parentId: string): void {
+    const children = this.childrenByParent.get(parentId);
+    if (!children || children.size === 0) return;
     // A parent interrupted by its session's end passes that cause on.
     const parent = this.agents.get(parentId);
     const cause = parent?.status === "stopped" ? parent.stopCause : undefined;
-    for (const [id, record] of this.agents) {
-      if (record.parentAgentId === parentId) this.abort(id, cause);
+    for (const id of [...children]) {
+      this.abort(id, cause);
     }
   }
 
+  private queueFor(pool: Pool) {
+    return pool === "background" ? this.bgQueue : this.fgQueue;
+  }
+
+  private enqueue(entry: { id: string; pool: Pool; start: () => Promise<void>; release: () => void }): number {
+    const q = this.queueFor(entry.pool);
+    q.set(entry.id, entry);
+    return q.size - 1;
+  }
+
   /**
-   * Start queued agents up to each pool's concurrency limit.
-   *
-   * `findIndex` on the entry's OWN pool rather than `shift`: with one queue
-   * serving two independent limits, a saturated foreground pool at the head
-   * would otherwise stall every background agent behind it. Taking the earliest
-   * eligible entry keeps FIFO within each pool, which is what callers see.
+   * Start queued agents up to each pool's concurrency limit in O(1) per pop.
    */
   private drainQueue() {
-    for (;;) {
-      const i = this.queue.findIndex(e => this.poolHasRoom(e.pool));
-      if (i === -1) return;
-      const [next] = this.queue.splice(i, 1);
-      const record = this.agents.get(next.id);
-      // Stale entries (aborted while queued) are not started — but are still
-      // released, since nothing else will.
-      if (!record || record.status !== "queued") { next.release(); continue; }
-      // Detached, and never rejects: a late failure (e.g. strict worktree
-      // isolation) lands on the record inside `launch`, exactly as the
-      // synchronous throw did here before, and draining continues either way.
-      //
-      // The release waits for that startup to SETTLE rather than firing here.
-      // Startup is async now, so a release at drain time would wake a blocked
-      // `spawnAndWait` while `record.promise` was still undefined, and it would
-      // read a perfectly healthy agent as one that never ran.
-      void next.start().then(() => next.release(), () => next.release());
+    for (const pool of ["background", "foreground"] as const) {
+      const q = this.queueFor(pool);
+      while (q.size > 0 && this.poolHasRoom(pool)) {
+        const nextEntry = q.values().next().value;
+        if (!nextEntry) break;
+        q.delete(nextEntry.id);
+        const record = this.agents.get(nextEntry.id);
+        if (!record || record.status !== "queued") { nextEntry.release(); continue; }
+        void nextEntry.start().then(() => nextEntry.release(), () => nextEntry.release());
+      }
     }
   }
 
-  /**
-   * Remove queued entries and wake anyone blocked on them. The single point
-   * that enforces "leaving the queue releases the waiter" — a missed release is
-   * an unbounded hang, not a failed call.
-   */
-  private dequeue(pred: (entry: { id: string; pool: Pool }) => boolean): void {
-    const kept: typeof this.queue = [];
-    for (const entry of this.queue) {
-      if (pred(entry)) entry.release();
-      else kept.push(entry);
+  private dequeueById(id: string): void {
+    const bg = this.bgQueue.get(id);
+    if (bg) {
+      this.bgQueue.delete(id);
+      bg.release();
     }
-    this.queue = kept;
+    const fg = this.fgQueue.get(id);
+    if (fg) {
+      this.fgQueue.delete(id);
+      fg.release();
+    }
+  }
+
+  private clearQueue(): void {
+    for (const entry of this.bgQueue.values()) entry.release();
+    this.bgQueue.clear();
+    for (const entry of this.fgQueue.values()) entry.release();
+    this.fgQueue.clear();
   }
 
   /**
@@ -1921,7 +2125,7 @@ export class AgentManager {
         // queue is shared with spawns, whose startup is async, so entries are
         // promise-shaped even though a resume starts synchronously; failures
         // land on the record here, since drainQueue no longer catches.
-        this.queue.push({
+        this.enqueue({
           id,
           pool: "background",
           start: async () => {
@@ -2045,7 +2249,7 @@ export class AgentManager {
     const problem = this.svc().sessionFileProblem(entry.sessionFile);
     if (problem) {
       // Gone for good: a row that can only ever fail is worse than none.
-      if (!existsSync(entry.sessionFile)) this.tombstones.delete(entry.id);
+      if (!existsSync(entry.sessionFile)) this.deleteTombstoneEntry(entry.id);
       throw new Error(`Cannot resume agent ${entry.id}: ${problem}.`);
     }
     const typeProblem = options?.checkType?.(entry.type);
@@ -2294,21 +2498,9 @@ export class AgentManager {
     return this.agents.get(id);
   }
 
-  /** Handles already in use, so a fresh spawn can pick an unclaimed one. */
+  /** Handles already in use, so a fresh spawn can pick an unclaimed one (O(1)). */
   private takenHandles(): Set<string> {
-    const taken = new Set<string>();
-    for (const record of this.agents.values()) {
-      if (record.handle) taken.add(record.handle);
-      if (record.alias) taken.add(record.alias);
-    }
-    // Tombstones hold their names too: an evicted `@explore` is still
-    // resurrectable, so a later Explore must become `explore-2` rather than
-    // shadowing a conversation the user can still reach.
-    for (const entry of this.tombstones.values()) {
-      if (entry.handle) taken.add(entry.handle);
-      if (entry.alias) taken.add(entry.alias);
-    }
-    return taken;
+    return this.takenHandleSet;
   }
 
   /**
@@ -2357,9 +2549,9 @@ export class AgentManager {
    * when it is itself evicted.
    */
   dropTombstone(idOrHandle: string): void {
-    if (this.tombstones.delete(idOrHandle)) return;
+    if (this.deleteTombstoneEntry(idOrHandle)) return;
     for (const [id, entry] of this.tombstones) {
-      if (entry.handle === idOrHandle) this.tombstones.delete(id);
+      if (entry.handle === idOrHandle) this.deleteTombstoneEntry(id);
     }
   }
 
@@ -2368,16 +2560,34 @@ export class AgentManager {
     return [...this.tombstones.values()].filter(isTopLevelTombstone).sort((a, b) => b.completedAt - a.completedAt);
   }
 
+  /** Read-only cached view of visible agents, newest first (do not mutate). */
+  listAgentsReadonly(): readonly AgentRecord[] {
+    if (this.visibleAgentsCache === undefined) {
+      const all = this.listAllAgentsReadonly();
+      this.visibleAgentsCache = this.visibleOwner === null
+        ? all
+        : all.filter(record => this.isVisible(record));
+    }
+    return this.visibleAgentsCache;
+  }
+
+  private listAllAgentsReadonly(): AgentRecord[] {
+    if (this.allAgentsCache === undefined) {
+      this.allAgentsCache = [...this.agents.values()].sort(
+        (a, b) => b.startedAt - a.startedAt,
+      );
+    }
+    return this.allAgentsCache;
+  }
+
   /** The agents of the session the surfaces show (see {@link setVisibleOwner}), newest first. */
   listAgents(): AgentRecord[] {
-    return this.listAllAgents().filter(record => this.isVisible(record));
+    return this.listAgentsReadonly().slice();
   }
 
   /** Every agent this manager holds, whichever session it belongs to, newest first. */
   listAllAgents(): AgentRecord[] {
-    return [...this.agents.values()].sort(
-      (a, b) => b.startedAt - a.startedAt,
-    );
+    return this.listAllAgentsReadonly().slice();
   }
 
   /**
@@ -2390,7 +2600,7 @@ export class AgentManager {
 
     // Remove from queue if queued. No decrement — the slot was never taken.
     if (record.status === "queued") {
-      this.dequeue(q => q.id === id);
+      this.dequeueById(id);
       this.stopQueued(record, cause);
       return true;
     }
@@ -2413,6 +2623,7 @@ export class AgentManager {
    * off it. A blocking caller learns of the stop from its own tool result.
    */
   private stopQueued(record: AgentRecord, cause?: StopCause): void {
+    this.detachParentAbort(record);
     this.pendingArgs.delete(record.id);
     record.status = "stopped";
     record.stopCause = cause;
@@ -2431,6 +2642,7 @@ export class AgentManager {
     // nothing can observe a session that is half torn down.
     record.session = undefined;
     this.agents.delete(id);
+    this.trackRecordRemoved(record);
     // A failed startup keeps its (rejected) entry so a late awaitStartup still
     // sees it; drop it with the record so the map can't grow unbounded.
     this.startups.delete(id);
@@ -2451,25 +2663,29 @@ export class AgentManager {
   }
 
   private keepTombstone(state: AgentResumeState): void {
-    this.tombstones.set(state.id, state);
+    this.setTombstoneEntry(state);
     this.trimTombstones();
   }
 
   /**
    * Bound the memory a long session can accumulate, per kind (top-level or
    * owned). Oldest first, since the agent someone still wants to reach is the
-   * one they used most recently. One counting pass; the sort runs only for a
-   * kind that is over its cap.
+   * one they used most recently. O(1) when under both caps.
    */
   private trimTombstones(): void {
-    let topLevel = 0;
-    for (const entry of this.tombstones.values()) if (isTopLevelAgent(entry)) topLevel++;
-    const owned = this.tombstones.size - topLevel;
-    for (const [kindIsTopLevel, excessCount] of [[true, topLevel - MAX_TOMBSTONES], [false, owned - MAX_OWNED_TOMBSTONES]] as const) {
+    const topExcess = this.topLevelTombstoneCount - MAX_TOMBSTONES;
+    const ownedExcess = this.ownedTombstoneCount - MAX_OWNED_TOMBSTONES;
+    if (topExcess <= 0 && ownedExcess <= 0) return;
+    for (const [kindIsTopLevel, excessCount] of [[true, topExcess], [false, ownedExcess]] as const) {
       if (excessCount <= 0) continue;
-      const sameKind = [...this.tombstones.values()].filter(entry => isTopLevelAgent(entry) === kindIsTopLevel);
+      const sameKind: AgentResumeState[] = [];
+      for (const entry of this.tombstones.values()) {
+        if (isTopLevelAgent(entry) === kindIsTopLevel) sameKind.push(entry);
+      }
       sameKind.sort((a, b) => a.completedAt - b.completedAt);
-      for (const entry of sameKind.slice(0, excessCount)) this.tombstones.delete(entry.id);
+      for (let i = 0; i < excessCount && i < sameKind.length; i++) {
+        this.deleteTombstoneEntry(sameKind[i].id);
+      }
     }
   }
 
@@ -2487,7 +2703,7 @@ export class AgentManager {
       // In entry order, so a later entry for the same id (a later run) wins.
       const current = this.tombstones.get(state.id);
       if (current && current.completedAt > state.completedAt) continue;
-      this.tombstones.set(state.id, state);
+      this.setTombstoneEntry(state);
     }
     this.trimTombstones();
   }
@@ -2522,7 +2738,9 @@ export class AgentManager {
     // the sense that matters here. A new session means new handles, or
     // `@explore` would silently reach an agent the user never started. Claude
     // Code resets its registry on `/clear` for the same reason.
-    this.tombstones.clear();
+    for (const id of [...this.tombstones.keys()]) {
+      this.deleteTombstoneEntry(id);
+    }
   }
 
   /**
@@ -2531,17 +2749,26 @@ export class AgentManager {
    */
   hasRunning(): boolean {
     for (const run of this.runs.values()) if (this.isVisible(run.record)) return true;
-    return [...this.agents.values()].some(record => isBusy(record) && this.isVisible(record));
+    for (const record of this.agents.values()) {
+      if (isBusy(record) && this.isVisible(record)) return true;
+    }
+    return false;
   }
 
   /** Abort all running and queued agents immediately (`cause`: see {@link abort}). */
   abortAll(cause?: StopCause): number {
     let count = 0;
     // Clear queued agents first
-    const queued = this.queue
-      .map(entry => this.agents.get(entry.id))
-      .filter((record): record is AgentRecord => record?.status === "queued");
-    this.dequeue(() => true);
+    const queued: AgentRecord[] = [];
+    for (const entry of this.bgQueue.values()) {
+      const r = this.agents.get(entry.id);
+      if (r?.status === "queued") queued.push(r);
+    }
+    for (const entry of this.fgQueue.values()) {
+      const r = this.agents.get(entry.id);
+      if (r?.status === "queued") queued.push(r);
+    }
+    this.clearQueue();
     for (const record of queued) {
       this.stopQueued(record, cause);
       count++;
@@ -2619,7 +2846,7 @@ export class AgentManager {
     clearInterval(this.cleanupInterval);
     // Clear queue — via dequeue, so anyone blocked in spawnAndWait is woken
     // rather than left awaiting a gate nothing will ever resolve.
-    this.dequeue(() => true);
+    this.clearQueue();
     // Release anyone waiting on a run, and stop the grace timers: the runs
     // themselves are stopped by their sessions' disposal below.
     for (const run of this.runs.values()) {
@@ -2630,8 +2857,15 @@ export class AgentManager {
     this.runs.clear();
     for (const timer of this.releaseTimers.values()) clearTimeout(timer);
     this.releaseTimers.clear();
+    this.releasedMessageStubs = [];
     const sessions = [...this.agents.values()].filter(record => !this.released.has(record)).map(record => record.session);
     this.agents.clear();
+    this.childrenByParent.clear();
+    this.handleCounts.clear();
+    this.takenHandleSet.clear();
+    this.topLevelTombstoneCount = 0;
+    this.ownedTombstoneCount = 0;
+    this.invalidateAgentCaches();
     this.startups.clear();
     this.pendingArgs.clear();
     if (pi) {
@@ -2648,6 +2882,6 @@ export class AgentManager {
     // Awaited, unlike the eviction path: pi awaits this extension's `session_shutdown`
     // handler and the process exits right after it returns, so anything left unawaited
     // here never runs at all. Bounded — each call carries its own ceiling, concurrently.
-    await Promise.all(sessions.map(session => shutdownChildSession(session)));
+    await Promise.all(sessions.map(session => shutdownChildSession(session, true)));
   }
 }

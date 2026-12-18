@@ -104,10 +104,21 @@ export interface AgentDetails {
 
 // ---- Formatting helpers ----
 
+const styleStartCache = new WeakMap<Theme, Map<string, string>>();
+
 /** Apply foreground styling while restoring it after nested foreground/full ANSI resets. */
 export function fgPreservingNestedStyles(theme: Theme, color: string, text: string): string {
-  const styledEmpty = theme.fg(color, "");
-  const styleStart = styledEmpty.replace(/\u001b\[(?:0|39)m/g, "");
+  if (!text.includes("\u001b")) return theme.fg(color, text);
+  let byColor = styleStartCache.get(theme);
+  if (!byColor) {
+    byColor = new Map();
+    styleStartCache.set(theme, byColor);
+  }
+  let styleStart = byColor.get(color);
+  if (styleStart === undefined) {
+    styleStart = theme.fg(color, "").replace(/\u001b\[(?:0|39)m/g, "");
+    byColor.set(color, styleStart);
+  }
   return theme.fg(color, text.replace(/\u001b\[(?:0|39)m/g, reset => `${reset}${styleStart}`));
 }
 
@@ -227,21 +238,11 @@ export function buildInvocationTags(
   };
 }
 
-/** The first non-blank line of `text`, trimmed, cut to `len` chars with "…". Reads the whole text. */
-function truncateLineSlow(text: string, len: number): string {
-  const line = text.split("\n").find(l => l.trim())?.trim() ?? "";
-  if (line.length <= len) return line;
-  return line.slice(0, len) + "…";
-}
-
 const FIRST_NON_SPACE = /\S/g;
 
 /**
- * Truncate text to a single line, max `len` chars — {@link truncateLineSlow}'s
- * result, reading only about `len` characters past the first non-blank one.
- *
- * It runs on the whole response streamed so far, every frame, so splitting
- * the text made the total cost quadratic in the response length.
+ * Truncate text to a single line, max `len` chars, reading only about `len`
+ * characters past the first non-blank one.
  */
 export function truncateLine(text: string, len = 60): string {
   // The first non-whitespace character starts the first non-blank line:
@@ -254,15 +255,27 @@ export function truncateLine(text: string, len = 60): string {
   if (newline >= 0) return window.slice(0, newline).trim(); // the line ends within len chars
   if (window.length <= len) return window.trim(); // the text ends within len chars
   // The line runs past len. If char len+1 is not whitespace the trimmed line
-  // is longer than len, so the cut is the first len chars. Otherwise trailing
-  // whitespace may follow: rare, so take the exact path.
+  // is longer than len, so the cut is the first len chars. Otherwise scan only
+  // to the end of this first line (never splitting the rest of the message).
   if (/\S/.test(window[len])) return window.slice(0, len) + "…";
-  return truncateLineSlow(text, len);
+  const lineEnd = text.indexOf("\n", first.index + len);
+  const restEnd = lineEnd >= 0 ? lineEnd : text.length;
+  for (let i = first.index + len; i < restEnd; i++) {
+    const c = text.charCodeAt(i);
+    if (c > 32 && c !== 0xa0 && c !== 0xfeff) {
+      return window.slice(0, len) + "…";
+    }
+  }
+  return window.slice(0, len).trim();
 }
 
 /** Build a human-readable activity string from currently-running tools or response text. */
 export function describeActivity(activeTools: Map<string, string>, responseText?: string): string {
-  if (activeTools.size > 0) {
+  if (activeTools.size === 1) {
+    const toolName = activeTools.values().next().value as string;
+    return `${TOOL_DISPLAY[toolName] ?? toolName}…`;
+  }
+  if (activeTools.size > 1) {
     const groups = new Map<string, number>();
     for (const toolName of activeTools.values()) {
       const action = TOOL_DISPLAY[toolName] ?? toolName;
@@ -280,9 +293,10 @@ export function describeActivity(activeTools: Map<string, string>, responseText?
     return parts.join(", ") + "…";
   }
 
-  // No tools active — show truncated response text if available
-  if (responseText && responseText.trim().length > 0) {
-    return truncateLine(responseText);
+  // No tools active — show truncated response text if available (never .trim() the whole rope)
+  if (responseText) {
+    const preview = truncateLine(responseText);
+    if (preview) return preview;
   }
 
   return "thinking…";
@@ -310,6 +324,8 @@ export class AgentWidget {
 
   /** Whether the widget callback is currently registered with the TUI. */
   private widgetRegistered = false;
+  /** When true (RPC mode), publish only the lightweight status bar count and skip widget/ticker work. */
+  private statusOnly = false;
   /** Cached TUI reference from widget factory callback, used for requestRender(). */
   private tui: any | undefined;
   /** Last status bar text, used to avoid redundant setStatus calls. */
@@ -373,12 +389,19 @@ export class AgentWidget {
    *   - `all`: every agent.
    */
   private widgetAgents() {
-    const all = this.manager.listAgents().filter(isTopLevelAgent);
-    switch (this.mode()) {
-      case "off": return [];
-      case "background": return all.filter(a => a.isBackground !== false);
-      default: return all;
+    const mode = this.mode();
+    if (mode === "off") return [];
+    type ListedAgent = ReturnType<AgentManager["listAgents"]>[number];
+    const list = (this.manager as { listAgentsReadonly?: () => readonly ListedAgent[] }).listAgentsReadonly?.() ?? this.manager.listAgents();
+    const out: ListedAgent[] = [];
+    const backgroundOnly = mode === "background";
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!isTopLevelAgent(a)) continue;
+      if (backgroundOnly && a.isBackground === false) continue;
+      out.push(a);
     }
+    return out;
   }
 
   /** Set the UI context (grabbed from first tool execution). */
@@ -388,17 +411,35 @@ export class AgentWidget {
     this.update();
   }
 
-  setUICtx(ctx: UICtx) {
+  setUICtx(ctx: UICtx, options?: { statusOnly?: boolean }) {
+    const nextStatusOnly = options?.statusOnly === true;
     if (ctx !== this.uiCtx) {
       // UICtx changed — the widget registered on the old context is gone.
       // Force re-registration on next update().
       this.uiCtx = ctx;
+      this.statusOnly = nextStatusOnly;
       this.frameCache = undefined;
       this.widgetRegistered = false;
       this.tui = undefined;
       this.theme = undefined;
       this.lastSent = undefined;
       this.lastStatusText = undefined;
+      if (this.statusOnly) {
+        this.ticker.delete(this);
+        this.clearExpiryTimer();
+      }
+    } else if (nextStatusOnly !== this.statusOnly) {
+      this.statusOnly = nextStatusOnly;
+      if (this.statusOnly) {
+        this.ticker.delete(this);
+        this.clearExpiryTimer();
+        if (this.widgetRegistered) {
+          this.uiCtx.setWidget("agents", undefined);
+          this.widgetRegistered = false;
+          this.tui = undefined;
+          this.theme = undefined;
+        }
+      }
     }
   }
 
@@ -407,6 +448,7 @@ export class AgentWidget {
    * Ages finished agents and clears those that have lingered long enough.
    */
   onTurnStart() {
+    if (this.finishedTurnAge.size === 0 && !this.widgetRegistered) return;
     // Age all finished agents
     for (const [id, age] of this.finishedTurnAge) {
       this.finishedTurnAge.set(id, age + 1);
@@ -449,10 +491,10 @@ export class AgentWidget {
   }
 
   /** Check if a finished agent should still be shown in the widget. */
-  private shouldShowFinished(agentId: string, status: string, completedAt: number): boolean {
+  private shouldShowFinished(agentId: string, status: string, completedAt: number, now = Date.now()): boolean {
     const age = this.finishedTurnAge.get(agentId) ?? 0;
     const maxAge = ERROR_STATUSES.has(status) ? AgentWidget.ERROR_LINGER_TURNS : 1;
-    return age < maxAge && Date.now() < AgentWidget.finishedExpiry(status, completedAt);
+    return age < maxAge && now < AgentWidget.finishedExpiry(status, completedAt);
   }
 
   private clearExpiryTimer(): void {
@@ -533,8 +575,9 @@ export class AgentWidget {
     // folds a hidden child's spend into. Reading the tracker while an agent
     // runs and the record once it stops made the figure jump at completion.
     const tokens = getLifetimeTotal(a.lifetimeUsage);
-    const contextPercent = getCachedSessionContextPercent(bg?.session);
-    const tokenText = tokens > 0 ? formatSessionTokens(tokens, contextPercent, theme, a.compactionCount) : "";
+    const tokenText = tokens > 0
+      ? formatSessionTokens(tokens, getCachedSessionContextPercent(bg?.session), theme, a.compactionCount)
+      : "";
     const costText = this.showCost() ? formatCost(getLifetimeCost(a.lifetimeUsage)) : "";
 
     const parts: string[] = [];
@@ -578,29 +621,32 @@ export class AgentWidget {
     return lines.slice();
   }
 
-  private cachedLines(w: number, theme: Theme): string[] {
+  private cachedLines(w: number, theme: Theme, precomputedAgents?: ReturnType<AgentWidget["widgetAgents"]>): string[] {
     const cached = this.frameCache;
     if (cached && cached.width === w && cached.theme === theme) return cached.lines;
-    const lines = this.buildWidgetLines(w, theme);
+    const lines = this.buildWidgetLines(w, theme, precomputedAgents);
     this.frameCache = { width: w, theme, lines };
     return lines;
   }
 
   /** Rebuild the lines and, if `request`, ask for a frame when they differ from the ones the TUI has. */
-  private refresh(advance: boolean, request: boolean) {
+  private refresh(advance: boolean, request: boolean, precomputedAgents?: ReturnType<AgentWidget["widgetAgents"]>) {
     const tui = this.tui;
     const theme = this.theme;
     if (!tui || !theme) return;
     if (advance) this.advanceClock();
-    const lines = this.cachedLines(tui.terminal.columns, theme);
-    if (!request || sameLines(lines, this.lastSent)) return;
+    // When the TUI is already drawing on its own (`!request`), defer line
+    // formatting until `renderWidget()` is actually called by the TUI.
+    if (!request) return;
+    const lines = this.cachedLines(tui.terminal.columns, theme, precomputedAgents);
+    if (sameLines(lines, this.lastSent)) return;
     this.lastSent = lines;
     this.ownFramePending = true;
     tui.requestRender();
   }
 
-  private buildWidgetLines(w: number, theme: Theme): string[] {
-    const allAgents = this.widgetAgents();
+  private buildWidgetLines(w: number, theme: Theme, precomputedAgents?: ReturnType<AgentWidget["widgetAgents"]>): string[] {
+    const allAgents = precomputedAgents ?? this.widgetAgents();
     const running = allAgents.filter(a => a.status === "running");
     const queuedCount = allAgents.reduce((n, a) => a.status === "queued" ? n + 1 : n, 0);
     const finished = allAgents.filter(a =>
@@ -702,9 +748,31 @@ export class AgentWidget {
   update(advance = true, request = true) {
     this.frameCache = undefined;
     if (!this.uiCtx) return;
+    if (this.statusOnly) {
+      let runningCount = 0;
+      let queuedCount = 0;
+      for (const a of this.widgetAgents()) {
+        if (a.status === "running") runningCount++;
+        else if (a.status === "queued") queuedCount++;
+      }
+      let newStatusText: string | undefined;
+      if (runningCount > 0 || queuedCount > 0) {
+        const statusParts: string[] = [];
+        if (runningCount > 0) statusParts.push(`${runningCount} running`);
+        if (queuedCount > 0) statusParts.push(`${queuedCount} queued`);
+        const total = runningCount + queuedCount;
+        newStatusText = `${statusParts.join(", ")} agent${total === 1 ? "" : "s"}`;
+      }
+      if (newStatusText !== this.lastStatusText) {
+        this.uiCtx.setStatus("subagents", newStatusText);
+        this.lastStatusText = newStatusText;
+      }
+      return;
+    }
     const allAgents = this.widgetAgents();
 
     // Lightweight existence checks — full categorization happens in renderWidget()
+    const now = Date.now();
     let runningCount = 0;
     let queuedCount = 0;
     let hasFinished = false;
@@ -712,7 +780,7 @@ export class AgentWidget {
     for (const a of allAgents) {
       if (a.status === "running") { runningCount++; }
       else if (a.status === "queued") { queuedCount++; }
-      else if (a.completedAt && this.shouldShowFinished(a.id, a.status, a.completedAt)) {
+      else if (a.completedAt && this.shouldShowFinished(a.id, a.status, a.completedAt, now)) {
         hasFinished = true;
         nextExpiry = Math.min(nextExpiry, AgentWidget.finishedExpiry(a.status, a.completedAt));
       }
@@ -728,7 +796,7 @@ export class AgentWidget {
     } else {
       this.ticker.delete(this);
       if (hasFinished) {
-        this.expiryTimer = setTimeout(() => { this.expiryTimer = undefined; this.update(); }, Math.max(0, nextExpiry - Date.now()));
+        this.expiryTimer = setTimeout(() => { this.expiryTimer = undefined; this.update(); }, Math.max(0, nextExpiry - now));
         this.expiryTimer.unref?.();
       }
     }
@@ -787,7 +855,13 @@ export class AgentWidget {
       this.widgetRegistered = true;
     } else {
       // Widget already registered — re-render the existing component if its lines changed.
-      this.refresh(advance, request);
+      this.refresh(advance, request, allAgents);
+    }
+    if (this.finishedTurnAge.size > allAgents.length + 16) {
+      const liveIds = new Set(allAgents.map(a => a.id));
+      for (const id of this.finishedTurnAge.keys()) {
+        if (!liveIds.has(id)) this.finishedTurnAge.delete(id);
+      }
     }
   }
 
@@ -795,8 +869,8 @@ export class AgentWidget {
     this.ticker.delete(this);
     this.clearExpiryTimer();
     if (this.uiCtx) {
-      this.uiCtx.setWidget("agents", undefined);
-      this.uiCtx.setStatus("subagents", undefined);
+      if (this.widgetRegistered) this.uiCtx.setWidget("agents", undefined);
+      if (this.lastStatusText !== undefined) this.uiCtx.setStatus("subagents", undefined);
     }
     this.widgetRegistered = false;
     this.tui = undefined;

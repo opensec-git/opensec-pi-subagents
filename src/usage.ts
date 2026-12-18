@@ -162,8 +162,11 @@ export function getSessionTokens(session: SessionLike | undefined): number {
  */
 export function getSessionContextPercent(session: SessionLike | undefined): number | null {
   if (!session) return null;
-  try { return session.getSessionStats().contextUsage?.percent ?? null; }
-  catch { return null; }
+  try {
+    const direct = (session as { getContextUsage?: () => { percent?: number | null } | undefined }).getContextUsage;
+    if (typeof direct === "function") return direct.call(session)?.percent ?? null;
+    return session.getSessionStats().contextUsage?.percent ?? null;
+  } catch { return null; }
 }
 
 /** A session that can also report its events, as pi's `AgentSession` does. */
@@ -176,7 +179,6 @@ export type EventedSessionLike = SessionLike & {
  * what `getContextUsage()` reads: the streaming message only joins the session
  * entries at `message_end`.
  */
-const STREAMING_EVENTS = new Set(["message_update", "tool_execution_update"]);
 /** Upper bound on staleness: for sessions with no events, and as a backstop for evented ones. */
 const CONTEXT_PERCENT_POLL_MS = 1_000;
 const CONTEXT_PERCENT_BACKSTOP_MS = 5_000;
@@ -203,7 +205,10 @@ export function getCachedSessionContextPercent(session: EventedSessionLike | und
     if (typeof session.subscribe === "function") {
       try {
         session.subscribe(event => {
-          if (!STREAMING_EVENTS.has(event?.type)) created.dirty = true;
+          const t = event?.type;
+          if (t === "message_end" || t === "compaction_end" || t === "auto_compaction_end" || t === "session_compact") {
+            created.dirty = true;
+          }
         });
         created.evented = true;
       } catch { /* fall back to polling */ }

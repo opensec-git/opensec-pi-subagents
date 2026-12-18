@@ -494,4 +494,34 @@ describe("buildAgentPrompt", () => {
       expect(prompt.indexOf("<workflow_child>")).toBeGreaterThan(prompt.indexOf("<worktree_isolation>"));
     });
   });
+
+  it("does not return a stale memoized prompt after a same-length edit in the middle of systemPrompt or parentSystemPrompt", () => {
+    const prefix = "A".repeat(80);
+    const suffix = "Z".repeat(80);
+    const cfg1: AgentConfig = {
+      name: "memo-check",
+      description: "Memo check",
+      builtinToolNames: [],
+      extensions: true,
+      skills: true,
+      systemPrompt: `${prefix}MIDDLE_ONE${suffix}`,
+      promptMode: "append",
+      inheritContext: false,
+      runInBackground: false,
+      isolated: false,
+    };
+    const cfg2: AgentConfig = { ...cfg1, systemPrompt: `${prefix}MIDDLE_TWO${suffix}` };
+    const parent1 = `${prefix}PARENT_AAA${suffix}`;
+    const parent2 = `${prefix}PARENT_BBB${suffix}`;
+
+    const out1 = buildAgentPrompt(cfg1, "/workspace", env, parent1);
+    const out2 = buildAgentPrompt(cfg2, "/workspace", env, parent1);
+    const out3 = buildAgentPrompt(cfg1, "/workspace", env, parent2);
+
+    expect(out1).toContain("MIDDLE_ONE");
+    expect(out2).toContain("MIDDLE_TWO");
+    expect(out2).not.toContain("MIDDLE_ONE");
+    expect(out3).toContain("PARENT_BBB");
+    expect(out3).not.toContain("PARENT_AAA");
+  });
 });

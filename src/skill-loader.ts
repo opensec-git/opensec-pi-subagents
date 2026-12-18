@@ -19,10 +19,11 @@
  */
 
 import type { Dirent } from "node:fs";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { createDiscoveryCache } from "./discovery-cache.js";
 import { isSymlink, isUnsafeName, safeReadFile } from "./memory.js";
 
 export interface PreloadedSkill {
@@ -31,53 +32,54 @@ export interface PreloadedSkill {
 }
 
 /**
- * `project: false` skips the two project roots — the parent session does not
- * trust the project, and Pi loads no project skills there either.
+ * Single-pass BFS index of directory skills (`<root>/.../<name>/SKILL.md`) per
+ * root, preserving deterministic BFS + byte-order precedence (first match wins).
+ * Validated on every access against every traversed directory's stat fingerprint
+ * so newly added or renamed skills are visible immediately with zero stale cache.
  */
-export function preloadSkills(skillNames: string[], cwd: string, options: { project?: boolean } = {}): PreloadedSkill[] {
-  const project = options.project !== false;
-  return skillNames.map((name) => ({ name, content: loadSkillContent(name, cwd, project) }));
+interface CachedSkillRootIndex {
+  watchedDirs: Array<{ path: string; fp: string }>;
+  dirs: Map<string, string[]>;
 }
+const skillDirIndexCache = new Map<string, CachedSkillRootIndex>();
 
-function loadSkillContent(name: string, cwd: string, project: boolean): string {
-  if (isUnsafeName(name)) {
-    return `(Skill "${name}" skipped: name contains path traversal characters)`;
+function dirFingerprint(path: string): string | undefined {
+  try {
+    const s = statSync(path, { bigint: true });
+    return `${s.dev}:${s.ino}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch {
+    return undefined;
   }
-  const roots = [
-    ...(project
-      ? [
-          join(cwd, ".pi", "skills"), // project — Pi standard
-          join(cwd, ".agents", "skills"), // project — Agent Skills spec
-        ]
-      : []),
-    join(getAgentDir(), "skills"), // user — Pi standard
-    join(homedir(), ".agents", "skills"), // user — Agent Skills spec
-    join(homedir(), ".pi", "skills"), // legacy global, pre-Pi
-  ];
-  for (const root of roots) {
-    const content = findInRoot(root, name);
-    if (content !== undefined) return content;
+}
+
+function isSkillIndexFresh(cached: CachedSkillRootIndex): boolean {
+  for (let i = 0; i < cached.watchedDirs.length; i++) {
+    const w = cached.watchedDirs[i];
+    if (dirFingerprint(w.path) !== w.fp) return false;
   }
-  return project
-    ? `(Skill "${name}" not found in .pi/skills/, .agents/skills/, or global skill locations)`
-    : `(Skill "${name}" not found in global skill locations; project skills are not loaded because this project is not trusted)`;
+  return true;
 }
 
-function findInRoot(root: string, name: string): string | undefined {
-  if (isSymlink(root)) return undefined; // reject symlinked roots entirely
-  const flat = safeReadFile(join(root, `${name}.md`))?.trim();
-  if (flat !== undefined) return flat;
-  return findSkillDirectory(root, name);
-}
+const readSkillFile = createDiscoveryCache<string | undefined>(
+  (path) => safeReadFile(path)?.trim(),
+  256,
+);
 
-/** BFS under `root` for a directory named `name` containing `SKILL.md`. Pi-conforming filters. */
-function findSkillDirectory(root: string, name: string): string | undefined {
-  if (!existsSync(root)) return undefined;
+function getRootSkillDirIndex(root: string): Map<string, string[]> {
+  const cached = skillDirIndexCache.get(root);
+  if (cached && isSkillIndexFresh(cached)) {
+    return cached.dirs;
+  }
+
+  const dirs = new Map<string, string[]>();
+  const watchedDirs: Array<{ path: string; fp: string }> = [];
   const queue: string[] = [root];
+  let head = 0;
 
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (current === undefined) continue;
+  while (head < queue.length) {
+    const current = queue[head++];
+    const fp = dirFingerprint(current);
+    if (fp !== undefined) watchedDirs.push({ path: current, fp });
 
     let entries: Dirent<string>[];
     try {
@@ -89,25 +91,87 @@ function findSkillDirectory(root: string, name: string): string | undefined {
     // Deterministic byte-order traversal — locale-independent.
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-    for (const entry of entries) {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
       if (!entry.isDirectory()) continue;
       if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
 
       // Symlinked dirs already filtered by entry.isDirectory() — Dirent uses lstat semantics.
       const path = join(current, entry.name);
       const skillMd = join(path, "SKILL.md");
-      const isSkillDir = existsSync(skillMd);
-
-      if (isSkillDir) {
-        if (entry.name === name) {
-          const content = safeReadFile(skillMd)?.trim();
-          if (content !== undefined) return content;
+      if (existsSync(skillMd)) {
+        let list = dirs.get(entry.name);
+        if (!list) {
+          list = [];
+          dirs.set(entry.name, list);
         }
+        list.push(skillMd);
         continue; // Pi rule: skills don't nest — don't descend into a skill dir
       }
 
       queue.push(path);
     }
   }
-  return undefined;
+
+  skillDirIndexCache.set(root, { watchedDirs, dirs });
+  if (skillDirIndexCache.size > 64) {
+    const oldest = skillDirIndexCache.keys().next().value;
+    if (oldest !== undefined) skillDirIndexCache.delete(oldest);
+  }
+  return dirs;
+}
+
+function readCachedSkill(filePath: string): string | undefined {
+  try {
+    return readSkillFile(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `project: false` skips the two project roots — the parent session does not
+ * trust the project, and Pi loads no project skills there either.
+ */
+export function preloadSkills(skillNames: string[], cwd: string, options: { project?: boolean } = {}): PreloadedSkill[] {
+  const project = options.project !== false;
+  if (skillNames.length === 0) return [];
+  const roots = [
+    ...(project
+      ? [
+          join(cwd, ".pi", "skills"), // project — Pi standard
+          join(cwd, ".agents", "skills"), // project — Agent Skills spec
+        ]
+      : []),
+    join(getAgentDir(), "skills"), // user — Pi standard
+    join(homedir(), ".agents", "skills"), // user — Agent Skills spec
+    join(homedir(), ".pi", "skills"), // legacy global, pre-Pi
+  ];
+  const validRoots: string[] = [];
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    if (existsSync(root) && !isSymlink(root)) validRoots.push(root);
+  }
+  return skillNames.map((name) => ({ name, content: loadSkillContent(name, validRoots, project) }));
+}
+
+function loadSkillContent(name: string, validRoots: readonly string[], project: boolean): string {
+  if (isUnsafeName(name)) {
+    return `(Skill "${name}" skipped: name contains path traversal characters)`;
+  }
+  for (let i = 0; i < validRoots.length; i++) {
+    const root = validRoots[i];
+    const flat = readCachedSkill(join(root, `${name}.md`));
+    if (flat !== undefined) return flat;
+    const candidates = getRootSkillDirIndex(root).get(name);
+    if (candidates) {
+      for (let j = 0; j < candidates.length; j++) {
+        const content = readCachedSkill(candidates[j]);
+        if (content !== undefined) return content;
+      }
+    }
+  }
+  return project
+    ? `(Skill "${name}" not found in .pi/skills/, .agents/skills/, or global skill locations)`
+    : `(Skill "${name}" not found in global skill locations; project skills are not loaded because this project is not trusted)`;
 }

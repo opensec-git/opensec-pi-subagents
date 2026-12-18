@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-19
+
+### Changed
+
+- **50 to 100 agents at once.** Startup, spawning, memory, worktrees and the UI were reworked for sessions that run
+  dozens of agents together. Measured on Linux x86-64 with 100 concurrent agents: all done in 1.2 s instead of 4.8 s,
+  spawning 3.2x faster, RPC lag (p95) 129 ms instead of 2.4 s, peak memory 309 MB instead of 1,043 MB and 137 MB instead
+  of 786 MB once they settle, total CPU 3.5 s instead of 10.0 s.
+  - A finished agent's session is released from memory after a short wait; its viewer still opens and shows the
+    conversation, read back from its session file when it is no longer held in memory.
+  - Command output is collected as bytes and decoded once (a multi-byte character split between reads now decodes).
+  - Prompt building is cached by a hash of the full prompt text.
+  - In RPC mode the extension publishes only its status line ("N running agents"), not the widget.
+  - Worktree checkouts are limited to a few at once; a failed `git commit` falls back to the placeholder author only
+    when the identity is missing.
+- Development and the main CI job use Pi 1.10.0; `compat-floor-pi` still runs the suite on Pi 1.1.0, the floor the peer
+  range claims.
+
+### Fixed
+
+- **The headless hold's poll refusal reads commands more closely.** A `sleep 900` inside the arguments of `grep`, `rg`,
+  `ag`, `git grep` or `git log` is a pattern, not a wait; `$(...)`, backquotes and `<(...)` inside `echo`, `printf` or a
+  search still run and still count; a loop whose `do` is on the next line is read, and every `for` loop counts, not only
+  the first.
+- The task directory keeps mode 0700 when it is recreated after being removed, and on Windows a saved trust decision
+  matches its folder whatever the letter case.
+- Viewing an agent whose session was released no longer fails.
+
 ## [0.20.13] - 2026-11-24
 
 > **⚠️ Behavior change — `pi -p` and JSON mode (and SDK hosts, which report pi's default print mode) now stay open while background agents run.** The TUI and RPC mode are unchanged. The extension holds the run's last boundary and hands each completion to the main agent as it lands. Set `PI_SUBAGENTS_HOLD=0` to restore the old behavior. Hosts that loaded the OpenSec scan runtime's `headless-hold.ts` extension must drop it: both would hold.

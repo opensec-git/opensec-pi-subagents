@@ -1029,6 +1029,7 @@ export class WorkflowDialog implements Component {
   private spinnerFrame = 0;
   private timer: ReturnType<typeof setInterval> | undefined;
   private closed = false;
+  private paused = false;
 
   constructor(
     private tui: TUI,
@@ -1040,10 +1041,18 @@ export class WorkflowDialog implements Component {
   ) {
     this.state = initialWorkflowDialogState(initialPhaseIndex);
     this.timer = setInterval(() => {
+      if (this.closed || this.paused) return;
+      const status = this.source().task.status;
+      if (status !== "running") return;
       this.spinnerFrame++;
-      if (!this.closed) this.tui.requestRender();
+      this.tui.requestRender();
     }, WORKFLOW_DIALOG_SPINNER_MS);
     this.timer.unref?.();
+  }
+
+  /** Pause spinner ticks while another overlay (e.g. ConversationViewer) covers this dialog. */
+  setPaused(paused: boolean): void {
+    this.paused = paused;
   }
 
   handleInput(data: string): void {

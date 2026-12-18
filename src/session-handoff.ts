@@ -38,7 +38,7 @@ import { existsSync } from "node:fs";
 import { type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 
 /** The package version this code ships in. `test/session-handoff.test.ts` keeps it equal to package.json. */
-export const PACKAGE_VERSION = "0.20.13";
+export const PACKAGE_VERSION = "0.21.0";
 
 /** Bumped when the shape of a parked entry changes within one version (never in a release). */
 export const HANDOFF_PROTOCOL = 1;
@@ -155,6 +155,26 @@ export function appendToSessionFile(file: string | undefined, customType: string
   if (!isSessionOnDisk(file)) return false;
   try {
     SessionManager.open(file).appendCustomEntry(customType, data);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Append multiple custom entries to a single non-open session file in one open/parse
+ * instead of re-reading and re-parsing the entire JSONL per agent.
+ */
+export function appendEntriesToSessionFile(
+  file: string | undefined,
+  entries: ReadonlyArray<{ customType: string; data: unknown }>,
+): boolean {
+  if (entries.length === 0 || !isSessionOnDisk(file)) return false;
+  try {
+    const sm = SessionManager.open(file);
+    for (let i = 0; i < entries.length; i++) {
+      sm.appendCustomEntry(entries[i].customType, entries[i].data);
+    }
     return true;
   } catch {
     return false;

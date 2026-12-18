@@ -25,12 +25,75 @@ import type { AgentConfig, IsolationMode, MemoryScope, ThinkingLevel } from "./t
  */
 const RESERVED_IN_TYPE = ":";
 
+interface ParsedAgentFile {
+  frontmatter: Record<string, unknown>;
+  body: string;
+  declared: string | undefined;
+  displayName: string | undefined;
+  color: string | undefined;
+  description: string | undefined;
+  builtinToolNames: string[];
+  extSelectors: string[] | undefined;
+  disallowedTools: string[] | undefined;
+  extensions: true | string[] | false;
+  excludeExtensions: string[] | undefined;
+  skills: true | string[] | false;
+  model: string | undefined;
+  thinking: ThinkingLevel | undefined;
+  maxTurns: number | undefined;
+  persistSession: boolean | undefined;
+  outputTranscript: boolean | undefined;
+  sessionDir: string | undefined;
+  allowedSubagents: "all" | string[] | undefined;
+  systemPrompt: string;
+  promptMode: "append" | "replace";
+  inheritContext: boolean | undefined;
+  runInBackground: boolean | undefined;
+  isolated: boolean | undefined;
+  memory: MemoryScope | undefined;
+  isolation: IsolationMode | undefined;
+  enabled: boolean;
+}
+
 const readAgentDirectory = createDiscoveryCache(
   (path) => readdirSync(path).filter(f => f.endsWith(".md")),
   64,
 );
-const readParsedAgent = createDiscoveryCache(
-  (path) => parseAgentFrontmatter<Record<string, unknown>>(readFileSync(path, "utf-8")),
+const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
+  (path) => {
+    const parsed = parseAgentFrontmatter<Record<string, unknown>>(readFileSync(path, "utf-8"));
+    const fm = parsed.frontmatter;
+    const { builtinToolNames, extSelectors } = parseToolsField(fm.tools);
+    return {
+      frontmatter: fm,
+      body: parsed.body,
+      declared: str(fm.name)?.trim(),
+      displayName: str(fm.display_name),
+      color: str(fm.color),
+      description: str(fm.description),
+      builtinToolNames,
+      extSelectors,
+      disallowedTools: csvListOptional(fm.disallowed_tools),
+      extensions: inheritField(fm.extensions ?? fm.inherit_extensions),
+      excludeExtensions: csvListOptional(fm.exclude_extensions),
+      skills: inheritField(fm.skills ?? fm.inherit_skills),
+      model: str(fm.model),
+      thinking: str(fm.thinking) as ThinkingLevel | undefined,
+      maxTurns: nonNegativeInt(fm.max_turns),
+      persistSession: fm.persist_session != null ? fm.persist_session === true : undefined,
+      outputTranscript: fm.output_transcript != null ? fm.output_transcript !== false : undefined,
+      sessionDir: str(fm.session_dir),
+      allowedSubagents: parseAllowedSubagents(fm.allowed_subagents),
+      systemPrompt: parsed.body.trim(),
+      promptMode: fm.prompt_mode === "append" ? "append" : "replace",
+      inheritContext: fm.inherit_context != null ? fm.inherit_context === true : undefined,
+      runInBackground: fm.run_in_background != null ? fm.run_in_background === true : undefined,
+      isolated: fm.isolated != null ? fm.isolated === true : undefined,
+      memory: parseMemory(fm.memory),
+      isolation: parseIsolation(fm.isolation),
+      enabled: fm.enabled !== false,
+    };
+  },
 );
 
 /**
@@ -102,7 +165,7 @@ export function projectAgentNames(cwd: string): string[] {
     for (const file of files) {
       let declared: string | undefined;
       try {
-        declared = str(readParsedAgent(join(dir, file)).frontmatter.name)?.trim();
+        declared = readParsedAgent(join(dir, file)).declared;
       } catch { /* the filename stands in, as when loading */ }
       names.add(declared || basename(file, ".md"));
     }
@@ -131,12 +194,11 @@ function loadFromDir(dir: string, agents: Map<string, AgentConfig>, source: "pro
       warnSkippedOverride(filenameType, agents);
       continue;
     }
-    const { frontmatter: fm, body } = parsed;
 
     // Claude Code's rule: `name:` IS the agent type, and the filename need not
     // match. Absent, the filename stands in — Claude Code requires the field,
     // but most files here predate it and must keep loading.
-    const declared = str(fm.name)?.trim();
+    const declared = parsed.declared;
     if (declared?.includes(RESERVED_IN_TYPE)) {
       // Refusing beats silently substituting: the file would otherwise load
       // under its filename, so `Agent({subagent_type})` would succeed against
@@ -156,37 +218,35 @@ function loadFromDir(dir: string, agents: Map<string, AgentConfig>, source: "pro
     // filename-derived one down with it.
     const name = declared || filenameType;
 
-    const { builtinToolNames, extSelectors } = parseToolsField(fm.tools);
-
     agents.set(name, {
       name,
       // Only `display_name` now: `name` is the type, and `getConfig` already
       // falls back to the type when no label is set — so a Claude Code file
       // with `name: code-reviewer` still badges as "code-reviewer".
-      displayName: str(fm.display_name),
-      color: str(fm.color),
-      description: str(fm.description) ?? name,
-      builtinToolNames,
-      extSelectors,
-      disallowedTools: csvListOptional(fm.disallowed_tools),
-      extensions: inheritField(fm.extensions ?? fm.inherit_extensions),
-      excludeExtensions: csvListOptional(fm.exclude_extensions),
-      skills: inheritField(fm.skills ?? fm.inherit_skills),
-      model: str(fm.model),
-      thinking: str(fm.thinking) as ThinkingLevel | undefined,
-      maxTurns: nonNegativeInt(fm.max_turns),
-      persistSession: fm.persist_session != null ? fm.persist_session === true : undefined,
-      outputTranscript: fm.output_transcript != null ? fm.output_transcript !== false : undefined,
-      sessionDir: str(fm.session_dir),
-      allowedSubagents: parseAllowedSubagents(fm.allowed_subagents),
-      systemPrompt: body.trim(),
-      promptMode: fm.prompt_mode === "append" ? "append" : "replace",
-      inheritContext: fm.inherit_context != null ? fm.inherit_context === true : undefined,
-      runInBackground: fm.run_in_background != null ? fm.run_in_background === true : undefined,
-      isolated: fm.isolated != null ? fm.isolated === true : undefined,
-      memory: parseMemory(fm.memory),
-      isolation: parseIsolation(fm.isolation),
-      enabled: fm.enabled !== false,  // default true; explicitly false disables
+      displayName: parsed.displayName,
+      color: parsed.color,
+      description: parsed.description ?? name,
+      builtinToolNames: [...parsed.builtinToolNames],
+      extSelectors: parsed.extSelectors ? [...parsed.extSelectors] : undefined,
+      disallowedTools: parsed.disallowedTools ? [...parsed.disallowedTools] : undefined,
+      extensions: Array.isArray(parsed.extensions) ? [...parsed.extensions] : parsed.extensions,
+      excludeExtensions: parsed.excludeExtensions ? [...parsed.excludeExtensions] : undefined,
+      skills: Array.isArray(parsed.skills) ? [...parsed.skills] : parsed.skills,
+      model: parsed.model,
+      thinking: parsed.thinking,
+      maxTurns: parsed.maxTurns,
+      persistSession: parsed.persistSession,
+      outputTranscript: parsed.outputTranscript,
+      sessionDir: parsed.sessionDir,
+      allowedSubagents: Array.isArray(parsed.allowedSubagents) ? [...parsed.allowedSubagents] : parsed.allowedSubagents,
+      systemPrompt: parsed.systemPrompt,
+      promptMode: parsed.promptMode,
+      inheritContext: parsed.inheritContext,
+      runInBackground: parsed.runInBackground,
+      isolated: parsed.isolated,
+      memory: parsed.memory,
+      isolation: parsed.isolation,
+      enabled: parsed.enabled,
       source,
       sourcePath: path,
     });
@@ -220,11 +280,89 @@ function loadFromDir(dir: string, agents: Map<string, AgentConfig>, source: "pro
  * content — normalising it at the boundary keeps one behaviour across the whole
  * supported peer range instead of forking on what happens to be installed.
  */
-export function parseAgentFrontmatter<T extends Record<string, unknown>>(content: string): { frontmatter: T; body: string } {
-  return parseFrontmatter<T>(content.startsWith("\uFEFF") ? content.slice(1) : content);
+const SIMPLE_KEY_RE = /^[A-Za-z0-9_-]+$/;
+const SIMPLE_INT_RE = /^(?:0|[1-9]\d*)$/;
+const YAML_COMPLEX_LEAD = new Set(["'", "\"", "[", "{", "|", ">", "&", "*", "!", "%", "@", "`", "?", "-", ":", "#"]);
+const YAML_SPECIAL_SCALARS = new Set(["~", "null", "Null", "NULL", "True", "TRUE", "False", "FALSE", ".inf", "-.inf", "+.inf", ".Inf", "-.Inf", "+.Inf", ".INF", "-.INF", "+.INF", ".nan", ".NaN", ".NAN"]);
+
+/**
+ * Fast-path parser for flat single-line `key: scalar` YAML frontmatter.
+ * Avoids booting the full `yaml` library (~5.5 ms cold) for the 99% case of
+ * simple agent `.md` files. Bails out (`undefined`) to `parseFrontmatter` on
+ * any complex YAML construct (quotes, multiline, lists, flow collections,
+ * anchors, comments in values, nested mappings, or non-integer numbers).
+ */
+function tryFastParseFrontmatter<T extends Record<string, unknown>>(
+  content: string,
+): { frontmatter: T; body: string } | undefined {
+  const normalized = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!normalized.startsWith("---")) {
+    return { frontmatter: {} as T, body: normalized };
+  }
+  if (normalized.length > 3 && normalized[3] !== "\n") {
+    return undefined;
+  }
+  const closeIdx = normalized.indexOf("\n---", 3);
+  if (closeIdx === -1) return { frontmatter: {} as T, body: normalized };
+  const afterClose = closeIdx + 4;
+  if (afterClose < normalized.length && normalized[afterClose] !== "\n") {
+    return undefined;
+  }
+  const yamlBlock = closeIdx <= 3 ? "" : normalized.slice(4, closeIdx);
+  const body = normalized.slice(afterClose).trim();
+  if (yamlBlock.length === 0) {
+    return { frontmatter: {} as T, body };
+  }
+  const frontmatter: Record<string, unknown> = {};
+  const lines = yamlBlock.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.length === 0) continue;
+    const first = line[0];
+    if (first === " " || first === "\t") return undefined;
+    if (first === "#") continue;
+    const colon = line.indexOf(":");
+    if (colon <= 0) return undefined;
+    const key = line.slice(0, colon);
+    if (!SIMPLE_KEY_RE.test(key)) return undefined;
+    const rest = line.slice(colon + 1);
+    if (rest.length > 0 && rest[0] !== " " && rest[0] !== "\t") return undefined;
+    const val = rest.trim();
+    if (val.length === 0) {
+      frontmatter[key] = null;
+      continue;
+    }
+    if (
+      YAML_COMPLEX_LEAD.has(val[0])
+      || YAML_SPECIAL_SCALARS.has(val)
+      || val.includes(" #")
+      || val.includes(": ")
+      || val.endsWith(":")
+      || val.includes("\t")
+    ) {
+      return undefined;
+    }
+    if (val === "true") {
+      frontmatter[key] = true;
+    } else if (val === "false") {
+      frontmatter[key] = false;
+    } else if (SIMPLE_INT_RE.test(val)) {
+      frontmatter[key] = Number(val);
+    } else if (/^[+-]?(?:0[xXoO]|\d+\.\d*|\.\d+|\d+[eE])/.test(val)) {
+      return undefined;
+    } else {
+      frontmatter[key] = val;
+    }
+  }
+  return { frontmatter: frontmatter as T, body };
 }
 
-function readAgentFile(path: string, strict: boolean): { frontmatter: Record<string, unknown>; body: string } | undefined {
+export function parseAgentFrontmatter<T extends Record<string, unknown>>(content: string): { frontmatter: T; body: string } {
+  const stripped = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  return tryFastParseFrontmatter<T>(stripped) ?? parseFrontmatter<T>(stripped);
+}
+
+function readAgentFile(path: string, strict: boolean): ParsedAgentFile | undefined {
   try {
     return readParsedAgent(path);
   } catch (err) {

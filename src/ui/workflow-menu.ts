@@ -68,9 +68,10 @@ export async function showWorkflowDialog(
    * closes.
    */
   let overlay: { setHidden(hidden: boolean): void } | undefined;
+  let dialog: WorkflowDialog | undefined;
   await ctx.ui.custom<undefined>(
-    (tui, theme, _keybindings, done) =>
-      new WorkflowDialog(
+    (tui, theme, _keybindings, done) => {
+      dialog = new WorkflowDialog(
         tui,
         // Re-read on every render: the run is in the background, so the
         // dialog has to follow it rather than snapshot it at open time.
@@ -127,6 +128,7 @@ export async function showWorkflowDialog(
               return;
             }
             overlay?.setHidden(true);
+            dialog?.setPaused(true);
             // Caught before the `finally`, so a viewer that fails to open
             // still un-hides the dialog and cannot surface as an unhandled
             // rejection out of a detached promise.
@@ -135,10 +137,15 @@ export async function showWorkflowDialog(
                 `Could not open the conversation: ${err instanceof Error ? err.message : String(err)}`,
                 "warning",
               ))
-              .finally(() => overlay?.setHidden(false));
+              .finally(() => {
+                dialog?.setPaused(false);
+                overlay?.setHidden(false);
+              });
           },
         },
-      ),
+      );
+      return dialog;
+    },
     {
       overlay: true,
       overlayOptions: { anchor: "center", width: "90%", maxHeight: `${VIEWPORT_HEIGHT_PCT}%` },

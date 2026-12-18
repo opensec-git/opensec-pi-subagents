@@ -37,6 +37,9 @@ export function encodeCwd(cwd: string): string {
     .replace(/^-+/, "");           // strip leading dashes (POSIX root, UNC)
 }
 
+const ensuredTaskDirs = new Set<string>();
+let ensuredRootDir: string | undefined;
+
 /**
  * The per-session scratch directory, created if missing.
  * Mirrors Claude Code's layout: /tmp/{prefix}-{uid}/{encoded-cwd}/{sessionId}/tasks
@@ -44,9 +47,7 @@ export function encodeCwd(cwd: string): string {
  * Shared with the workflow tool, which persists each invocation's script here so
  * iterating on one is edit-file-then-rerun — the same convention, one directory.
  */
-export function sessionTaskDir(cwd: string, sessionId: string): string {
-  const encoded = encodeCwd(cwd);
-  const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
+function ensureTaskRootAndDir(root: string, dir: string): void {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   // chmod is a no-op on Windows and throws on some Windows filesystems.
   // On Unix we still want to enforce 0o700 past umask, so only swallow on Windows.
@@ -55,8 +56,23 @@ export function sessionTaskDir(cwd: string, sessionId: string): string {
   } catch (err) {
     if (process.platform !== "win32") throw err;
   }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+export function sessionTaskDir(cwd: string, sessionId: string): string {
+  const encoded = encodeCwd(cwd);
+  const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
   const dir = join(root, encoded, sessionId, "tasks");
-  mkdirSync(dir, { recursive: true });
+  if (ensuredRootDir === root && ensuredTaskDirs.has(dir)) {
+    return dir;
+  }
+  ensureTaskRootAndDir(root, dir);
+  ensuredRootDir = root;
+  if (ensuredTaskDirs.size >= 64) {
+    const oldest = ensuredTaskDirs.values().next().value;
+    if (oldest !== undefined) ensuredTaskDirs.delete(oldest);
+  }
+  ensuredTaskDirs.add(dir);
   return dir;
 }
 
@@ -77,7 +93,17 @@ export function createOutputFilePath(cwd: string, agentId: string, sessionId: st
 export function ensureOutputFile(path: string): void {
   try {
     appendFileSync(path, "", "utf-8");
-  } catch { /* ignore — streaming writes are best-effort too */ }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      try {
+        ensuredRootDir = undefined;
+        ensuredTaskDirs.clear();
+        const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
+        ensureTaskRootAndDir(root, join(path, ".."));
+        appendFileSync(path, "", "utf-8");
+      } catch { /* ignore — streaming writes are best-effort too */ }
+    }
+  }
 }
 
 /** Write the initial user prompt entry. */
@@ -90,7 +116,21 @@ export function writeInitialEntry(path: string, agentId: string, prompt: string,
     timestamp: new Date().toISOString(),
     cwd,
   };
-  writeFileSync(path, JSON.stringify(entry) + "\n", "utf-8");
+  const payload = JSON.stringify(entry) + "\n";
+  try {
+    writeFileSync(path, payload, "utf-8");
+  } catch (err) {
+    // If a cached task dir was removed externally, clear cache, recreate root + dir with 0o700, and retry once.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      ensuredRootDir = undefined;
+      ensuredTaskDirs.clear();
+      const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
+      ensureTaskRootAndDir(root, join(path, ".."));
+      writeFileSync(path, payload, "utf-8");
+    } else {
+      throw err;
+    }
+  }
 }
 
 /**
@@ -127,6 +167,8 @@ export function streamToOutputFile(
     }
     // One write per flush, not one per message: a turn with many tool results
     // is a single synchronous append on pi's event loop. Same lines, same order.
+    if (writtenCount >= messages.length) return;
+    const timestamp = new Date().toISOString();
     let chunk = "";
     while (writtenCount < messages.length) {
       const msg = messages[writtenCount];
@@ -137,7 +179,7 @@ export function streamToOutputFile(
         agentId,
         type: msg.role === "assistant" ? "assistant" : msg.role === "user" ? "user" : "toolResult",
         message: msg,
-        timestamp: new Date().toISOString(),
+        timestamp,
         cwd,
       };
       chunk += JSON.stringify(entry) + "\n";
@@ -149,20 +191,16 @@ export function streamToOutputFile(
   };
 
   const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-    if (event.type === "turn_end") flush();
-    // Compaction replaces session.messages with a shorter, summarized array,
-    // leaving writtenCount past the new end — without re-anchoring, the flush
-    // loop would never match again and streaming would halt for good (#145).
-    // Flush before it runs so any not-yet-flushed tail still reaches the file,
-    // then re-anchor to the rebuilt array once it lands. The re-anchor is
-    // deferred a microtask because on the overflow-retry path pi trims the
-    // trailing error assistant message AFTER emitting compaction_end —
-    // anchoring synchronously would sit one past the trimmed array and skip
-    // the first post-compaction message. Aborted/failed compactions leave
-    // session.messages untouched, so only successful ones re-anchor.
-    if (event.type === "compaction_start") flush();
-    if (event.type === "compaction_end" && !event.aborted && event.result) {
-      queueMicrotask(() => { writtenCount = session.messages.length; });
+    switch (event.type) {
+      case "turn_end":
+      case "compaction_start":
+        flush();
+        break;
+      case "compaction_end":
+        if (!event.aborted && event.result) {
+          queueMicrotask(() => { writtenCount = session.messages.length; });
+        }
+        break;
     }
   });
 

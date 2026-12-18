@@ -44,10 +44,29 @@ export interface PromptTool {
  */
 export function stripToolLines(prompt: string, tools: readonly PromptTool[]): string {
   if (tools.length === 0) return prompt;
-  const prefixes = tools.map((t) => `- ${t.name}: `);
-  const guidelines = new Set(tools.flatMap((t) => (t.promptGuidelines ?? []).map((g) => `- ${g.trim()}`)));
-  return prompt
-    .split("\n")
-    .filter((line) => !prefixes.some((p) => line.startsWith(p)) && !guidelines.has(line.trim()))
-    .join("\n");
+  const toolNames = new Set<string>();
+  const guidelines = new Set<string>();
+  for (let i = 0; i < tools.length; i++) {
+    const t = tools[i];
+    toolNames.add(t.name);
+    const gs = t.promptGuidelines;
+    if (gs) {
+      for (let j = 0; j < gs.length; j++) {
+        guidelines.add(`- ${gs[j].trim()}`);
+      }
+    }
+  }
+  const hasGuidelines = guidelines.size > 0;
+  const lines = prompt.split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith("- ")) {
+      const colonIdx = line.indexOf(": ", 2);
+      if (colonIdx !== -1 && toolNames.has(line.slice(2, colonIdx))) continue;
+    }
+    if (hasGuidelines && guidelines.has(line.trim())) continue;
+    out.push(line);
+  }
+  return out.length === lines.length ? prompt : out.join("\n");
 }
