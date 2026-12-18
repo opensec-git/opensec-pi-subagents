@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-19
+
+### Changed
+
+- **50 to 100 agents at once.** Startup, spawning, memory, worktrees and the UI were reworked for sessions that run
+  dozens of agents together. Measured on Linux x86-64 with 100 concurrent agents: all done in 1.2 s instead of 4.8 s,
+  spawning 3.2x faster, RPC lag (p95) 129 ms instead of 2.4 s, peak memory 309 MB instead of 1,043 MB and 137 MB instead
+  of 786 MB once they settle, total CPU 3.5 s instead of 10.0 s.
+  - A finished agent's session is released from memory after a short wait; its viewer still opens and shows the
+    conversation, read back from its session file when it is no longer held in memory.
+  - Command output is collected as bytes and decoded once (a multi-byte character split between reads now decodes).
+  - Prompt building is cached by a hash of the full prompt text.
+  - In RPC mode the extension publishes only its status line ("N running agents"), not the widget.
+  - Worktree checkouts are limited to a few at once; a failed `git commit` falls back to the placeholder author only
+    when the identity is missing.
+- Development and the main CI job use Pi 1.10.0; `compat-floor-pi` still runs the suite on Pi 1.1.0, the floor the peer
+  range claims.
+
+### Fixed
+
+- **The headless hold's poll refusal reads commands more closely.** A `sleep 900` inside the arguments of `grep`, `rg`,
+  `ag`, `git grep` or `git log` is a pattern, not a wait; `$(...)`, backquotes and `<(...)` inside `echo`, `printf` or a
+  search still run and still count; a loop whose `do` is on the next line is read, and every `for` loop counts, not only
+  the first.
+- The task directory keeps mode 0700 when it is recreated after being removed, and on Windows a saved trust decision
+  matches its folder whatever the letter case.
+- Viewing an agent whose session was released no longer fails.
+
+## [0.20.13] - 2026-11-24
+
+> **⚠️ Behavior change — `pi -p` and JSON mode (and SDK hosts, which report pi's default print mode) now stay open while background agents run.** The TUI and RPC mode are unchanged. The extension holds the run's last boundary and hands each completion to the main agent as it lands. Set `PI_SUBAGENTS_HOLD=0` to restore the old behavior. Hosts that loaded the OpenSec scan runtime's `headless-hold.ts` extension must drop it: both would hold.
+
+### Added
+- **`list_subagents` tool.** Lists every top-level agent of the session — live records and records already released from memory — with its ID, handle, type, description, status, start and end times, last session write (running agents), tool uses, and where its result stands: notification pending, delivered, read with `get_subagent_result`, returned inline (foreground), or kept in its saved session. Running agents and undelivered results are always listed; finished ones are limited (`limit`, default 30) and can be filtered (`status`). Listing consumes no result and cancels no notification. A repeat call that finds nothing changed while agents run says so and tells the model to end its turn, so it cannot be used as a polling loop. Subagents do not get the tool. The `Agent` tool's description (full, compact and the example template) names it.
+- **Headless hold, merged from the OpenSec scan runtime's `headless-hold.ts` extension** (see README, Headless runs). Fixes that extension's stall: it could see a notice only after pi delivered it, and the outbox delivers at the parent's turn or run end — neither comes while the settle is held — so finished agents' notices waited until every agent had ended. The hold now takes completions straight from the outbox. Unlike upstream pi-subagents 0.26.3 (#452), which waits for all background work before delivering anything, each completion is delivered as it lands. The main-session sleep/poll refusal and its parser come along unchanged; the scan-specific parts (poll pattern, hint text) are environment settings.
+- While the hold waits, the outbox does not send on its own timer (`disarm()`, and the hold counts as the parent's run): pi's boundary has no run signal, so a timer send would go into pi's steer queue, which the hold cannot see — the stall again.
+- `CompletionOutbox.take()` (from upstream 0.26.3, #452): what is pending, removed without being sent, for a caller that delivers it itself.
+- `GroupJoinManager.isHeld()` / `hasHeld()`: read-only checks for results a `group` join still holds.
+
+### Fixed
+- **A headless lead no longer blocks on one agent.** Under the headless hold, `get_subagent_result` with `wait: true` on a running background agent answers at once while other agents also run (still running; end your turn, its notification follows) instead of blocking the lead while other agents' results wait (seen: a lead blocked 55 min on one agent, 1.6 h in one run). Subagents and the TUI keep `wait`.
+- **Agents before a damaged session line are no longer forgotten on restart.** A partial write (disk full, a kill mid-append) leaves a corrupted line; pi skips it and its branch walk stops at the missing parent, so the records, resume states and interrupted runs of every agent written before it were not restored (seen in long headless runs: 3-4 such lines per lead session, the branch keeping 44-80% of the history). When the branch visibly starts at such a gap, agents are restored from every entry of the file instead. An intact session or a fork, whose branch starts at the root, is unaffected. The underlying repair belongs in pi (opensec-git/Pi-Bolt#343); this keeps older hosts safe.
+
+## [0.20.12] - 2026-11-01
+
+### Fixed
+
+- **A session open in two Pi processes no longer takes the other process's running agents for crashed.** 0.20.10 made
+  agents a crash interrupted resumable: on `session_start`, every `subagents:running` entry that no record answers is
+  recorded as stopped and named to the model for resuming. It did not check whether the process that wrote the entry
+  was still running, so a second Pi process on the same session (`pi -c` in another terminal, or a resume started while
+  the first process still ran) marked the first one's live agents stopped and told its model to resume them; two
+  processes then ran one agent on one session file. Running entries now carry their writer (host, pid, start time),
+  and `session_start` leaves an agent alone while that writer, another process on this host, still runs. A pid that
+  was reused (different start time), a zombie, this process itself, another host and entries without a writer keep the
+  0.20.10 behaviour.
+
+This is also the first published build of 0.20.11 (the worker contract below), which was built but not released.
+
+## [0.20.11] - 2026-10-30
+
+### Changed
+
+- **Append-mode subagents get a worker contract instead of tool advice.** The `<sub_agent_context>` block appended to
+  the inherited prompt (general-purpose and every other `promptMode: "append"` agent) told children to use the read,
+  edit, write, find and grep tools instead of cat, sed, heredocs, find and rg. Children broke those rules tens of
+  thousands of times per run, and they contradict skills that write patches with `diff`, PoC scripts with heredocs and
+  queries with rg. The block is now `<sub_agent_context role="worker">`, the two-level build's worker contract: nobody
+  answers questions, the child cannot start agents, it writes results where the task names and saves each one as soon
+  as it has it, stops when the task is answered, and ends with its status, result paths and open leads. Replace-mode
+  agents and workflow children are unchanged.
+
+## [0.20.10] - 2026-10-27
+
+### Fixed
+
+- **Agents running when Pi crashes stay resumable.** Only a clean end of the session (quit, SIGTERM, `pi -p` exiting)
+  recorded the agents it interrupted. When the process died instead (an uncaught error, SIGKILL, an OOM kill), nothing
+  was recorded, so the restarted session knew nothing of them, and their work was redone by fresh agents. Each run of a
+  top-level agent now writes a `subagents:running` entry with its resume state once its session file exists; its final
+  `subagents:record` supersedes it. When the session starts again, a running entry that no record answers is recorded as
+  interrupted (`stopCause: "session-end"`, the agent session file's last write as the stop time), named in the
+  `<interrupted-agents>` notice and resumable like any interrupted agent. Only entries the session itself wrote count,
+  so a fork does not claim its origin's agents. Tool calls in flight at the crash have no result in the agent's session;
+  Pi gives each `No result provided` when the agent is resumed.
+- **`resume` with an exact agent id finds a top-level agent whose record has no handle**, as the notice lists it. Such
+  records (written by hand or by other tools) were listed in the notice and then refused with `Agent not found`.
+
 ## [0.20.9] - 2026-10-24
 
 ### Changed

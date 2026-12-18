@@ -10,7 +10,7 @@
  *   /agents                 — Interactive agent management menu
  */
 
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, Key, type KeyId, matchesKey, type ScrollViewScrollbar, type SettingItem, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
@@ -29,7 +29,9 @@ import { loadCustomAgents, projectAgentNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { useTreeKillingExec } from "./exec-tree.js";
 import { GroupJoinManager } from "./group-join.js";
+import { refusal as holdRefusal, runClock as holdRunClock, readHoldConfig } from "./headless-hold.js";
 import { isModelOverrideAllowed, isolationParam, resolveAgentInvocationConfig, resolveJoinMode, setModelOverrideAllowed } from "./invocation-config.js";
+import { DEFAULT_LIST_LIMIT, formatAgentList, LIST_FILTERS, type ListedAgent, type ListFilter, listSignature, MAX_LIST_LIMIT } from "./list-subagents.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
 import { describeModel, type ModelRegistry, resolveModel, resolveModelDetailed, unresolvedModelNote, unresolvedReason } from "./model-resolver.js";
@@ -37,6 +39,7 @@ import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { orchestrationSettingsAsWritten, setWatchdogExemptTools } from "./orchestration.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
+import { isOtherLiveProcess, selfIdentity } from "./process-identity.js";
 import { isProjectCodeTrusted, isProjectTrustedBy, predictProjectCodeTrust, TRUST_PROJECT_HINT } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
@@ -44,7 +47,7 @@ import { readSavedResult } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
-import { AGENT_ARG_SHAPE, argumentRepair, RESULT_ARG_SHAPE, STEER_ARG_SHAPE } from "./tool-args.js";
+import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, RESULT_ARG_SHAPE, STEER_ARG_SHAPE } from "./tool-args.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentResumeState, type JoinMode, type NotificationDetails, type SubagentType, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
@@ -458,6 +461,57 @@ export function interruptedAgentsFromEntries(entries: readonly unknown[]): Inter
 }
 
 /**
+ * Session entry a top-level agent's run writes once its session file exists:
+ * its resume state while it runs. Its final `subagents:record` supersedes it.
+ * One still unanswered when the session is opened again means the process died
+ * mid-run (a crash, SIGKILL, an OOM kill), which writes no record: see
+ * {@link crashedAgentsFromEntries}.
+ */
+export const RUNNING_ENTRY_TYPE = "subagents:running";
+
+/**
+ * The `subagents:running` entries of a session that no later `subagents:record`
+ * of the same agent answers, turned into the record a clean end would have
+ * written: stopped, `stopCause: "session-end"`, resumable from its session
+ * file. Only those `owner` wrote (a fork's branch also holds its origin's).
+ * When it stopped is unknown; its session file's last write stands in for it.
+ *
+ * Not one whose writer, another Pi process, still runs (`writerAlive`): the
+ * session is open there too (`pi -c` in a second terminal, a resume started
+ * while the first process runs), and the agent is running, not crashed.
+ * Recording it as stopped would have this session's model resume it, and two
+ * processes would run one agent on one session file.
+ */
+export function crashedAgentsFromEntries(
+  entries: readonly unknown[],
+  owner: string | undefined,
+  writerAlive: (writer: unknown) => boolean = isOtherLiveProcess,
+): Record<string, unknown>[] {
+  if (!owner) return [];
+  const running = new Map<string, Record<string, unknown>>();
+  for (const entry of entries) {
+    const e = entry as { type?: unknown; customType?: unknown; data?: Record<string, unknown> } | null;
+    if (e?.type !== "custom" || !e.data || typeof e.data.id !== "string") continue;
+    if (e.customType === RECORD_ENTRY_TYPE) running.delete(e.data.id);
+    else if (e.customType === RUNNING_ENTRY_TYPE && e.data.owner === owner
+      && typeof (e.data.resume as { sessionFile?: unknown } | undefined)?.sessionFile === "string") {
+      if (writerAlive(e.data.writer)) running.delete(e.data.id);
+      else running.set(e.data.id, e.data);
+    }
+  }
+  return [...running.values()].map((d) => {
+    const resume = d.resume as { sessionFile: string };
+    let completedAt = typeof d.startedAt === "number" ? d.startedAt : 0;
+    try { completedAt = Math.max(completedAt, statSync(resume.sessionFile).mtimeMs); } catch { /* gone: keep the start */ }
+    return {
+      id: d.id, type: d.type, description: d.description, status: "stopped", stopCause: "session-end",
+      startedAt: d.startedAt, completedAt,
+      resume: { ...resume, status: "stopped", stopCause: "session-end", completedAt },
+    };
+  });
+}
+
+/**
  * The notice the first run after a restart gets, ahead of its prompt: which
  * agents the session's end interrupted, and that they are resumed, not replaced.
  */
@@ -835,8 +889,12 @@ export default function (pi: ExtensionAPI) {
         details: message.details,
       }, { deliverAs: "steer", triggerTurn: true });
     },
-    () => parentTurnActive(),
+    // While the headless hold waits at the run's last boundary the run is over (no signal), but the hold
+    // takes what is pending itself: a timer send would land in a queue it cannot see (headless-hold.ts).
+    () => holdActive || parentTurnActive(),
   );
+  /** Set while the headless hold waits at `agent_before_settle`. */
+  let holdActive = false;
 
   /** Whether the parent has a run in flight, so a `turn_end` is coming. A stale ctx has none. */
   function parentTurnActive(): boolean {
@@ -982,6 +1040,23 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
+   * Write a top-level agent's `subagents:running` entry, once per run, as soon
+   * as it has a session file: at `onStart` for a resumed run, at `onSession` for
+   * a fresh one. What a crash leaves to resume it from (see
+   * {@link crashedAgentsFromEntries}).
+   */
+  const runningWritten = new WeakMap<AgentRecord, number>();
+  function appendRunningEntry(record: AgentRecord): void {
+    if (!isTopLevelAgent(record) || !record.sessionFile || !record.ownerSession) return;
+    if (runningWritten.get(record) === record.startedAt) return;
+    runningWritten.set(record, record.startedAt);
+    writeEntry(record.ownerSession, RUNNING_ENTRY_TYPE, {
+      id: record.id, type: record.type, description: record.description, startedAt: record.startedAt,
+      owner: record.ownerSession, writer: selfIdentity(), resume: resumeStateOf(record),
+    });
+  }
+
+  /**
    * Write an owned child's resume state (a nested agent's, a workflow's) into
    * the session it belongs to, so `session_start` can rebuild it after a
    * restart, `/resume`, `/fork` or `/reload`: its owner can then reopen it from
@@ -1064,6 +1139,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function onAgentStart(record: AgentRecord): void {
+    appendRunningEntry(record);
     if (disposed || !isTopLevelAgent(record) || !ownedHere(record)) return;
     // Agent-tool spawns refresh these surfaces in their tool handler, but RPC
     // and scheduler spawns enter through the manager directly.
@@ -1106,6 +1182,7 @@ export default function (pi: ExtensionAPI) {
   const managerObservers: ManagerObservers = {
     onComplete: onAgentComplete,
     onStart: onAgentStart,
+    onSession: appendRunningEntry,
     onCompact: onAgentCompact,
     onUsage: onAgentUsage,
   };
@@ -1116,6 +1193,7 @@ export default function (pi: ExtensionAPI) {
    * reads it through this binding, never a copy.
    */
   let manager = new AgentManager(onAgentComplete, undefined, onAgentStart, onAgentCompact, onAgentUsage);
+  manager.setObservers(managerObservers);
 
   // Expose manager via Symbol.for() global registry for cross-package access.
   // Standard Node.js pattern for cross-package singletons (used by OpenTelemetry, etc.).
@@ -1293,8 +1371,38 @@ export default function (pi: ExtensionAPI) {
     // Agents of this session from before a restart, `/resume`, `/fork` or
     // `/reload`: resumable again, by the model and by `@handle`. The branch,
     // not every entry: a fork keeps only the agents on its own path.
-    const branch = ctx.sessionManager?.getBranch?.() ?? [];
-    manager.restoreTombstones(resumeStatesFromEntries(branch));
+    /**
+     * The branch the session's agents are restored from. A corrupted line in
+     * the session file (a partial write: disk full, a kill mid-append) drops an
+     * entry, and pi's branch walk stops at the missing parent, so everything
+     * before it — agents' records, resume states, interrupted runs — would be
+     * forgotten. When the branch visibly starts at such a gap (its first entry
+     * names a parent that is not there), every entry of the file is used
+     * instead. A fork's branch starts at the root, so it is unaffected.
+     */
+    function sessionBranchForRestore(ctx: ExtensionContext): any[] {
+      const sm = ctx.sessionManager as any;
+      const branch: any[] = sm?.getBranch?.() ?? [];
+      const first = branch[0];
+      if (!first?.parentId) return branch;
+      try {
+        const all: any[] = sm.getEntries?.() ?? [];
+        if (all.length > branch.length) {
+          process.stderr.write(`[pi-subagents] session branch starts at a missing entry (a damaged line); restoring agents from all ${all.length} entries\n`);
+          return all;
+        }
+      } catch { /* fall back to the branch */ }
+      return branch;
+    }
+
+    const branch = sessionBranchForRestore(ctx);
+    // Agents the process died under (no record was written): recorded now as a
+    // clean end would have, then restored and named like those.
+    const crashed = crashedAgentsFromEntries(branch, currentSession)
+      .filter((d) => manager.getRecord(d.id as string) === undefined && !manager.isRunActive(d.id as string));
+    for (const data of crashed) writeEntry(currentSession, RECORD_ENTRY_TYPE, data);
+    const entries = crashed.length === 0 ? branch : [...branch, ...crashed.map((data) => ({ type: "custom", customType: RECORD_ENTRY_TYPE, data }))];
+    manager.restoreTombstones(resumeStatesFromEntries(entries));
     // Results of this session's agents that finished while another session
     // was open, recorded here for delivery now.
     const pendingResults = deliverPendingResults(branch);
@@ -1302,7 +1410,7 @@ export default function (pi: ExtensionAPI) {
     // run so it resumes them rather than starting fresh ones. Not those whose
     // result is about to be delivered, nor any running again (a /reload).
     const pendingIds = pendingResults.length > 0 ? new Set(pendingResults.map((r) => r.id)) : undefined;
-    interruptedNotice = interruptedAgentsFromEntries(branch).filter((a) => {
+    interruptedNotice = interruptedAgentsFromEntries(entries).filter((a) => {
       if (pendingIds?.has(a.id)) return false;
       const live = manager.getRecord(a.id);
       return !(live && (live.status === "running" || live.status === "queued" || manager.isRunActive(a.id)));
@@ -2249,7 +2357,8 @@ export default function (pi: ExtensionAPI) {
     // `codemodeTimeoutSeconds` (default 30 minutes). A deadline the script sets is kept.
     if (event.toolName === CODEMODE_TOOL_NAME) boundCodemodeTimeout(event.input, getCodemodeTimeoutSeconds());
     codemodeAudit.recordCall(event, ctx);
-    return undefined;
+    // Headless hold: a main-session wait while background agents run is refused (see headless-hold.ts).
+    return holdToolCall(event, ctx);
   });
   // Keeps the raw output of every call a codemode script makes; see codemode-guard.ts.
   pi.on("tool_result", (event) => codemodeAudit.onToolResult(event));
@@ -2281,7 +2390,158 @@ export default function (pi: ExtensionAPI) {
     flushPendingUsage(ctx);
     outbox.onAgentEnd();
   });
-  pi.on("agent_settled", () => outbox.onAgentEnd());
+  pi.on("agent_settled", () => {
+    holdWaited = 0;
+    outbox.onAgentEnd();
+  });
+
+  // ---- Headless hold (print / JSON mode; see headless-hold.ts) ----
+  const holdCfg = readHoldConfig();
+  /** Seconds of allowed polling waits by the main session since the last notice it got. */
+  let holdWaited = 0;
+  /** When the last top-level agent ended or another extension held a review for the parent (0: none since a notice). */
+  let holdLastEnd = 0;
+  const holdIsPrint = (ctx: { mode?: string }): boolean => {
+    try {
+      // Print and JSON only: the TUI and RPC keep the session open, so their completions start turns on their own.
+      return ctx.mode === "print" || ctx.mode === "json";
+    } catch {
+      return true; // a stale ctx after a session replacement: treat as print mode
+    }
+  };
+  const holdIsChild = (ctx: any): boolean => {
+    try {
+      return Boolean(ctx.sessionManager?.getHeader?.()?.parentSession);
+    } catch {
+      return false;
+    }
+  };
+  const holdApplies = (ctx: any): boolean => holdCfg.enabled && holdIsPrint(ctx) && !holdIsChild(ctx);
+  /** The session's own background work still going: top-level background agents and workflow runs. */
+  function holdRunning(): string[] {
+    const ids: string[] = [];
+    for (const r of manager.listAgents()) {
+      // Foreground calls are excluded; RPC and registry spawns (isBackground unset) report through the outbox too.
+      if (r.isBackground === false || !isTopLevelAgent(r)) continue;
+      if (r.status === "running" || r.status === "queued" || manager.isRunActive(r.id)) ids.push(r.id);
+    }
+    for (const task of workflowTasks.values()) if (task.status === "running" || task.status === "paused") ids.push(task.id);
+    return ids;
+  }
+  const holdPendingMessages = (ctx: any): boolean => {
+    try {
+      return typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages() === true;
+    } catch {
+      return false;
+    }
+  };
+  // Our own agents' notices are in the outbox (or held by a group join) the moment they finish; another extension's
+  // held review reaches the parent as its own message a little later, so only that needs a grace.
+  // pi-second-opinion queues its "held" notice before it emits this event, so a hold woken by it can let pi continue.
+  let holdWake = false;
+  pi.events.on("second-opinion:subagent-held", () => {
+    holdLastEnd = Date.now();
+    if (holdActive) holdWake = true;
+  });
+  pi.on("message_start", (event: any) => {
+    const m = event?.message;
+    if (m?.role === "custom" && (m.customType === "subagent-notification" || m.customType === "second-opinion-subagent-held")) {
+      holdWaited = 0;
+      holdLastEnd = 0;
+    }
+  });
+
+  /** A main-session command that would wait a long time while agents run is refused: the run is held, not ended. */
+  function holdToolCall(event: any, ctx: any) {
+    if (event?.toolName !== "bash" || !holdApplies(ctx)) return undefined;
+    const running = holdRunning().length;
+    if (running === 0) return undefined;
+    const cmd = typeof event.input?.command === "string" ? event.input.command : "";
+    const verdict = holdRefusal(cmd, holdWaited, running, holdCfg);
+    if (!verdict.refuse) {
+      holdWaited += verdict.addWaited;
+      return undefined;
+    }
+    process.stderr.write(verdict.log);
+    // Pi ends the turn when every call of the batch is refused this way: the hold then waits for the next notice.
+    return { block: true, terminate: true, reason: verdict.reason };
+  }
+
+  pi.on("agent_before_settle", async (event: any, ctx: any) => {
+    holdWaited = 0;
+    if (!holdApplies(ctx) || event?.outcome === "aborted") return;
+    // Already continuing (an earlier handler said so, or messages are queued): pi goes on with them; no hold.
+    // Entries alone do not continue a run, so they are kept and passed along with the notice instead.
+    const queued = event?.context?.pendingMessages;
+    if (event?.continue === true || (Array.isArray(queued) && queued.length > 0)) return;
+    holdActive = true;
+    holdWake = false;
+    outbox.disarm();
+    try {
+      return await holdUntilNotice(event, ctx);
+    } finally {
+      holdActive = false;
+      holdWake = false;
+      // Anything left (the hold gave up, or the session is ending) goes out the outbox's usual way.
+      if (outbox.pendingIds().length > 0) outbox.onAgentEnd();
+    }
+  });
+
+  async function holdUntilNotice(event: any, ctx: any) {
+    const clock = holdRunClock(holdCfg.pollMs, holdCfg.freezeSlackMs);
+    const step = Math.min(holdCfg.pollMs, 500);
+    let lastLog = 0;
+    for (;;) {
+      if (disposed) return;
+      if (outbox.pendingIds().length > 0) {
+        // Completions landing together share one turn, as the outbox's own window batches them.
+        await new Promise(resolve => setTimeout(resolve, NOTIFICATION_HOLD_MS));
+        const message = outbox.take();
+        if (message) {
+          const running = holdRunning().length;
+          process.stderr.write(`[headless-hold] a subagent notice is queued after ${Math.round(clock.ran / 1000)} s; continuing (${running} still running)\n`);
+          holdLastEnd = 0;
+          return {
+            entries: [...(event.entries ?? []), {
+              type: "custom_message" as const,
+              customType: "subagent-notification",
+              content: message.content,
+              display: true,
+              details: message.details,
+            }],
+            continue: true,
+          };
+        }
+      }
+      // A message another extension queued for the parent: pi continues the run with it.
+      if (holdWake || holdPendingMessages(ctx)) {
+        if (clock.ran > 0) process.stderr.write(`[headless-hold] a message for the main agent is queued after ${Math.round(clock.ran / 1000)} s; continuing\n`);
+        return;
+      }
+      const running = holdRunning();
+      if (running.length === 0 && !groupJoin.hasHeld()) {
+        // Nothing runs: settle now, unless another extension just held a review for the parent — then wait out the
+        // grace for its message.
+        if (!holdLastEnd || Date.now() - holdLastEnd >= holdCfg.graceMs || clock.ran >= holdCfg.graceMs + holdCfg.pollMs) {
+          if (clock.ran > 0) process.stderr.write(`[headless-hold] background subagents finished after ${Math.round(clock.ran / 1000)} s; continuing\n`);
+          return;
+        }
+      }
+      if (clock.ran >= holdCfg.maxHoldMs) {
+        process.stderr.write(`[headless-hold] gave up after ${holdCfg.maxHoldMs / 3_600_000} h of run time with ${running.length} still running\n`);
+        return;
+      }
+      if (clock.ran - lastLog >= 300_000) {
+        lastLog = clock.ran;
+        process.stderr.write(
+          `[headless-hold] waiting for a notice from ${running.length} background subagent(s)` +
+            `${clock.frozen ? ` (${Math.round(clock.frozen / 1000)} s frozen, not counted)` : ""}: ${running.slice(0, 20).join(", ")}\n`,
+        );
+      }
+      await new Promise(resolve => setTimeout(resolve, step));
+      clock.tick();
+    }
+  }
 
   // The parent's tool batch is done and its next model call not yet made: the
   // boundary where completions are delivered, as in Claude Code.
@@ -2543,7 +2803,7 @@ Notes:
 - Parallel work: one message, multiple Agent calls — they run concurrently.
 - Subagents run in the background by default; you'll be notified when one completes. Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen while it runs. Never fabricate or predict a pending agent's results — if the user asks before the notification arrives, say it's still running.
 - The result is not shown to the user — summarize it for them. Verify an agent's claimed code changes before reporting work done.
-- resume continues a previous agent by ID; steer_subagent messages a running one.${isolationCompactGuideline}`;
+- resume continues a previous agent by ID; steer_subagent messages a running one; list_subagents lists every agent with its ID and status.${isolationCompactGuideline}`;
 
   const buildFullAgentToolDescription = (): string => `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
 
@@ -2569,6 +2829,7 @@ If the target is already known, use a direct tool — \`read\` for a known path,
 - **Don't race**: after launching a background agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
 - Use resume with an agent ID to continue a previous agent's work. An agent that stopped or failed (a provider error, a restart of your own session) keeps its whole context: resume it rather than starting a fresh one, which would redo its work. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
 - Use steer_subagent to send mid-run messages to a running background agent.
+- Use list_subagents to see every agent of this session with its ID, status and whether its result reached you — e.g. after a compaction or a restart, when you no longer have an agent's ID, or to find a finished agent whose result you have not used yet. It is not for waiting: completion notifications arrive on their own.
 - Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, etc.), since it is not aware of the user's intent.
 - If an agent's description says it should be used proactively, try to use it without the user having to ask for it first.
 ${modelGuideline}- Use inherit_context if the agent needs the parent conversation history.${isolationGuideline}${scheduleGuideline}
@@ -3058,7 +3319,9 @@ Terse command-style prompts produce shallow, generic work.
         // an evicted top-level agent, reopened from its session file.
         const live = resolveAgentRef(params.resume);
         const resolved = live ? undefined : manager.resolveMention(params.resume);
-        const evicted = resolved?.kind === "tombstone" ? resolved.entry : undefined;
+        // An exact id also finds a top-level agent recorded without a handle.
+        const byId = live || resolved ? undefined : manager.findTombstone(params.resume);
+        const evicted = resolved?.kind === "tombstone" ? resolved.entry : byId && isTopLevelAgent(byId) ? byId : undefined;
         const target = live && isTopLevelAgent(live) ? live : evicted;
         if (!target) {
           return errorResult(
@@ -4086,7 +4349,13 @@ Terse command-style prompts produce shallow, generic work.
       // ignoring the stop) is waited for too: its partial result lands when it
       // settles, and reading "stopped" as "over" would report "No output." and
       // consume the notification that would have carried it.
-      if (params.wait && manager.isRunActive(record.id)) {
+      // A headless lead held by the hold gets each completion as its own turn: blocking here would stop it from
+      // merging the results of every other agent meanwhile (seen: a lead blocked 55 min on one agent). The
+      // answer says it is still running, and the notification follows. Subagents and the TUI keep `wait`.
+      // Only while other agents run too: waiting on the last one stops nothing else.
+      const holdInstead = params.wait && isTopLevelAgent(record) && record.isBackground !== false && holdApplies(_ctx)
+        && holdRunning().some(id => id !== record.id);
+      if (params.wait && !holdInstead && manager.isRunActive(record.id)) {
         while (record.status === "queued") {
           await abortable(
             record.startGate ?? new Promise<void>((resolve) => setTimeout(resolve, QUEUE_WAIT_POLL_MS)),
@@ -4124,6 +4393,7 @@ Terse command-style prompts produce shallow, generic work.
       const active = manager.isRunActive(record.id);
       if (record.status === "running" || record.status === "queued") {
         output += stillRunningText(record.status);
+        if (holdInstead) output += " This run is held while agents work, so `wait` is not used here: end your turn if nothing else is left; its notification starts your next one.";
       } else if (record.status === "stopped" && active) {
         output += stillRunningText("stopping");
       } else if (record.status === "error") {
@@ -4208,6 +4478,115 @@ Terse command-style prompts produce shallow, generic work.
       } catch (err) {
         return errorResult(`Failed to steer agent: ${err instanceof Error ? err.message : String(err)}`);
       }
+    },
+  }));
+
+  // ---- list_subagents tool ----
+
+  /**
+   * Every top-level agent of this session, live or released from memory, in
+   * the shape list-subagents.ts formats. Read-only: listing consumes no result
+   * and cancels no notification.
+   */
+  function listedAgents(): ListedAgent[] {
+    const pending = new Set(outbox.pendingIds());
+    const live = manager.listAgents().filter(isTopLevelAgent);
+    const liveIds = new Set(live.map(r => r.id));
+    const lastWrite = (file: string | undefined): number | undefined => {
+      if (!file) return undefined;
+      try {
+        return statSync(file).mtimeMs;
+      } catch {
+        return undefined;
+      }
+    };
+    const entries: ListedAgent[] = live.map((record) => {
+      const stopping = record.status === "stopped" && manager.isRunActive(record.id);
+      const running = record.status === "running" || record.status === "queued" || stopping;
+      const result: ListedAgent["result"] = running
+        ? "none"
+        : record.isBackground === false
+          ? "inline"
+          : record.resultConsumed
+            ? "read"
+            : pending.has(record.id) || groupJoin.isHeld(record.id)
+              ? "pending"
+              : "delivered";
+      return {
+        id: record.id,
+        handle: record.handle,
+        type: getDisplayName(record.type),
+        description: record.description,
+        status: record.status,
+        stopCause: record.stopCause,
+        stopping,
+        startedAt: record.startedAt,
+        completedAt: record.completedAt,
+        lastWriteAt: running ? lastWrite(record.sessionFile) : undefined,
+        toolUses: record.toolUses,
+        result,
+      };
+    });
+    for (const entry of manager.listTombstones()) {
+      if (liveIds.has(entry.id)) continue;
+      entries.push({
+        id: entry.id,
+        handle: entry.handle,
+        type: getDisplayName(entry.type),
+        description: entry.description,
+        status: entry.status ?? "completed",
+        stopCause: entry.stopCause,
+        completedAt: entry.completedAt,
+        // Released while its notification still waits (the 10-minute cleanup ran first): it is still coming.
+        result: pending.has(entry.id) ? "pending" : "released",
+        released: true,
+      });
+    }
+    return entries;
+  }
+
+  /** The last list's signature, to tell a model that lists to wait that nothing changed. */
+  let lastListSignature: string | undefined;
+
+  registerToolReportingUsage(defineTool({
+    name: SUBAGENT_TOOL_NAMES.LIST,
+    label: "List Agents",
+    description:
+      "List every agent started in this session with its ID, handle, type, description, status, start and end " +
+      "times, and whether its result reached you (notification delivered, read, or still pending). Use it when you no " +
+      "longer have an agent's ID — after a compaction or a restart of your session — to find agents you can resume " +
+      "(Agent with resume) or steer (steer_subagent), or to find finished agents whose results you have not used yet " +
+      "(read them with get_subagent_result). Do not call it to wait for or check on running agents: their " +
+      "completion notifications arrive on their own.",
+    promptSnippet: "List all agents of this session with their IDs and status",
+    parameters: Type.Object({
+      status: Type.Optional(
+        Type.Union(LIST_FILTERS.map(f => Type.Literal(f)), {
+          description:
+            'Which agents to list: "all" (default), "running" (running or queued), "finished", "failed" ' +
+            '(stopped, aborted or errored), or "undelivered" (finished, notification not yet delivered).',
+        }),
+      ),
+      limit: Type.Optional(
+        Type.Number({
+          description:
+            `How many finished, stopped or failed agents to show, most recent first (default ${DEFAULT_LIST_LIMIT}, ` +
+            `max ${MAX_LIST_LIMIT}). Running agents and undelivered results are always shown.`,
+        }),
+      ),
+    }),
+    prepareArguments: argumentRepair(LIST_ARG_SHAPE),
+    execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
+      const raw = (params as { status?: unknown }).status;
+      const filter: ListFilter = typeof raw === "string" && (LIST_FILTERS as readonly string[]).includes(raw) ? (raw as ListFilter) : "all";
+      const agents = listedAgents();
+      const text = formatAgentList(agents, {
+        filter,
+        limit: typeof params.limit === "number" && Number.isFinite(params.limit) ? params.limit : undefined,
+        previousSignature: lastListSignature,
+      });
+      lastListSignature = listSignature(agents);
+      return textResult(text);
     },
   }));
 

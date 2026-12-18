@@ -14,7 +14,7 @@ vi.mock("../src/agent-runner.js", async () => {
 vi.mock("../src/mention-clone.js", () => ({ runMentionClone: vi.fn() }));
 
 import { runAgent } from "../src/agent-runner.js";
-import subagentsExtension, { formatInterruptedNotice, interruptedAgentsFromEntries } from "../src/index.js";
+import subagentsExtension, { crashedAgentsFromEntries, formatInterruptedNotice, interruptedAgentsFromEntries } from "../src/index.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
@@ -62,11 +62,11 @@ function runUntilAborted(file: string) {
   }) as any);
 }
 
-async function bootSession(branch: unknown[] = []) {
+async function bootSession(branch: unknown[] = [], parentFile?: string) {
   const b = makePi();
   subagentsExtension(b.pi);
   booted.push(b.lifecycle);
-  await b.lifecycle.get("session_start")?.({}, ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => branch } }));
+  await b.lifecycle.get("session_start")?.({}, ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => branch, getSessionFile: () => parentFile } }));
   return b;
 }
 
@@ -74,10 +74,10 @@ function entriesOf(pi: any): unknown[] {
   return pi.appendEntry.mock.calls.map(([customType, data]: [string, unknown]) => ({ type: "custom", customType, data }));
 }
 
-async function spawn(b: any, description: string): Promise<string> {
+async function spawn(b: any, description: string, toolCtx = ctx()): Promise<string> {
   const r = await b.tools.get("Agent").execute(
     `tc-${description}`, { prompt: "go", description, subagent_type: "Explore", run_in_background: true },
-    undefined, undefined, ctx(),
+    undefined, undefined, toolCtx,
   );
   return /Agent ID: (\S+)/.exec(textOf(r))![1];
 }
@@ -87,6 +87,12 @@ async function userStop(b: any, agentId: string) {
   const [, stop] = b.pi.events.on.mock.calls.find(([channel]: any[]) => channel === "subagents:rpc:stop");
   await stop({ requestId: "stop-1", agentId });
   await flush();
+}
+
+/** The process dies under an instance: no shutdown, nothing more written. Its runs are left hanging. */
+function crash(b: any) {
+  booted.splice(booted.indexOf(b.lifecycle), 1);
+  delete (globalThis as any)[MANAGER_KEY];
 }
 
 /** Shut an instance down as a quit does, and forget it. */
@@ -176,6 +182,118 @@ describe("an agent interrupted by its session's end", () => {
     expect(last.data.stopCause).toBeUndefined();
     const second = await bootSession(entriesOf(first.pi));
     expect(await second.lifecycle.get("before_agent_start")({ type: "before_agent_start", prompt: "x" }, ctx())).toBeUndefined();
+  });
+});
+
+describe("an agent the process died under (0.20.10)", () => {
+  const parent = () => join(process.cwd(), "parent-session.jsonl");
+  /** The main session's ctx, as Pi hands it to a tool: it names the session file. */
+  const pctx = () => ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => [], getSessionFile: () => parent() } });
+
+  it("is named once to the next start, recorded as interrupted, and resumable by its id", async () => {
+    const file = sessionPath();
+    runUntilAborted(file);
+    const first = await bootSession([], parent());
+    const a = await spawn(first, "audit", pctx());
+    const b = await spawn(first, "fuzz", pctx());
+    await flush();
+    const entries = entriesOf(first.pi);
+    // Written while they run, with what resuming them needs.
+    const running = entries.filter((e: any) => e.customType === "subagents:running") as any[];
+    expect(running.map((e) => e.data.id).sort()).toEqual([a, b].sort());
+    expect(running[0].data).toMatchObject({ owner: parent(), resume: { sessionFile: file } });
+    expect(running[0].data.resume.handle).toBeTruthy();
+    expect(entries.some((e: any) => e.customType === "subagents:record")).toBe(false);
+    crash(first);
+
+    const second = await bootSession(entries, parent());
+    const records = entriesOf(second.pi).filter((e: any) => e.customType === "subagents:record") as any[];
+    expect(records.map((e) => e.data.id).sort()).toEqual([a, b].sort());
+    expect(records[0].data).toMatchObject({ status: "stopped", stopCause: "session-end", resume: { sessionFile: file, stopCause: "session-end" } });
+    const result = await second.lifecycle.get("before_agent_start")({ type: "before_agent_start", prompt: "continue" }, ctx());
+    expect([...result.message.details.ids].sort()).toEqual([a, b].sort());
+
+    const resumed = await second.tools.get("Agent").execute(
+      "tc-resume", { prompt: "continue", description: "audit", resume: a, run_in_background: true },
+      undefined, undefined, pctx(),
+    );
+    expect(textOf(resumed)).not.toContain("Agent not found");
+    expect(textOf(resumed)).toContain(`Agent ID: ${a}`);
+    await flush();
+    // The resumed run is running again, so it gets its own entry.
+    expect(entriesOf(second.pi).some((e: any) => e.customType === "subagents:running" && e.data.id === a)).toBe(true);
+  });
+
+  it("a later start that reads those records names nothing again", async () => {
+    const file = sessionPath();
+    runUntilAborted(file);
+    const first = await bootSession([], parent());
+    await spawn(first, "audit", pctx());
+    await flush();
+    const entries = entriesOf(first.pi);
+    crash(first);
+    const second = await bootSession(entries, parent());
+    await second.lifecycle.get("before_agent_start")({ type: "before_agent_start", prompt: "continue" }, ctx());
+    const later = [...entries, ...entriesOf(second.pi)];
+    await quit(second);
+    const third = await bootSession(later, parent());
+    expect(entriesOf(third.pi).filter((e: any) => e.customType === "subagents:record")).toEqual([]);
+    expect(await third.lifecycle.get("before_agent_start")({ type: "before_agent_start", prompt: "x" }, ctx())).toBeUndefined();
+  });
+
+  it("an agent that finished, or a clean quit, leaves nothing to recover", async () => {
+    const file = sessionPath();
+    runUntilAborted(file);
+    const first = await bootSession([], parent());
+    const a = await spawn(first, "audit", pctx());
+    await spawn(first, "fuzz", pctx());
+    await flush();
+    await userStop(first, a);
+    await quit(first);
+    expect(crashedAgentsFromEntries(entriesOf(first.pi), parent())).toEqual([]);
+  });
+});
+
+describe("crashedAgentsFromEntries", () => {
+  const running = (id: string, owner = "/p.jsonl") =>
+    ({ type: "custom", customType: "subagents:running", data: { id, type: "Explore", description: id, startedAt: 5, owner, resume: { id, sessionFile: "/missing.jsonl", handle: "explore" } } });
+  const record = (id: string) => ({ type: "custom", customType: "subagents:record", data: { id, status: "completed" } });
+
+  it("keeps running entries no later record answers, of this owner only", () => {
+    const entries = [running("a"), running("b"), record("b"), record("c"), running("c"), running("d", "/fork-origin.jsonl")];
+    const out = crashedAgentsFromEntries(entries, "/p.jsonl");
+    expect(out.map((d) => d.id)).toEqual(["a", "c"]);
+    expect(out[0]).toMatchObject({ status: "stopped", stopCause: "session-end", completedAt: 5, resume: { handle: "explore", status: "stopped", stopCause: "session-end", completedAt: 5 } });
+    expect(crashedAgentsFromEntries(entries, undefined)).toEqual([]);
+  });
+
+  it("skips agents whose writer, another Pi process, still runs; a later entry of the same agent decides", () => {
+    const by = (id: string, pid: number) => {
+      const e = running(id);
+      return { ...e, data: { ...e.data, writer: { host: "h", pid, start: 1 } } };
+    };
+    const alive = (w: unknown) => (w as { pid?: number } | undefined)?.pid === 111;
+    const entries = [by("live", 111), by("dead", 222), running("old"), by("moved", 111), by("moved", 222)];
+    expect(crashedAgentsFromEntries(entries, "/p.jsonl", alive).map((d) => d.id)).toEqual(["dead", "old", "moved"]);
+    expect(crashedAgentsFromEntries([by("back", 222), by("back", 111)], "/p.jsonl", alive)).toEqual([]);
+  });
+});
+
+describe("resume by exact id", () => {
+  it("finds a top-level agent whose record has no handle", async () => {
+    const file = sessionPath();
+    runUntilAborted(file);
+    const entry = {
+      type: "custom", customType: "subagents:record",
+      data: { id: "hand-1", type: "Explore", description: "old", status: "stopped", stopCause: "session-end",
+        resume: { id: "hand-1", type: "Explore", description: "old", sessionFile: file, completedAt: 1, status: "stopped", stopCause: "session-end" } },
+    };
+    const b = await bootSession([entry]);
+    const r = await b.tools.get("Agent").execute(
+      "tc-r", { prompt: "continue", description: "old", resume: "hand-1", run_in_background: true },
+      undefined, undefined, ctx(),
+    );
+    expect(textOf(r)).toContain("Agent ID: hand-1");
   });
 });
 

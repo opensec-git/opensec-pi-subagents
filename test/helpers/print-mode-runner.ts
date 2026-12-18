@@ -120,8 +120,10 @@ export interface RunPrintModeOptions {
   /**
    * Honor the subagent hold condition — block the parent agent loop until
    * background subagents finish (the pi-chonky-step monkey-patch). Default true.
+   * `"extension"`: no host patch — only the extension's own headless hold
+   * (headless-hold.ts) keeps the run open, as in a real `pi -p`.
    */
-  hold?: boolean;
+  hold?: boolean | "extension";
   /**
    * Run before the parent turn, after globals are isolated — e.g.
    * `registerAgents(loadCustomAgents(cwd))` to install frontmatter agents.
@@ -315,6 +317,11 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   const prevCwd = process.cwd();
   process.chdir(cwd);
 
+  // `hold: false` models a host with no hold at all, so the extension's own
+  // headless hold (headless-hold.ts) is switched off too. Read at load time.
+  const prevHoldEnv = process.env.PI_SUBAGENTS_HOLD;
+  if (options.hold === false) process.env.PI_SUBAGENTS_HOLD = "0";
+
   // --- isolate global discovery so the dev env can't bleed in ---
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
   const prevHome = process.env.HOME;
@@ -441,7 +448,8 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   // --- subagent hold condition (the pi-chonky-step monkey-patch) ---
   // Block the parent agent loop while background subagents are still running, so
   // their completion nudges land before the parent's final turn.
-  const hold = options.hold ?? true;
+  // The host's own hold; "extension" leaves holding to the extension alone.
+  const hold = options.hold === undefined || options.hold === true;
   if (hold && manager) {
     // dequeueFollowUpMessages is internal — reach through with a cast.
     const agent = (session as any).agent;
@@ -494,6 +502,8 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     }
     faux?.unregister();
     delete (globalThis as Record<symbol, unknown>)[MANAGER_KEY];
+    if (prevHoldEnv === undefined) delete process.env.PI_SUBAGENTS_HOLD;
+    else process.env.PI_SUBAGENTS_HOLD = prevHoldEnv;
     // Restore cwd before removing the temp dir (can't rm the dir you're in).
     try {
       process.chdir(prevCwd);

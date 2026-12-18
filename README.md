@@ -63,6 +63,7 @@ Agent({ subagent_type: "Explore", prompt: "Find authentication code", descriptio
 | `Agent` | Starts an agent. A background run returns an ID and notifies the main session when it finishes; set `run_in_background: false` when the next step must wait for its result. Also accepts session-scoped cron, interval, and one-shot schedules. |
 | `get_subagent_result` | Returns the full result of a finished agent, also after its record was released from memory. For an agent still running it says to wait for the completion notification instead of checking again (`wait: true` blocks, and is off by default). |
 | `steer_subagent` | Redirects a running agent. |
+| `list_subagents` | Lists every agent of the session — running, finished, or released from memory — with its ID, handle, type, status, times, and whether its result reached the parent (notification delivered, read, or still pending). For finding an agent's ID again after a compaction or restart, to resume, steer or read it; not for waiting. |
 | `SubagentWorkflow` | Runs repeatable multi-agent work (`agent()`, `parallel()`, `pipeline()`). |
 
 ### Commands
@@ -95,6 +96,27 @@ The join mode (`/agents → Settings → Join mode`, `defaultJoinMode`) decides 
 |---|---|
 | `smart` (default) | No waiting: each result is delivered at the parent's next boundary. `async` is accepted as an older name for it. |
 | `group` | The background agents spawned in one parent turn report together, in one notification once all of them have finished (a lone spawn reports alone). A 30 s timeout after the first completion sends a partial notification; stragglers follow within 15 s. |
+
+### Headless runs (`pi -p`)
+
+In print and JSON mode pi exits once the main agent ends its turn, which would stop background agents still running
+and lose their results. The extension holds the run's last boundary (`agent_before_settle`) while the session's own
+background agents or workflows run, and hands each completion to the main agent **as it lands**: the notification is
+returned as an entry that continues the run, the main agent reacts in a turn of its own while the other agents keep
+working, and the next settle holds again. Completions that land within the notification window share one turn. A
+message another extension queued for the main agent also ends the hold when pi exposes it (messages already queued at the boundary, and pi-second-opinion's held-review notice). Subagent sessions, the TUI and RPC mode never hold.
+
+Known limit: a message another extension steers into the main agent *during* the hold (pi-second-opinion's review advice) sits in pi's own queue, which extensions cannot see; it is delivered with the next completion.
+
+- While agents run, a main-session `bash` call that would wait 60 s or more (a long `sleep`, a sleep loop, `tail -f`)
+  is refused with a reason saying the run is held, not ended; the main agent ends its turn and the next notification
+  starts the next one.
+- A safety valve gives up after 6 h of time the process actually ran (a frozen container's pause is not counted).
+- Environment: `PI_SUBAGENTS_HOLD=0` switches it off; `PI_SUBAGENTS_HOLD_MAX_MS`, `PI_SUBAGENTS_HOLD_POLL_MS`,
+  `PI_SUBAGENTS_HOLD_GRACE_MS`, `PI_SUBAGENTS_HOLD_FREEZE_SLACK_MS`, `PI_SUBAGENTS_MAIN_WAIT_LIMIT_SECONDS`,
+  `PI_SUBAGENTS_MAIN_TURN_WAIT_LIMIT_SECONDS`; `PI_SUBAGENTS_HOLD_WAITFOR_PATTERN` (a regex: a `wait-for.cjs` call matching it is refused; defaults to the poll pattern); `PI_SUBAGENTS_HOLD_POLL_PATTERN` (a regex: commands matching it count as
+  polling for subagents, so their short waits add up) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
+  refusal). The `VAB_HOLD_*` / `VAB_MAIN_*` names of the OpenSec scan runtime keep working.
 
 ### Failed runs
 
@@ -196,7 +218,7 @@ Agent({ resume: "<id>", prompt: "Now check the tests too", description: "Continu
 - What survives a restart, `/resume`, `/fork` or `/reload`: finished, stopped and failed agents of that session (on its
   branch, for a fork) stay resumable by the model and by `@handle`. Agents still running when the session ended are
   named once, by id, in a notice ahead of the first prompt of the next start of that session (`pi -p --session-id`,
-  `/resume`), which says to resume them with `Agent({ resume })`; a `subagents:interrupted-notice` entry records it. `/new` starts with none. Nested agents and workflow children are
+  `/resume`), which says to resume them with `Agent({ resume })`; a `subagents:interrupted-notice` entry records it. That holds after a crash too: each run writes a `subagents:running` entry, and one no final record answers is recorded as interrupted at the next start. `/new` starts with none. Nested agents and workflow children are
   rebuilt too (their resume state is written to the parent session as `subagents:resume` entries, one small entry per
   settled child): a nested agent stays resumable by the agent that owns it, once that agent is resumed under its id.
 - In workflows, `agent(prompt, { resume: label })` continues a child of the same run the same way, also after its record

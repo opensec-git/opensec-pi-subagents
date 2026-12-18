@@ -59,7 +59,7 @@ describe("buildAgentPrompt", () => {
     const parentPrompt = "You are a parent coding agent with full powers.";
     const prompt = buildAgentPrompt(config, "/workspace", env, parentPrompt);
     expect(prompt).toContain("parent coding agent with full powers");
-    expect(prompt).toContain("<sub_agent_context>");
+    expect(prompt).toContain('<sub_agent_context role="worker">');
     expect(prompt).not.toContain("<inherited_system_prompt>");
     expect(prompt).not.toContain("READ-ONLY");
     // Empty systemPrompt means no <agent_instructions> section
@@ -90,7 +90,7 @@ describe("buildAgentPrompt", () => {
     const prompt = buildAgentPrompt(config, "/workspace", env, parentPrompt);
     expect(prompt).toContain("/workspace");
     expect(prompt).toContain("parent coding agent with special powers");
-    expect(prompt).toContain("<sub_agent_context>");
+    expect(prompt).toContain('<sub_agent_context role="worker">');
     expect(prompt).not.toContain("<inherited_system_prompt>");
     expect(prompt).toContain("<agent_instructions>");
     expect(prompt).toContain("Extra custom instructions here.");
@@ -131,7 +131,7 @@ describe("buildAgentPrompt", () => {
     const parentPrompt = "You are a parent coding agent.";
     const prompt = buildAgentPrompt(config, "/workspace", env, parentPrompt);
     expect(prompt).toContain("parent coding agent");
-    expect(prompt).toContain("<sub_agent_context>");
+    expect(prompt).toContain('<sub_agent_context role="worker">');
     expect(prompt).not.toContain("<inherited_system_prompt>");
     expect(prompt).not.toContain("<agent_instructions>");
   });
@@ -171,15 +171,23 @@ describe("buildAgentPrompt", () => {
     const prompt = buildAgentPrompt(config, "/workspace", env, "SECRET parent prompt content");
     expect(prompt).toContain("You are a standalone agent.");
     expect(prompt).not.toContain("SECRET parent prompt content");
-    expect(prompt).not.toContain("<sub_agent_context>");
+    expect(prompt).not.toContain("<sub_agent_context");
   });
 
-  it("append mode bridge contains tool reminders", () => {
+  it("append mode bridge is the worker contract", () => {
     const config = getDefaultConfig("general-purpose");
     const prompt = buildAgentPrompt(config, "/workspace", env, "Parent prompt.");
-    expect(prompt).toContain("Use the read tool instead of cat");
-    expect(prompt).toContain("Use the edit tool instead of sed");
-    expect(prompt).toContain("Use the grep tool instead of");
+    expect(prompt).toContain("Nobody answers questions while you run.");
+    expect(prompt).toContain("You cannot start other agents. Do the work with your own tools.");
+    expect(prompt).toContain("Stop when the task is answered.");
+    expect(prompt).toContain("status (done, partial or blocked)");
+  });
+
+  it("append mode child is told to save results early, not to avoid bash", () => {
+    const config = getDefaultConfig("general-purpose");
+    const prompt = buildAgentPrompt(config, "/workspace", env, "Parent prompt.");
+    expect(prompt).toContain("Save each result as soon as you have it");
+    expect(prompt).not.toContain("instead of echo/heredoc");
   });
 
   it("append mode without parent prompt still has bridge", () => {
@@ -196,9 +204,9 @@ describe("buildAgentPrompt", () => {
       isolated: false,
     };
     const prompt = buildAgentPrompt(config, "/workspace", env);
-    expect(prompt).toContain("<sub_agent_context>");
+    expect(prompt).toContain('<sub_agent_context role="worker">');
     expect(prompt).not.toContain("<inherited_system_prompt>");
-    expect(prompt).toContain("Use the read tool instead of cat");
+    expect(prompt).toContain("Save each result as soon as you have it");
     expect(prompt).toContain("general-purpose coding agent");
     expect(prompt).toContain("Extra stuff.");
   });
@@ -238,7 +246,7 @@ describe("buildAgentPrompt", () => {
     };
     const extras = { memoryBlock: "# Agent Memory\nPersistent memory here." };
     const prompt = buildAgentPrompt(config, "/workspace", env, "Parent prompt.", extras);
-    expect(prompt).toContain("<sub_agent_context>");
+    expect(prompt).toContain('<sub_agent_context role="worker">');
     expect(prompt).toContain("Agent Memory");
     expect(prompt).toContain("Custom instructions.");
   });
@@ -343,8 +351,8 @@ describe("buildAgentPrompt", () => {
       const prompt = buildAgentPrompt(config, "/workspace", env, "Parent prompt.");
       // Parent prompt must form the verbatim, cacheable byte prefix.
       expect(prompt.startsWith("Parent prompt.")).toBe(true);
-      // The varying tag follows the static <sub_agent_context> bridge.
-      const ctxIdx = prompt.indexOf("<sub_agent_context>");
+      // The varying tag follows the static <sub_agent_context role="worker"> bridge.
+      const ctxIdx = prompt.indexOf('<sub_agent_context role="worker">');
       const tagIdx = prompt.indexOf('<active_agent name="my-agent"/>');
       expect(ctxIdx).toBeGreaterThan(-1);
       expect(tagIdx).toBeGreaterThan(ctxIdx);
@@ -430,7 +438,7 @@ describe("buildAgentPrompt", () => {
         worktreeBase: "/repo",
       });
       expect(prompt.startsWith("Parent prompt.")).toBe(true);
-      expect(prompt.indexOf("<worktree_isolation>")).toBeGreaterThan(prompt.indexOf("<sub_agent_context>"));
+      expect(prompt.indexOf("<worktree_isolation>")).toBeGreaterThan(prompt.indexOf('<sub_agent_context role="worker">'));
     });
   });
 
@@ -474,7 +482,7 @@ describe("buildAgentPrompt", () => {
         workflowChild: true,
       });
       expect(prompt.startsWith("Parent prompt.")).toBe(true);
-      expect(prompt.indexOf("<workflow_child>")).toBeGreaterThan(prompt.indexOf("<sub_agent_context>"));
+      expect(prompt.indexOf("<workflow_child>")).toBeGreaterThan(prompt.indexOf('<sub_agent_context role="worker">'));
     });
 
     it("composes with worktree isolation rather than displacing it", () => {
