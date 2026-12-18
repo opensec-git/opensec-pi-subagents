@@ -910,13 +910,32 @@ export class AgentManager {
     this.releaseTimers.delete(record);
   }
 
-  /** Shut down and dispose a finished agent's session, keeping it readable. */
+  /** Shut down and dispose a finished agent's session, keeping only a lightweight read-only snapshot for the viewer. */
   private releaseSession(record: AgentRecord): void {
     const session = record.session;
     if (!session || this.released.has(record)) return;
     if (this.agents.get(record.id) !== record || this.isRunActive(record.id) || session.isStreaming === true) return;
     this.released.add(record);
-    void shutdownChildSession(session);
+    const messages = session.messages;
+    const sessionFile = record.sessionFile ?? session.sessionManager?.getSessionFile?.();
+    let stats: ReturnType<AgentSession["getSessionStats"]> | undefined;
+    try { stats = session.getSessionStats?.(); } catch { /* ignore */ }
+    let contextUsage: ReturnType<AgentSession["getContextUsage"]> | undefined;
+    try { contextUsage = (session as { getContextUsage?: () => ReturnType<AgentSession["getContextUsage"]> }).getContextUsage?.(); } catch { /* ignore */ }
+    // Drop references to the heavy AgentSession, ResourceLoader, ExtensionRunner, and SessionManager graphs
+    // once shutdown finishes, leaving a minimal read-only stub so the conversation viewer stays readable.
+    record.promise = undefined;
+    void shutdownChildSession(session).finally(() => {
+      if (record.session === session) {
+        record.session = {
+          messages,
+          isStreaming: false,
+          sessionManager: { getSessionFile: () => sessionFile },
+          ...(stats !== undefined ? { getSessionStats: () => stats } : {}),
+          ...(contextUsage !== undefined ? { getContextUsage: () => contextUsage } : {}),
+        } as unknown as AgentSession;
+      }
+    });
   }
 
   /** Whether resuming must reopen the conversation from its file: the live session is gone or stuck. */

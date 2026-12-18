@@ -578,29 +578,29 @@ export class AgentWidget {
     return lines.slice();
   }
 
-  private cachedLines(w: number, theme: Theme): string[] {
+  private cachedLines(w: number, theme: Theme, precomputedAgents?: ReturnType<AgentWidget["widgetAgents"]>): string[] {
     const cached = this.frameCache;
     if (cached && cached.width === w && cached.theme === theme) return cached.lines;
-    const lines = this.buildWidgetLines(w, theme);
+    const lines = this.buildWidgetLines(w, theme, precomputedAgents);
     this.frameCache = { width: w, theme, lines };
     return lines;
   }
 
   /** Rebuild the lines and, if `request`, ask for a frame when they differ from the ones the TUI has. */
-  private refresh(advance: boolean, request: boolean) {
+  private refresh(advance: boolean, request: boolean, precomputedAgents?: ReturnType<AgentWidget["widgetAgents"]>) {
     const tui = this.tui;
     const theme = this.theme;
     if (!tui || !theme) return;
     if (advance) this.advanceClock();
-    const lines = this.cachedLines(tui.terminal.columns, theme);
+    const lines = this.cachedLines(tui.terminal.columns, theme, precomputedAgents);
     if (!request || sameLines(lines, this.lastSent)) return;
     this.lastSent = lines;
     this.ownFramePending = true;
     tui.requestRender();
   }
 
-  private buildWidgetLines(w: number, theme: Theme): string[] {
-    const allAgents = this.widgetAgents();
+  private buildWidgetLines(w: number, theme: Theme, precomputedAgents?: ReturnType<AgentWidget["widgetAgents"]>): string[] {
+    const allAgents = precomputedAgents ?? this.widgetAgents();
     const running = allAgents.filter(a => a.status === "running");
     const queuedCount = allAgents.reduce((n, a) => a.status === "queued" ? n + 1 : n, 0);
     const finished = allAgents.filter(a =>
@@ -787,7 +787,13 @@ export class AgentWidget {
       this.widgetRegistered = true;
     } else {
       // Widget already registered — re-render the existing component if its lines changed.
-      this.refresh(advance, request);
+      this.refresh(advance, request, allAgents);
+    }
+    if (this.finishedTurnAge.size > allAgents.length + 16) {
+      const liveIds = new Set(allAgents.map(a => a.id));
+      for (const id of this.finishedTurnAge.keys()) {
+        if (!liveIds.has(id)) this.finishedTurnAge.delete(id);
+      }
     }
   }
 

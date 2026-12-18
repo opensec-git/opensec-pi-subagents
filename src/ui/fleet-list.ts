@@ -230,7 +230,7 @@ export class FleetList {
       return;
     }
 
-    this.clampSelection();
+    this.clampSelection(roster);
     // Tick only while a row's clock runs or a finished row still has to drop
     // out. The agent an open overlay keeps in the list is static once it has
     // finished, and ticking for it redrew the overlay every 200 ms forever.
@@ -328,8 +328,8 @@ export class FleetList {
     return false;
   }
 
-  private clampSelection(): void {
-    const max = this.roster().length - 1;
+  private clampSelection(roster?: FleetEntry[]): void {
+    const max = (roster ?? this.roster()).length - 1;
     if (this.selectedIndex > max) this.selectedIndex = Math.max(0, max);
     if (this.selectedIndex < 0) this.selectedIndex = 0;
   }

@@ -90,20 +90,25 @@ export function extensionCanonicalName(extPath: string): string {
  * as `@tintinweb/pi-subagents`, so a looser rule would misattribute every
  * co-located file to `pi-subagents`.
  */
+const MAX_EXT_PKG_NAME_CACHE = 512;
+const extPkgNameCache = new Map<string, string | undefined>();
+
 function extensionPackageName(extPath: string): string | undefined {
   // `builtin:<name>` names no file; climbing from it would read the process cwd's manifest.
   if (extPath.startsWith("builtin:")) return undefined;
   const entry = resolve(extPath);
+  if (extPkgNameCache.has(entry)) return extPkgNameCache.get(entry);
   let dir = dirname(extPath);
+  let resolved: string | undefined;
   for (;;) {
     // Climbing into node_modules means we've left the owning package's tree.
-    if (basename(dir) === "node_modules") return undefined;
+    if (basename(dir) === "node_modules") break;
     let pkg: { name?: unknown; pi?: { extensions?: unknown } };
     try {
       pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf-8"));
     } catch {
       const parent = dirname(dir);
-      if (parent === dir) return undefined; // walked to the filesystem root
+      if (parent === dir) break; // walked to the filesystem root
       dir = parent;
       continue;
     }
@@ -115,10 +120,16 @@ function extensionPackageName(extPath: string): string | undefined {
       entries.some((e) => typeof e === "string" && resolve(dir, e) === entry)
     ) {
       const short = pkg.name.startsWith("@") ? pkg.name.slice(pkg.name.indexOf("/") + 1) : pkg.name;
-      return short.toLowerCase();
+      resolved = short.toLowerCase();
     }
-    return undefined;
+    break;
   }
+  if (extPkgNameCache.size >= MAX_EXT_PKG_NAME_CACHE) {
+    const oldest = extPkgNameCache.keys().next().value;
+    if (oldest !== undefined) extPkgNameCache.delete(oldest);
+  }
+  extPkgNameCache.set(entry, resolved);
+  return resolved;
 }
 
 /**
@@ -283,6 +294,7 @@ export function createToolScopeGuard(): ToolScopeGuard {
       name: TOOL_SCOPE_GUARD_NAME,
       hidden: true,
       factory: (pi) => {
+        (pi as { registerCapabilities?: (c: { messagesReadOnly: boolean }) => void }).registerCapabilities?.({ messagesReadOnly: true });
         const audit = createCodemodeAudit();
         pi.on("tool_call", (event, ctx) => {
           if (inScope && !inScope().has(event.toolName)) {
@@ -355,15 +367,24 @@ export function installExtensionToolScope(
   const { loader, toolNames, disallowedSet, extNames, narrowing, readmitToolNames, guard } = ctx;
   // A loaded extension's manifest is fixed for the session; read each once, not per tool call.
   const canonsByPath = new Map<string, string[]>();
+  let cachedScope: Set<string> | undefined;
+  let cachedExtCount = -1;
+  let cachedToolCount = -1;
 
   // The names allowed right now. Mirrors the `ext:` opt-in flip: when any `ext:`
   // selector is present, extension tools become an explicit allowlist — a loaded
   // extension not named by a selector contributes nothing (its handlers still ran),
   // and `ext:foo/bar` narrows `foo` to just `bar`.
   const inScope = (): Set<string> => {
+    const loadedExts = loader.getExtensions().extensions;
+    let totalTools = 0;
+    for (let i = 0; i < loadedExts.length; i++) totalTools += loadedExts[i].tools.size;
+    if (cachedScope !== undefined && cachedExtCount === loadedExts.length && cachedToolCount === totalTools) {
+      return cachedScope;
+    }
     const keep = new Set(toolNames.filter((t) => !disallowedSet?.has(t)));
     const optInActive = extNames.size > 0;
-    for (const extension of loader.getExtensions().extensions) {
+    for (const extension of loadedExts) {
       if (extension.path === TOOL_SCOPE_GUARD_PATH) continue;
       const canons = canonsByPath.get(extension.path) ?? extensionCanonicalNames(extension.path);
       canonsByPath.set(extension.path, canons);
@@ -383,6 +404,9 @@ export function installExtensionToolScope(
     // block them. Already vetted against `disallowed_tools` by the caller,
     // which is the only place that knows which kind may be taken back.
     for (const name of readmitToolNames) keep.add(name);
+    cachedScope = keep;
+    cachedExtCount = loadedExts.length;
+    cachedToolCount = totalTools;
     return keep;
   };
 
@@ -592,6 +616,32 @@ const toolCallBoundSessions = new WeakSet<object>();
  * abort does not end the run (the tool ignores its signal), it escalates:
  * after `escalateMs` it resolves `stuck`, and the caller stops waiting.
  */
+const sharedWatchdogTimers = new Map<number, { timer: ReturnType<typeof setInterval>; checks: Set<(now: number) => void> }>();
+
+function registerWatchdogCheck(intervalMs: number, check: (now: number) => void): () => void {
+  let group = sharedWatchdogTimers.get(intervalMs);
+  if (!group) {
+    const checks = new Set<(now: number) => void>();
+    const timer = setInterval(() => {
+      const now = Date.now();
+      for (const fn of checks) fn(now);
+    }, intervalMs);
+    (timer as { unref?: () => void }).unref?.();
+    group = { timer, checks };
+    sharedWatchdogTimers.set(intervalMs, group);
+  }
+  group.checks.add(check);
+  return () => {
+    const g = sharedWatchdogTimers.get(intervalMs);
+    if (!g) return;
+    g.checks.delete(check);
+    if (g.checks.size === 0) {
+      clearInterval(g.timer);
+      sharedWatchdogTimers.delete(intervalMs);
+    }
+  };
+}
+
 export function installToolTimeouts(session: AgentSession, limitSeconds = toolTimeoutSeconds): {
   takeHung(): HungTool | undefined;
   /** Resolves when an aborted run is still stuck after the escalation delay. */
@@ -623,12 +673,13 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     if (event.type === "tool_execution_end") running.delete(event.toolCallId);
     if (event.type === "agent_end") running.clear();
   });
-  const timer = setInterval(() => {
-    const now = Date.now();
+  let unregisterWatchdog: (() => void) | undefined;
+  const check = (now: number) => {
     if (hung) {
       // Aborted and still not back: escalate rather than wait forever.
       if (now - hungAt >= watchdogTiming.escalateMs) {
-        clearInterval(timer);
+        unregisterWatchdog?.();
+        unregisterWatchdog = undefined;
         resolveStuck();
       }
       return;
@@ -641,8 +692,8 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
       void session.abort().catch(() => {});
       return;
     }
-  }, watchdogTiming.intervalMs);
-  (timer as { unref?: () => void }).unref?.();
+  };
+  unregisterWatchdog = registerWatchdogCheck(watchdogTiming.intervalMs, check);
 
   return {
     takeHung() {
@@ -652,7 +703,8 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     },
     stuck,
     dispose() {
-      clearInterval(timer);
+      unregisterWatchdog?.();
+      unregisterWatchdog = undefined;
       unsubscribe();
       if (patchBeforeToolCall) session.agent.beforeToolCall = priorBeforeToolCall;
     },

@@ -586,6 +586,7 @@ export default function (pi: ExtensionAPI) {
   // would create another manager and leak handlers. Nested orchestration is
   // injected as scoped custom tools by the existing manager instead.
   if (inChildSessionContext()) return;
+  (pi as { registerCapabilities?: (c: { messagesReadOnly: boolean }) => void }).registerCapabilities?.({ messagesReadOnly: true });
 
   // opensec-pi-subagents and opensec-pi-swarm (a fork of it) register the same
   // tool names, `subagents:*` RPC events and process-global manager registry,
@@ -2226,7 +2227,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   // Grab UI context from first tool execution + clear lingering widget on new turn
-  pi.on("tool_execution_start", async (_event, ctx) => {
+  pi.on("tool_execution_start", (_event, ctx) => {
     widget.setUICtx(ctx.ui as UICtx);
     fleet.setUICtx(ctx.ui as unknown as FleetUICtx);
     watchHandoffKey(ctx.ui);
@@ -3248,10 +3249,11 @@ Terse command-style prompts produce shallow, generic work.
         }
       };
 
-      // Animate spinner at ~80ms (smooth rotation through 10 braille frames),
-      // on the clock the widget and fleet list share, so their redraws coincide.
+      // Animate spinner at ~80ms (or 240ms when >5 foreground subagents run concurrently
+      // to avoid 600+ onUpdate/s render storms), on the clock the widget and fleet list share.
       const spinnerOwner = {};
-      refreshTicker.set(spinnerOwner, 80, () => {
+      const spinnerIntervalMs = foregroundHandoffs.size > 5 ? 240 : 80;
+      refreshTicker.set(spinnerOwner, spinnerIntervalMs, () => {
         spinnerFrame++;
         streamUpdate();
       });

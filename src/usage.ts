@@ -162,8 +162,11 @@ export function getSessionTokens(session: SessionLike | undefined): number {
  */
 export function getSessionContextPercent(session: SessionLike | undefined): number | null {
   if (!session) return null;
-  try { return session.getSessionStats().contextUsage?.percent ?? null; }
-  catch { return null; }
+  try {
+    const direct = (session as { getContextUsage?: () => { percent?: number | null } | undefined }).getContextUsage;
+    if (typeof direct === "function") return direct.call(session)?.percent ?? null;
+    return session.getSessionStats().contextUsage?.percent ?? null;
+  } catch { return null; }
 }
 
 /** A session that can also report its events, as pi's `AgentSession` does. */

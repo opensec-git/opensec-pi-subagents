@@ -12,11 +12,78 @@
  * agents at once would otherwise serialize them all on the TUI's event loop.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { commandExec } from "./exec-tree.js";
+
+/** Per-repository async mutex so concurrent worktree add/remove calls do not contend on `.git/*.lock`. */
+const repoLocks = new Map<string, Promise<void>>();
+
+async function withRepoLock<T>(repoKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = repoLocks.get(repoKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  const tail = prev.then(() => current, () => current);
+  repoLocks.set(repoKey, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (repoLocks.get(repoKey) === tail) repoLocks.delete(repoKey);
+  }
+}
+
+/**
+ * Find the `.git` directory for `startDir` by walking up. Returns the `.git` directory path
+ * only when it is a plain directory (not a worktree/submodule `.git` file); returns `null`
+ * when no `.git` exists at all, or `undefined` when unsure (so callers fall back to `git`).
+ */
+function findPlainGitDir(startDir: string): string | null | undefined {
+  if (typeof startDir !== "string" || !startDir) return undefined;
+  let dir = startDir;
+  for (;;) {
+    const candidate = join(dir, ".git");
+    try {
+      const st = statSync(candidate);
+      return st.isDirectory() ? candidate : undefined;
+    } catch {
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  }
+}
+
+function hasAnyAgentWorktreeDir(gitDir: string): boolean {
+  const wtDir = join(gitDir, "worktrees");
+  try {
+    const entries = readdirSync(wtDir);
+    return entries.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function hasAnyAgentBranchRef(gitDir: string): boolean {
+  const headsDir = join(gitDir, "refs", "heads");
+  try {
+    for (const name of readdirSync(headsDir)) {
+      if (name.startsWith("pi-agent-")) return true;
+    }
+  } catch { /* ignore */ }
+  const packedRefs = join(gitDir, "packed-refs");
+  try {
+    if (existsSync(packedRefs) && readFileSync(packedRefs, "utf-8").includes("refs/heads/pi-agent-")) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
 
 export interface WorktreeInfo {
   /** Absolute path to the worktree directory (the copied repo's root). */
@@ -163,17 +230,20 @@ export async function createWorktree(
   cwd: string,
   agentId: string,
 ): Promise<WorktreeInfo | undefined> {
-  // Verify we're in a git repo with at least one commit (HEAD must exist)
+  // Verify we're in a git repo with at least one commit (HEAD must exist) in one git call.
   let baseSha: string;
+  let topLevel: string;
   let subdir: string;
   try {
-    await git(pi, cwd, ["rev-parse", "--is-inside-work-tree"], 5000);
-    baseSha = await git(pi, cwd, ["rev-parse", "HEAD"], 5000);
+    const revOut = await git(pi, cwd, ["rev-parse", "HEAD", "--show-toplevel"], 5000);
+    const lines = revOut.split(/\r?\n/).filter(Boolean);
+    if (lines.length < 2) return undefined;
+    baseSha = lines[0];
+    topLevel = lines[1];
     // Where cwd sits inside the repo ("" at the root): the agent must work at
     // the same subdirectory inside the copy, or a monorepo-package cwd would
     // silently widen to the whole repo. realpath both sides — git emits
     // resolved paths while cwd may arrive through a symlink (macOS /tmp).
-    const topLevel = await git(pi, cwd, ["rev-parse", "--show-toplevel"], 5000);
     subdir = relative(realpathSync(topLevel), realpathSync(cwd));
   } catch {
     return undefined;
@@ -191,10 +261,13 @@ export async function createWorktree(
   const worktreePath = join(parent, branch);
 
   try {
-    // Create detached worktree at HEAD
-    await git(pi, cwd, ["worktree", "add", "--detach", worktreePath, "HEAD"], 30000);
-    await lockWorktree(pi, worktreePath);
-    const stash = await stashTop(pi, cwd);
+    // Serialize mutating worktree operations per repo to prevent `.git/*.lock` races at N=50-100.
+    const lockKey = realpathSync(topLevel);
+    const stash = await withRepoLock(lockKey, async () => {
+      await git(pi, cwd, ["worktree", "add", "--detach", worktreePath, "HEAD"], 30000);
+      await lockWorktree(pi, worktreePath);
+      return stashTop(pi, cwd);
+    });
     return {
       path: worktreePath,
       branch,
@@ -483,15 +556,19 @@ function removeParentDir(worktreePath: string): void {
  * Force-remove a worktree.
  */
 async function removeWorktree(pi: ExtensionAPI, cwd: string, worktreePath: string): Promise<void> {
-  try {
-    // Twice: once for local changes, once more for our own lock.
-    await git(pi, cwd, ["worktree", "remove", "--force", "--force", worktreePath], 10000);
-  } catch {
-    // If git worktree remove fails, try pruning
+  const gitDir = findPlainGitDir(cwd);
+  const lockKey = gitDir ? dirname(gitDir) : cwd;
+  await withRepoLock(lockKey, async () => {
     try {
-      await git(pi, cwd, ["worktree", "prune"], 5000);
-    } catch { /* ignore */ }
-  }
+      // Twice: once for local changes, once more for our own lock.
+      await git(pi, cwd, ["worktree", "remove", "--force", "--force", worktreePath], 10000);
+    } catch {
+      // If git worktree remove fails, try pruning
+      try {
+        await git(pi, cwd, ["worktree", "prune"], 5000);
+      } catch { /* ignore */ }
+    }
+  });
   removeParentDir(worktreePath);
 }
 
@@ -499,6 +576,8 @@ async function removeWorktree(pi: ExtensionAPI, cwd: string, worktreePath: strin
  * Prune any orphaned worktrees (crash recovery).
  */
 export async function pruneWorktrees(pi: ExtensionAPI, cwd: string): Promise<void> {
+  const gitDir = findPlainGitDir(cwd);
+  if (gitDir === null || (gitDir !== undefined && !hasAnyAgentWorktreeDir(gitDir))) return;
   try {
     await git(pi, cwd, ["worktree", "prune"], 5000);
   } catch { /* ignore */ }
@@ -577,6 +656,8 @@ function agentWorktreeId(path: string): string | undefined {
  * Returns one line per worktree worth telling the user about.
  */
 export async function recoverLeftoverWorktrees(pi: ExtensionAPI, repo: string): Promise<string[]> {
+  const gitDir = findPlainGitDir(repo);
+  if (gitDir === null || (gitDir !== undefined && !hasAnyAgentWorktreeDir(gitDir))) return [];
   let registered: RegisteredWorktree[];
   try {
     registered = await listWorktrees(pi, repo);
@@ -649,6 +730,8 @@ export const MERGED_BRANCH_MAX_AGE_DAYS = 7;
  * again and refuses a branch checked out in a worktree. Returns the names.
  */
 export async function pruneMergedAgentBranches(pi: ExtensionAPI, repo: string, now = Date.now()): Promise<string[]> {
+  const gitDir = findPlainGitDir(repo);
+  if (gitDir === null || (gitDir !== undefined && !hasAnyAgentBranchRef(gitDir))) return [];
   let listing: string;
   try {
     listing = await git(pi, repo, ["for-each-ref", "--merged=HEAD", "--format=%(refname:short)%09%(committerdate:unix)", "refs/heads/pi-agent-*"], 10000);
