@@ -800,7 +800,7 @@ export class PiTranscript {
   private renderBlock(block: Block): void {
     this.renders++;
     const width = this.width;
-    let rendered: string[];
+    let rendered: readonly string[];
     try {
       rendered = block.component.render(width);
     } catch {

@@ -68,8 +68,10 @@ function signalTree(pid: number, signal: NodeJS.Signals, leaderAlive: boolean): 
   }
 }
 
+export type ExecTreeResult = Pick<ExecResult, "stdout" | "stderr" | "code" | "killed">;
+
 /** Like `pi.exec`, but a timeout or abort ends the command's whole process tree. */
-export function execTree(command: string, args: string[], options: ExecTreeOptions = {}): Promise<ExecResult> {
+export function execTree(command: string, args: string[], options: ExecTreeOptions = {}): Promise<ExecTreeResult> {
   return new Promise((resolve) => {
     let proc: ChildProcess;
     try {
@@ -172,6 +174,6 @@ export function useTreeKillingExec(pi: object): void {
 }
 
 /** The `exec` to run gate and git commands with for `pi`. */
-export function commandExec(pi: Pick<ExtensionAPI, "exec">): (command: string, args: string[], options?: ExecTreeOptions) => Promise<ExecResult> {
+export function commandExec(pi: Pick<ExtensionAPI, "exec">): (command: string, args: string[], options?: ExecTreeOptions) => Promise<ExecTreeResult> {
   return treeKillingApis.has(pi) ? execTree : (command, args, options) => pi.exec(command, args, options);
 }
