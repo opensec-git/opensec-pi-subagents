@@ -164,15 +164,17 @@ export function waitSeconds(raw: string, waitForPattern?: RegExp): number {
     },
   );
   cmd = cmd.replace(/(^|[\s;&|])#[^\n]*/g, "$1");
-  // Inert text: echo/printf arguments are printed, not run, so a "sleep 900" inside them is not a wait.
-  cmd = cmd.replace(/(^|[\s;&|(`])(echo|printf)\b[^\n;&|]*/g, "$1$2");
+  // Inert text: echo/printf arguments are printed, not run, and a search's arguments (grep, rg, ag, git grep or log)
+  // are patterns, so a "sleep 900" inside them is not a wait.
+  // The strip ends at a command or process substitution: $(sleep 900), `sleep 900` or <(tail -f x) inside them runs.
+  cmd = cmd.replace(/(^|[\s;&|(`])(echo|printf|[ef]?grep|rg|ag|git\s+(?:grep|log))\b(?:[^\n;&|`$<>]|\$(?!\()|[<>](?!\())*/g, "$1$2");
   // A wait-for helper pointed at what the pattern names is polling for a subagent: unbounded. Any such call counts.
   if (waitForPattern) {
     for (const m of cmd.matchAll(/wait-for\.cjs[^\n;|&]*/g)) if (waitForPattern.test(m[0])) return Infinity;
   }
   // A real shell loop that sleeps (while/until … ; do … sleep …), not the words appearing in a string or a reason.
   if (
-    /(?:^|[;&|(]|\bdo\b|\bthen\b)\s*(while|until)\b[\s\S]*?;\s*do\b[\s\S]*?\b(sleep|time\.sleep)\b/.test(cmd) ||
+    /(?:^|[;&|(]|\bdo\b|\bthen\b)\s*(while|until)\b[\s\S]*?[;\n]\s*do\b[\s\S]*?\b(sleep|time\.sleep)\b/.test(cmd) ||
     /\bwatch\s+(-n\s*)?\d/.test(cmd)
   )
     return Infinity;
@@ -189,9 +191,8 @@ export function waitSeconds(raw: string, waitForPattern?: RegExp): number {
     total += t ? Number(t[1]) * UNIT[t[2]] : Infinity;
   }
   // A for loop that sleeps: its per-pass sleep (counted only inside its do…done body) times its passes (a word list,
-  // {1..N} or $(seq ..)); unknown count: unbounded. Sleeps outside the loop keep their own total.
-  const loop = /\bfor\s+\w+\s+in\s+([^;\n]*?)\s*;\s*do\b([\s\S]*?)\bdone\b/.exec(cmd);
-  if (loop) {
+  // {1..N} or $(seq ..)); unknown count: unbounded. Sleeps outside the loop keep their own total. Every such loop: a second loop after a first that does not sleep still counts.
+  for (const loop of cmd.matchAll(/\bfor\s+\w+\s+in\s+([^;\n]*?)\s*[;\n]\s*do\b([\s\S]*?)\bdone\b/g)) {
     let body = 0;
     for (const m of loop[2].matchAll(re)) if (!m[2]) body += sleepArg(m[1]);
     for (const m of loop[2].matchAll(/(?:time\.sleep|\bsleep)\(\s*(\d+(?:\.\d+)?)\s*\)/g)) body += Number(m[1]);

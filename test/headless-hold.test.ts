@@ -47,6 +47,17 @@ describe("waitSeconds", () => {
     ["node -e \"setTimeout(() => {}, 120000)\"", 120],
     ["npm test", 0],
     ["git log --oneline | head", 0],
+    ["for x in a b; do ls; done; for i in {1..30}; do sleep 30; done", 900],
+    ['rg "sleep 120" /workspace', 0],
+    ["grep -rn 'sleep 60' src/", 0],
+    ['git grep "sleep 900" -- src', 0],
+    ["grep -c x f && sleep 900", 900],
+    ["grep -m1 READY <(tail -f server.log)", Infinity],
+    ["rg -q ready <(sleep 900; echo ready)", 900],
+    ["grep x $(sleep 900; echo f)", 900],
+    ["rg -n x `sleep 900`", 900],
+    ["for i in {1..30}\ndo\n  sleep 30\ndone", 900],
+    ["while true\ndo\n  sleep 5\ndone", Infinity],
   ])("%s → %s", (cmd, expected) => {
     expect(waitSeconds(cmd)).toBe(expected);
   });
