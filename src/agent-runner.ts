@@ -2,11 +2,12 @@
  * agent-runner.ts — Core execution engine: creates sessions, runs agents, collects results.
  */
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
-import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, LoadExtensionsResult, ResourceLoader } from "@earendil-works/pi-coding-agent";
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import {
   type AgentSession,
   type AgentSessionEvent,
@@ -27,6 +28,7 @@ import { runInChildSessionContext } from "./child-context.js";
 import { boundCodemodeTimeout, CODEMODE_TOOL_NAME, codemodeDeadlineSeconds, createCodemodeAudit, getCodemodeTimeoutSeconds } from "./codemode-guard.js";
 import { buildParentContext, extractText } from "./context.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
+import { createDiscoveryCache } from "./discovery-cache.js";
 import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { unresolvedModelNote } from "./model-resolver.js";
@@ -420,24 +422,52 @@ export function installExtensionToolScope(
   // with `defaultActive: false`. `codemode`/`deferred` tools (Pi's MCP tools by
   // default) stay undeclared until their extension or `tool_search` activates
   // them — so an already-active in-scope tool is kept, or turn_end would undo that.
+  let lastAllowed: Set<string> | undefined;
+  let lastActive: string[] | undefined;
   const renarrow = () => {
     const allowed = inScope();
     const current = session.getActiveToolNames();
+    // Steady-state fast path: when neither the allowed set nor active tool list
+    // changed since the previous turn, skip `session.getAllTools()` (which copies
+    // and shallow-clones annotations for every registered tool).
+    if (
+      allowed === lastAllowed
+      && lastActive !== undefined
+      && current.length === lastActive.length
+    ) {
+      let same = true;
+      for (let i = 0; i < current.length; i++) {
+        if (current[i] !== lastActive[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
     const active = new Set(current);
-    const next = session
-      .getAllTools()
-      .filter(({ name, exposure = "direct" }) => {
-        if (!allowed.has(name)) return false;
-        if (active.has(name)) return true;
-        if (exposure !== "direct" && exposure !== "model-only") return false;
-        return named.has(name) || session.getToolDefinition(name)?.defaultActive !== false;
-      })
-      .map((t) => t.name);
+    const allTools = session.getAllTools();
+    const next: string[] = [];
+    for (let i = 0; i < allTools.length; i++) {
+      const { name, exposure = "direct" } = allTools[i];
+      if (!allowed.has(name)) continue;
+      if (active.has(name)) {
+        next.push(name);
+        continue;
+      }
+      if (exposure !== "direct" && exposure !== "model-only") continue;
+      if (named.has(name) || session.getToolDefinition(name)?.defaultActive !== false) {
+        next.push(name);
+      }
+    }
     // setActiveToolsByName unconditionally rebuilds the system prompt, so skip
     // the no-op that steady-state turns would otherwise pay for every turn.
     if (next.length !== current.length || next.some((n, i) => n !== current[i])) {
       session.setActiveToolsByName(next);
+      lastActive = next;
+    } else {
+      lastActive = current;
     }
+    lastAllowed = allowed;
   };
 
   // Activate what registered during session_start (eager MCP servers); pi would
@@ -717,7 +747,7 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
  */
 export function resolveDefaultModel(
   parentModel: Model<any> | undefined,
-  registry: { find(provider: string, modelId: string): Model<any> | undefined; getAvailable?(): Model<any>[] },
+  registry: { find(provider: string, modelId: string): Model<any> | undefined; getAvailable?(): Model<any>[]; hasConfiguredAuth?(model: Model<any>): boolean },
   configModel?: string,
 ): Model<any> | undefined {
   if (configModel) {
@@ -725,17 +755,17 @@ export function resolveDefaultModel(
     if (slashIdx !== -1) {
       const provider = configModel.slice(0, slashIdx);
       const modelId = configModel.slice(slashIdx + 1);
-
-      // Build a set of available model keys for fast lookup
-      const available = registry.getAvailable?.();
-      const availableKeys = available
-        ? new Set(available.map((m: any) => `${m.provider}/${m.id}`))
-        : undefined;
-      const isAvailable = (p: string, id: string) =>
-        !availableKeys || availableKeys.has(`${p}/${id}`);
-
       const found = registry.find(provider, modelId);
-      if (found && isAvailable(provider, modelId)) return found;
+      if (found) {
+        if (typeof registry.hasConfiguredAuth === "function") {
+          if (registry.hasConfiguredAuth(found)) return found;
+        } else {
+          const available = registry.getAvailable?.();
+          if (!available || available.some((m: any) => m.provider === provider && m.id === modelId)) {
+            return found;
+          }
+        }
+      }
     }
   }
 
@@ -995,6 +1025,102 @@ export function toolsChildLacks(
   return all.filter(lacks).map((tool) => ({ name: tool.name, promptGuidelines: tool.promptGuidelines }));
 }
 
+const readRawSettingsFile = createDiscoveryCache<string>(
+  (path) => readFileSync(path, "utf-8"),
+  64,
+);
+
+function readCachedSettingsText(path: string): string | undefined {
+  if (!existsSync(path)) return undefined;
+  try {
+    return readRawSettingsFile(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Lock-free, stat-cached SettingsStorage for child sessions. Avoids 4x
+ * `proper-lockfile` lock/read/unlock cycles (and up to 200 ms synchronous
+ * spin-waits under concurrency) per spawn, while staying fresh on edits and
+ * keeping any child writes isolated in memory.
+ */
+function createCachedChildSettingsManager(
+  configCwd: string,
+  agentDir: string,
+  projectTrusted: boolean,
+): SettingsManager {
+  if (typeof SettingsManager.fromStorage !== "function") {
+    return SettingsManager.create(configCwd, agentDir, { projectTrusted });
+  }
+  const globalPath = join(agentDir, "settings.json");
+  const projectPath = join(configCwd, ".pi", "settings.json");
+  let localGlobal: string | undefined;
+  let localProject: string | undefined;
+  const storage: Parameters<typeof SettingsManager.fromStorage>[0] = {
+    withLock(scope, fn) {
+      const current = scope === "global"
+        ? (localGlobal ?? readCachedSettingsText(globalPath))
+        : (localProject ?? readCachedSettingsText(projectPath));
+      const next = fn(current);
+      if (next !== undefined) {
+        if (scope === "global") localGlobal = next;
+        else localProject = next;
+      }
+    },
+  };
+  const manager = SettingsManager.fromStorage(storage, { projectTrusted });
+  // Finished subagents waiting in the release window must not fire idle cache-warming requests.
+  if (typeof manager.getSettings === "function" && manager.getSettings().cacheWarming === "idle") {
+    manager.applyOverrides({ cacheWarming: "off" });
+  }
+  return manager;
+}
+
+/**
+ * Safely resolve optional `createExtensionRuntime` export (may be omitted in
+ * partial unit-test `vi.mock("@earendil-works/pi-coding-agent")` proxies).
+ */
+function getCreateExtensionRuntime(): (() => LoadExtensionsResult["runtime"]) | undefined {
+  try {
+    const fn = (piCodingAgent as { createExtensionRuntime?: () => LoadExtensionsResult["runtime"] }).createExtensionRuntime;
+    return typeof fn === "function" ? fn : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Zero-I/O ResourceLoader for `noExtensions && noSkills` subagents (Explore, Plan, isolated). */
+function createStaticResourceLoader(
+  systemPrompt: string,
+  createRuntime: () => LoadExtensionsResult["runtime"],
+): ResourceLoader {
+  const extensionsResult: LoadExtensionsResult = {
+    extensions: [],
+    errors: [],
+    runtime: createRuntime(),
+  };
+  const emptySkills = { skills: [], diagnostics: [] };
+  const emptyPrompts = { prompts: [], diagnostics: [] };
+  const emptyThemes = { themes: [], diagnostics: [] };
+  const emptyAgentsFiles = { agentsFiles: [] };
+  const emptyAppend: string[] = [];
+  const emptyAppendSources: Array<{ path: string }> = [];
+  return {
+    getExtensions: () => extensionsResult,
+    getSkills: () => emptySkills,
+    getPrompts: () => emptyPrompts,
+    getThemes: () => emptyThemes,
+    getAgentsFiles: () => emptyAgentsFiles,
+    getSystemPrompt: () => systemPrompt,
+    getSystemPromptSource: () => undefined,
+    getAppendSystemPrompt: () => emptyAppend,
+    getAppendSystemPromptSources: () => emptyAppendSources,
+    extendResources: () => {},
+    reload: async () => {},
+  };
+}
+
 export async function runAgent(
   ctx: ExtensionContext,
   type: SubagentType,
@@ -1003,6 +1129,7 @@ export async function runAgent(
 ): Promise<RunResult> {
   const config = getConfig(type);
   const agentConfig = getAgentConfig(type);
+  const needsInheritedPrompt = (agentConfig?.promptMode ?? config.promptMode) === "append";
 
   // Everything this run needs from the parent's context, read before the first
   // await: a background agent keeps running across a session switch, and Pi
@@ -1011,7 +1138,7 @@ export async function runAgent(
   const parent = {
     cwd: ctx.cwd,
     projectTrusted: isProjectTrustedBy(ctx),
-    systemPrompt: ctx.getSystemPrompt(),
+    systemPrompt: needsInheritedPrompt ? ctx.getSystemPrompt() : undefined,
     model: ctx.model,
     modelRegistry: ctx.modelRegistry,
     thinkingLevel: ctx.thinkingLevel,
@@ -1082,7 +1209,7 @@ export async function runAgent(
 
   // The parent's prompt lists the parent's tools and their guidelines; an
   // append-mode child inherits it, so drop the lines of tools it will not have.
-  const inheritedPrompt = parentSystemPrompt
+  const inheritedPrompt = needsInheritedPrompt && parentSystemPrompt
     ? stripToolLines(
         parentSystemPrompt,
         toolsChildLacks(options.pi, {
@@ -1193,26 +1320,40 @@ export async function runAgent(
   // not load the project extensions, settings (`shellCommandPrefix`, packages)
   // or skills its parent refused. One manager, shared by the loader and the
   // session, so both read the project through the same decision.
-  const settingsManager = SettingsManager.create(configCwd, agentDir, { projectTrusted });
-  const loader = new DefaultResourceLoader({
-    cwd: configCwd,
-    agentDir,
-    settingsManager,
-    noExtensions,
-    additionalExtensionPaths,
-    extensionFactories: [
-      ...builtinExtensionFactories(),
-      ...(toolScopeGuard ? [toolScopeGuard.extension] : []),
-    ],
-    disabledBuiltinExtensions: disabledBuiltinExtensions(keepNames.has("builtin:mcp")),
-    extensionsOverride,
-    noSkills,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    systemPromptOverride: () => systemPrompt,
-    appendSystemPromptOverride: () => [],
-  });
+  const settingsManager = createCachedChildSettingsManager(configCwd, agentDir, projectTrusted);
+  const createRuntimeFn = getCreateExtensionRuntime();
+  // Anchor worktree loader cwd to `worktreeBase` when no worktree-local `.pi/extensions`
+  // overrides exist, preventing Pi's global jiti `extensionCache` from clearing on every
+  // worktree spawn.
+  const loaderCwd =
+    options.worktreeBase
+    && !options.configCwd
+    && createRuntimeFn !== undefined
+    && !existsSync(join(configCwd, ".pi", "extensions"))
+      ? options.worktreeBase
+      : configCwd;
+  const loader: ResourceLoader =
+    noExtensions && noSkills && createRuntimeFn !== undefined
+      ? createStaticResourceLoader(systemPrompt, createRuntimeFn)
+      : new DefaultResourceLoader({
+          cwd: loaderCwd,
+          agentDir,
+          settingsManager,
+          noExtensions,
+          additionalExtensionPaths,
+          extensionFactories: [
+            ...builtinExtensionFactories(),
+            ...(toolScopeGuard ? [toolScopeGuard.extension] : []),
+          ],
+          disabledBuiltinExtensions: disabledBuiltinExtensions(keepNames.has("builtin:mcp")),
+          extensionsOverride,
+          noSkills,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
+          systemPromptOverride: () => systemPrompt,
+          appendSystemPromptOverride: () => [],
+        });
   await runInChildSessionContext(() => loader.reload());
 
   // Plain entries in `tools:` are expected to be built-in names (extension tools
@@ -1505,7 +1646,7 @@ export async function runAgent(
   // `registerTool` writes into those same maps, so late arrivals are judged too.
   if (!noExtensions) {
     installExtensionToolScope(session, {
-      loader,
+      loader: loader as DefaultResourceLoader,
       toolNames,
       disallowedSet,
       extNames,
@@ -1607,7 +1748,6 @@ export async function driveSession(session: AgentSession, prompt: string, option
   let aborted = false;
 
   let collectedText = "";
-  let currentMessageText = "";
   const onTextDelta = options.onTextDelta;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
     switch (event.type) {
@@ -1616,13 +1756,11 @@ export async function driveSession(session: AgentSession, prompt: string, option
           const delta = event.assistantMessageEvent.delta;
           collectedText += delta;
           if (onTextDelta) {
-            currentMessageText += delta;
-            onTextDelta(delta, currentMessageText);
+            onTextDelta(delta, collectedText);
           }
         }
         break;
       case "message_start":
-        currentMessageText = "";
         if (event.message.role === "assistant") {
           collectedText = "";
         }

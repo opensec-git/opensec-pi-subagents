@@ -313,8 +313,9 @@ export function layoutWorkflowCard(input: WorkflowCardInput): WorkflowCardLine[]
   const width = Math.max(1, input.width ?? DEFAULT_WIDTH);
   const now = input.now ?? Date.now();
 
-  const groups = buildPhaseGroups(input.progress, input.meta?.phases);
-  const { agents, logs } = collapse(input.progress);
+  const collapsed = collapse(input.progress);
+  const groups = buildPhaseGroups(input.progress, input.meta?.phases, collapsed);
+  const { agents, logs } = collapsed;
   const totals = stats(input.progress, input.agentCount ?? 0);
   const head = header(input.task, input.meta, groups, input.agentCount ?? 0, now);
 
@@ -342,10 +343,21 @@ export function layoutWorkflowCard(input: WorkflowCardInput): WorkflowCardLine[]
   // ---- Phase tree ----
   // Stats line up in one column across the whole card, not per group, so the
   // eye can scan them; a label past the cap just pushes its own stats along.
-  const labelColumn = Math.min(
-    LABEL_COLUMN_MAX,
-    Math.max(0, ...groups.flatMap(group => group.agents.map(a => visibleWidth(a.label)))),
-  );
+  const labelWidths = new Map<string, number>();
+  let maxLabelWidth = 0;
+  for (let g = 0; g < groups.length; g++) {
+    const groupAgents = groups[g].agents;
+    for (let a = 0; a < groupAgents.length; a++) {
+      const label = groupAgents[a].label;
+      let w = labelWidths.get(label);
+      if (w === undefined) {
+        w = visibleWidth(label);
+        labelWidths.set(label, w);
+      }
+      if (w > maxLabelWidth) maxLabelWidth = w;
+    }
+  }
+  const labelColumn = Math.min(LABEL_COLUMN_MAX, maxLabelWidth);
 
   groups.forEach((group, groupIndex) => {
     const lastGroup = groupIndex === groups.length - 1;
@@ -388,7 +400,7 @@ export function layoutWorkflowCard(input: WorkflowCardInput): WorkflowCardLine[]
       const statParts = entry.cached
         ? [REPLAYED_ANNOTATION, ...agentStatSegments(entry)]
         : agentStatSegments(entry);
-      const pad = Math.max(0, labelColumn - visibleWidth(entry.label));
+      const pad = Math.max(0, labelColumn - (labelWidths.get(entry.label) ?? visibleWidth(entry.label)));
       segments.push({ text: statParts.length > 0 ? entry.label + " ".repeat(pad) : entry.label });
       for (const part of statParts) {
         segments.push({ text: " · ", color: "dim" }, { text: part, color: "dim" });

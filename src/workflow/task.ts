@@ -22,7 +22,9 @@ import {
   appendProgress,
   collapse,
   elapsedMs,
+  MAX_WORKFLOW_LOG_LINES,
   stats,
+  type WorkflowAgentEntry,
   type WorkflowEntry,
   type WorkflowRunStatus,
 } from "./progress.js";
@@ -159,37 +161,73 @@ export function createWorkflowTask(init: {
   };
 }
 
+/** Incremental per-task collapsed agent index so progress updates are O(batch) instead of O(N log N). */
+const taskAgentIndex = new WeakMap<WorkflowTask, Map<number, WorkflowAgentEntry>>();
+
+function getTaskAgents(task: WorkflowTask): Map<number, WorkflowAgentEntry> {
+  let map = taskAgentIndex.get(task);
+  if (!map) {
+    map = new Map<number, WorkflowAgentEntry>();
+    for (let i = 0; i < task.workflowProgress.length; i++) {
+      const e = task.workflowProgress[i];
+      if (e.type === "workflow_agent") map.set(e.index, e);
+    }
+    taskAgentIndex.set(task, map);
+  }
+  return map;
+}
+
 /**
- * Apply one batch of progress entries.
- *
- * Batched rather than per-entry because that is how the worker emits them, and
- * because every counter below is an O(log) recompute — doing it once per fan-out
- * frame instead of once per agent is the difference that keeps a 200-agent run
- * cheap to render.
+ * Apply one batch of progress entries in O(entries.length) time using
+ * incremental delta accounting instead of re-collapsing and sorting the full
+ * append-only log on every event.
  */
 export function updateWorkflowProgressBatch(
   task: WorkflowTask,
   entries: readonly WorkflowEntry[],
 ): void {
   if (entries.length === 0) return;
+  const agents = getTaskAgents(task);
+  const prevLen = task.workflowProgress.length;
   appendProgress(task.workflowProgress, entries);
   task.progressVersion++;
 
-  const { agents, logs } = collapse(task.workflowProgress);
-  task.logs = logs;
-  // `agentCount` is what the runtime has scheduled, which can lead what the log
-  // has seen — never let a recompute walk it backwards.
-  task.agentCount = Math.max(task.agentCount, agents.length);
+  const compacted = task.workflowProgress.length < prevLen + entries.length;
+  let totalTokens = task.totalTokens;
+  let totalToolCalls = task.totalToolCalls;
+  let done = task.doneCount;
+  let logsAdded = false;
 
-  let totalTokens = 0;
-  let totalToolCalls = 0;
-  let done = 0;
-  for (const agent of agents) {
-    totalTokens += agent.tokens ?? 0;
-    totalToolCalls += agent.toolCalls ?? 0;
-    // Counted off the collapsed agents, so a re-emitted row counts once.
-    if (agent.state === "done") done++;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.type === "workflow_agent") {
+      const prev = agents.get(entry.index);
+      if (prev !== undefined) {
+        totalTokens -= prev.tokens ?? 0;
+        totalToolCalls -= prev.toolCalls ?? 0;
+        if (prev.state === "done") done--;
+      }
+      agents.set(entry.index, entry);
+      totalTokens += entry.tokens ?? 0;
+      totalToolCalls += entry.toolCalls ?? 0;
+      if (entry.state === "done") done++;
+    } else if (entry.type === "workflow_log") {
+      task.logs.push(entry.message);
+      logsAdded = true;
+    }
   }
+
+  if (compacted || (logsAdded && task.logs.length > MAX_WORKFLOW_LOG_LINES + 1)) {
+    // Re-sync logs once after compaction trims oldest log lines with a drop marker.
+    const nextLogs: string[] = [];
+    for (let i = 0; i < task.workflowProgress.length; i++) {
+      const e = task.workflowProgress[i];
+      if (e.type === "workflow_log") nextLogs.push(e.message);
+    }
+    task.logs = nextLogs;
+  }
+
+  task.agentCount = Math.max(task.agentCount, agents.size);
   task.totalTokens = totalTokens;
   task.totalToolCalls = totalToolCalls;
   task.doneCount = done;

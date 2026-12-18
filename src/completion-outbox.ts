@@ -40,6 +40,7 @@ export interface OutboxItem {
 
 export class CompletionOutbox {
   private items: OutboxItem[] = [];
+  private idToItem = new Map<string, OutboxItem>();
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -51,8 +52,12 @@ export class CompletionOutbox {
 
   /** A newer completion of the same agent (a resume) replaces its pending one. */
   add(item: OutboxItem): void {
-    for (const id of item.ids) this.cancel(id);
+    for (let i = 0; i < item.ids.length; i++) this.cancel(item.ids[i]);
+    if (item.ids.length === 0) return;
     this.items.push(item);
+    for (let i = 0; i < item.ids.length; i++) {
+      this.idToItem.set(item.ids[i], item);
+    }
     if (!this.parentRunning()) this.arm();
   }
 
@@ -61,13 +66,21 @@ export class CompletionOutbox {
     // An aborted turn ends its run; a failed one may be retried. Either way
     // what is held waits for the next boundary or the run's end — sent now,
     // it would sit in a queue pi is about to clear.
+    if (this.items.length === 0) return;
     if (stopReason !== "aborted" && stopReason !== "error") this.flush();
   }
 
   /** The agent's result was read: it must not also be notified. */
   cancel(id: string): void {
-    for (const item of this.items) item.ids = item.ids.filter(i => i !== id);
-    this.items = this.items.filter(item => item.ids.length > 0);
+    const item = this.idToItem.get(id);
+    if (!item) return;
+    this.idToItem.delete(id);
+    const idx = item.ids.indexOf(id);
+    if (idx !== -1) item.ids.splice(idx, 1);
+    if (item.ids.length === 0) {
+      const itemIdx = this.items.indexOf(item);
+      if (itemIdx !== -1) this.items.splice(itemIdx, 1);
+    }
   }
 
   /**
@@ -80,18 +93,20 @@ export class CompletionOutbox {
 
   /** Ids of everything still waiting to be sent. */
   pendingIds(): string[] {
-    return this.items.flatMap(item => item.ids);
+    return [...this.idToItem.keys()];
   }
 
   dispose(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.items = [];
+    this.idToItem.clear();
   }
 
   /** Not reset by later items: the first completion is never pushed back. */
   private arm(): void {
-    this.timer ??= setTimeout(() => {
+    if (this.timer !== undefined) return;
+    this.timer = setTimeout(() => {
       this.timer = undefined;
       this.flush();
     }, NOTIFICATION_HOLD_MS);
@@ -100,8 +115,10 @@ export class CompletionOutbox {
   private flush(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.items.length === 0) return;
     const items = this.items;
     this.items = [];
+    this.idToItem.clear();
     const messages = items.map(item => item.build(item.ids));
     if (messages.length === 0) return;
     // A send from a timer can outlive the session it was meant for (pi -p

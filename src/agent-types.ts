@@ -5,20 +5,24 @@
  * User agents override defaults with the same name. Disabled agents are kept but excluded from spawning.
  */
 
-import { createCodingTools, createReadOnlyTools } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import type { AgentConfig } from "./types.js";
 
 /**
- * All known built-in tool names, derived from pi's own tool factories rather
- * than hardcoded so the set tracks pi-mono if it adds/renames a built-in.
- * `createCodingTools` → read/bash/edit/write; `createReadOnlyTools` →
- * read/grep/find/ls; their de-duplicated union is the 7 built-ins
- * (read, bash, edit, write, grep, find, ls). The `cwd` only binds tool
- * operations we never invoke here — we read each tool's `.name` and discard it.
+ * All known built-in tool names: the de-duplicated union of Pi's coding tools
+ * (read/bash/edit/write) and read-only tools (read/grep/find/ls). Kept as a
+ * static array rather than calling `createCodingTools`/`createReadOnlyTools`
+ * at module load to avoid constructing 8 throwaway tool objects + TypeBox
+ * schemas on every extension startup.
  */
 export const BUILTIN_TOOL_NAMES: string[] = [
-  ...new Set([...createCodingTools("."), ...createReadOnlyTools(".")].map((t) => t.name)),
+  "read",
+  "bash",
+  "edit",
+  "write",
+  "grep",
+  "find",
+  "ls",
 ];
 
 /** Unified runtime registry of all agents (defaults + user-defined). */

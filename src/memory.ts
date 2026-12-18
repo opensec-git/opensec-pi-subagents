@@ -45,9 +45,8 @@ export function isSymlink(filePath: string): boolean {
  * Returns undefined if the file doesn't exist, is a symlink, or can't be read.
  */
 export function safeReadFile(filePath: string): string | undefined {
-  if (!existsSync(filePath)) return undefined;
-  if (isSymlink(filePath)) return undefined;
   try {
+    if (lstatSync(filePath).isSymbolicLink()) return undefined;
     return readFileSync(filePath, "utf-8");
   } catch {
     return undefined;
@@ -87,14 +86,33 @@ export function resolveMemoryDir(agentName: string, scope: MemoryScope, cwd: str
  * to prevent symlink-based directory traversal attacks.
  */
 export function ensureMemoryDir(memoryDir: string): void {
-  // If the directory already exists, verify it's not a symlink
-  if (existsSync(memoryDir)) {
-    if (isSymlink(memoryDir)) {
+  // Single lstatSync checks both existence and symlink status.
+  try {
+    if (lstatSync(memoryDir).isSymbolicLink()) {
       throw new Error(`Refusing to use symlinked memory directory: ${memoryDir}`);
     }
     return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
   mkdirSync(memoryDir, { recursive: true });
+}
+
+function readMemoryIndexVerified(memoryDir: string): string | undefined {
+  const memoryFile = join(memoryDir, "MEMORY.md");
+  const content = safeReadFile(memoryFile);
+  if (content === undefined) return undefined;
+
+  let lines = 1;
+  let idx = content.indexOf("\n");
+  while (idx !== -1) {
+    if (lines === MAX_MEMORY_LINES) {
+      return content.slice(0, idx) + "\n... (truncated at 200 lines)";
+    }
+    lines++;
+    idx = content.indexOf("\n", idx + 1);
+  }
+  return content;
 }
 
 /**
@@ -104,16 +122,7 @@ export function ensureMemoryDir(memoryDir: string): void {
 export function readMemoryIndex(memoryDir: string): string | undefined {
   // Reject symlinked memory directories
   if (isSymlink(memoryDir)) return undefined;
-
-  const memoryFile = join(memoryDir, "MEMORY.md");
-  const content = safeReadFile(memoryFile);
-  if (content === undefined) return undefined;
-
-  const lines = content.split("\n");
-  if (lines.length > MAX_MEMORY_LINES) {
-    return lines.slice(0, MAX_MEMORY_LINES).join("\n") + "\n... (truncated at 200 lines)";
-  }
-  return content;
+  return readMemoryIndexVerified(memoryDir);
 }
 
 /**
@@ -125,7 +134,7 @@ export function buildMemoryBlock(agentName: string, scope: MemoryScope, cwd: str
   // Create the memory directory so the agent can immediately write to it
   ensureMemoryDir(memoryDir);
 
-  const existingMemory = readMemoryIndex(memoryDir);
+  const existingMemory = readMemoryIndexVerified(memoryDir);
 
   const header = `# Agent Memory
 

@@ -247,6 +247,8 @@ let rootScope = null;
  * that owns it still can.
  */
 let realmContext = null;
+/** Compiled nested workflow functions cached by source body. */
+const compiledNestedCache = new Map();
 /** Nested invocations made so far, against \`workerData.nestedCap\`. */
 let nestedCount = 0;
 
@@ -731,18 +733,21 @@ async function workflowIn(scope, nameOrRef, args) {
   child.ambientPhaseIndex = definePhaseIn(child, undefined);
   child.ambientPhaseTitle = scopedTitle(child, undefined);
 
-  let run;
-  try {
-    const compiled = new vm.Script(
-      // \`meta\` is deliberately not a parameter: the body still opens with its
-      // own \`const meta = { ... }\` (extractMeta strips only the \`export\`), so a
-      // parameter of that name would collide with it.
-      "(async (agent, phase, log, workflow, console, args) => {" + PRELUDE + loaded.body + "\\n})",
-      { filename: "workflow:" + loaded.name + ".js" }
-    );
-    run = compiled.runInContext(realmContext);
-  } catch (error) {
-    throw new Error('workflow("' + label + '"): ' + describe(error));
+  let run = compiledNestedCache.get(loaded.body);
+  if (run === undefined) {
+    try {
+      const compiled = new vm.Script(
+        // \`meta\` is deliberately not a parameter: the body still opens with its
+        // own \`const meta = { ... }\` (extractMeta strips only the \`export\`), so a
+        // parameter of that name would collide with it.
+        "(async (agent, phase, log, workflow, console, args) => {" + PRELUDE + loaded.body + "\\n})",
+        { filename: "workflow:" + loaded.name + ".js" }
+      );
+      run = compiled.runInContext(realmContext);
+      compiledNestedCache.set(loaded.body, run);
+    } catch (error) {
+      throw new Error('workflow("' + label + '"): ' + describe(error));
+    }
   }
 
   const value = await run(child.agent, child.phase, child.log, child.workflow, child.console, args);
@@ -798,10 +803,14 @@ async function main() {
     codeGeneration: { strings: false, wasm: false },
   });
 
-  realmObjectPrototype = vm.runInContext("Object.prototype", context);
-  realmNewArray = vm.runInContext("(function () { return []; })", context);
-  realmPush = vm.runInContext("(function (array, value) { array.push(value); })", context);
-  realmParse = vm.runInContext("JSON.parse", context);
+  const realmHelpers = vm.runInContext(
+    "([Object.prototype, function () { return []; }, function (a, v) { a.push(v); }, JSON.parse])",
+    context
+  );
+  realmObjectPrototype = realmHelpers[0];
+  realmNewArray = realmHelpers[1];
+  realmPush = realmHelpers[2];
+  realmParse = realmHelpers[3];
   realmContext = context;
 
   // meta and args are materialised *inside* the realm rather than injected, so

@@ -15,7 +15,7 @@
 
 import { cpus } from "node:os";
 import { Worker } from "node:worker_threads";
-import { type JournalKeyInput, journalKey, type WorkflowJournalEntry } from "./journal.js";
+import { journalKey, type WorkflowJournalEntry } from "./journal.js";
 import { type CompiledSchema, compileJsonSchema } from "./json-schema.js";
 import { extractMeta, type WorkflowMeta } from "./meta.js";
 import { appendProgress, tailText, type WorkflowAgentEntry, type WorkflowEntry } from "./progress.js";
@@ -422,7 +422,8 @@ export function assertBoundarySafe(value: unknown, path: string): void {
 
 class Semaphore {
   private active = 0;
-  private readonly waiters: (() => void)[] = [];
+  private waiters: (() => void)[] = [];
+  private head = 0;
 
   constructor(private readonly limit: number) {}
 
@@ -437,18 +438,31 @@ class Semaphore {
   }
 
   release(): void {
-    const next = this.waiters.shift();
-    // Hand the permit straight over rather than decrementing and re-acquiring;
-    // otherwise a burst of releases can let more than `limit` through.
-    if (next) next();
-    else this.active--;
+    if (this.head < this.waiters.length) {
+      const next = this.waiters[this.head++];
+      if (this.head === this.waiters.length) {
+        this.waiters.length = 0;
+        this.head = 0;
+      } else if (this.head > 64 && this.head * 2 >= this.waiters.length) {
+        this.waiters = this.waiters.slice(this.head);
+        this.head = 0;
+      }
+      // Hand the permit straight over rather than decrementing and re-acquiring;
+      // otherwise a burst of releases can let more than `limit` through.
+      next();
+    } else {
+      this.active--;
+    }
   }
 
   /** Wake everyone so aborted callers can observe the abort and bail. */
   drain(): void {
-    while (this.waiters.length > 0) {
-      const next = this.waiters.shift();
-      next?.();
+    const start = this.head;
+    const list = this.waiters;
+    this.waiters = [];
+    this.head = 0;
+    for (let i = start; i < list.length; i++) {
+      list[i]();
     }
   }
 }
@@ -790,6 +804,9 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
   });
 
   return await new Promise<WorkflowRunResult>(resolve => {
+    const schemaCache = new Map<string, ReturnType<typeof compileJsonSchema>>();
+    const nestedWorkflowCache = new Map<string, { name: string; body: string }>();
+
     const emit = (entries: WorkflowEntry[]) => {
       if (entries.length === 0) return;
       appendProgress(progress, entries);
@@ -886,13 +903,17 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
         }
       }
 
-      // Compiled before anything is scheduled. A schema the runtime cannot use
-      // is a script bug, so it is fatal like a typo'd resume label — folding it
-      // into a null would surface as an agent that mysteriously returned
-      // nothing, and it costs no model call to say so here.
+      // Compiled before anything is scheduled. Cache by serialized schema JSON
+      // per run so a 200-agent fan-out sharing 1-2 schemas compiles once.
       let compiledSchema: CompiledSchema | undefined;
+      let serializedSchema: string | undefined;
       if (payload.schema !== undefined) {
-        const compilation = compileJsonSchema(payload.schema);
+        serializedSchema = JSON.stringify(payload.schema);
+        let compilation = schemaCache.get(serializedSchema);
+        if (compilation === undefined) {
+          compilation = compileJsonSchema(payload.schema);
+          if (schemaCache.size < 64) schemaCache.set(serializedSchema, compilation);
+        }
         if (!compilation.ok) {
           respond(callId, false, undefined, compilation.message, true);
           return;
@@ -936,15 +957,16 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
 
       // Replay before the semaphore, not after: a cached answer is not model
       // running, so it must not hold a concurrency slot that a live agent
-      // could use. The row still appears in the tree — the run reads as the
-      // same shape it had the first time, just faster.
-      // The payload's `schema` is the raw object; the key wants it serialized,
-      // so the spread is narrowed rather than passed through.
-      const keyInput: JournalKeyInput = {
-        ...payload,
-        schema: payload.schema !== undefined ? JSON.stringify(payload.schema) : undefined,
-      };
-      let replayed = replayAt(index, journalKey(keyInput));
+      // could use. Compute `journalKey` at most once (and skip completely when
+      // neither replay nor journal recording is active).
+      const needKey = prefixIntact || recordJournal !== undefined;
+      const key = needKey
+        ? journalKey({
+            ...payload,
+            schema: serializedSchema,
+          })
+        : "";
+      let replayed = prefixIntact ? replayAt(index, key) : undefined;
       // A replayed answer still has to satisfy the schema. The key covers a
       // schema that *changed*, but not a journal that was hand-edited, and not
       // the empty text a torn entry leaves behind — either would hand the
@@ -1003,7 +1025,6 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
         return;
       }
 
-      const key = journalKey(keyInput);
       const resumeMark = payload.resume !== undefined ? ({ resumed: true } as const) : {};
 
       /** A skip the user asked for, before the child ever started. */
@@ -1239,6 +1260,12 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
         respond(callId, false, undefined, "This workflow host cannot run nested workflows.", true);
         return;
       }
+      const cacheKey = `${ref.name ?? ""}\0${ref.scriptPath ?? ""}`;
+      const cached = nestedWorkflowCache.get(cacheKey);
+      if (cached !== undefined) {
+        respond(callId, true, cached);
+        return;
+      }
       let source: WorkflowScriptSource;
       try {
         source = await loadWorkflow(ref);
@@ -1252,11 +1279,9 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       }
       try {
         const child = validateScript(source.script);
-        respond(callId, true, {
-          name: child.meta.name,
-          metaJson: JSON.stringify(child.meta),
-          body: child.body,
-        });
+        const loaded = { name: child.meta.name, body: child.body };
+        nestedWorkflowCache.set(cacheKey, loaded);
+        respond(callId, true, loaded);
       } catch (error) {
         respond(callId, false, undefined, error instanceof Error ? error.message : String(error));
       }

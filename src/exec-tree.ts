@@ -41,7 +41,7 @@ const IS_WINDOWS = process.platform === "win32";
  * `leaderAlive` allows falling back to the pid alone when the group signal
  * fails; once the leader has exited its pid may belong to someone else.
  */
-function signalTree(pid: number, signal: NodeJS.Signals, leaderAlive: boolean): void {
+function signalTree(pid: number, signal: NodeJS.Signals, leaderAlive: boolean): boolean {
   if (IS_WINDOWS) {
     // The System32 path, so cleanup does not depend on PATH; /F because console
     // programs ignore the polite form. Both signals map to the same thing.
@@ -51,14 +51,20 @@ function signalTree(pid: number, signal: NodeJS.Signals, leaderAlive: boolean): 
         windowsHide: true,
       });
       killer.once("error", () => {});
+      return true;
     } catch { /* nothing left to kill */ }
-    return;
+    return false;
   }
   try {
     process.kill(-pid, signal);
+    return true;
   } catch {
-    if (!leaderAlive) return;
-    try { process.kill(pid, signal); } catch { /* already gone */ }
+    if (!leaderAlive) return false;
+    try {
+      process.kill(pid, signal);
+      return true;
+    } catch { /* already gone */ }
+    return false;
   }
 }
 
@@ -81,8 +87,8 @@ export function execTree(command: string, args: string[], options: ExecTreeOptio
     }
 
     const pid = proc.pid;
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
     let killed = false;
     let settled = false;
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -91,10 +97,10 @@ export function execTree(command: string, args: string[], options: ExecTreeOptio
     let exitCode: number | null = null;
     let exitSignal: NodeJS.Signals | null = null;
 
-    /** SIGTERM the tree now, SIGKILL it after the grace period whatever happens meanwhile. */
+    /** SIGTERM the tree now, SIGKILL it after the grace period only if something was still alive. */
     const endTree = () => {
       if (pid === undefined) return;
-      signalTree(pid, "SIGTERM", !exited);
+      if (!signalTree(pid, "SIGTERM", !exited)) return;
       const escalate = setTimeout(() => signalTree(pid, "SIGKILL", !exited), options.killGraceMs ?? KILL_GRACE_MS);
       escalate.unref?.();
     };
@@ -113,12 +119,14 @@ export function execTree(command: string, args: string[], options: ExecTreeOptio
       options.signal?.removeEventListener("abort", onAbort);
       proc.stdout?.destroy();
       proc.stderr?.destroy();
+      const stdout = stdoutChunks.length === 0 ? "" : stdoutChunks.length === 1 ? stdoutChunks[0].toString("utf8") : Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = stderrChunks.length === 0 ? "" : stderrChunks.length === 1 ? stderrChunks[0].toString("utf8") : Buffer.concat(stderrChunks).toString("utf8");
       resolve({ stdout, stderr: extraStderr ? `${stderr}${extraStderr}` : stderr, code, killed });
     };
     const exitStatus = () => exitCode ?? (exitSignal ? 1 : 0);
 
-    proc.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-    proc.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    proc.stdout?.on("data", (chunk: Buffer) => { stdoutChunks.push(chunk); });
+    proc.stderr?.on("data", (chunk: Buffer) => { stderrChunks.push(chunk); });
     // A command that cannot start (ENOENT) never emits `exit`.
     proc.once("error", (err) => finish(1, err.message));
     proc.once("exit", (code, signal) => {
@@ -128,6 +136,7 @@ export function execTree(command: string, args: string[], options: ExecTreeOptio
       if (options.killTreeOnExit && !killed) endTree();
       // A descendant may hold the pipes open; stop waiting for it shortly.
       drainId = setTimeout(() => finish(exitStatus()), EXIT_DRAIN_MS);
+      drainId.unref?.();
     });
     proc.once("close", () => finish(exitStatus()));
 

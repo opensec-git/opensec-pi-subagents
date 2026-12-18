@@ -271,7 +271,11 @@ export function truncateLine(text: string, len = 60): string {
 
 /** Build a human-readable activity string from currently-running tools or response text. */
 export function describeActivity(activeTools: Map<string, string>, responseText?: string): string {
-  if (activeTools.size > 0) {
+  if (activeTools.size === 1) {
+    const toolName = activeTools.values().next().value as string;
+    return `${TOOL_DISPLAY[toolName] ?? toolName}…`;
+  }
+  if (activeTools.size > 1) {
     const groups = new Map<string, number>();
     for (const toolName of activeTools.values()) {
       const action = TOOL_DISPLAY[toolName] ?? toolName;
@@ -383,12 +387,19 @@ export class AgentWidget {
    *   - `all`: every agent.
    */
   private widgetAgents() {
-    const all = this.manager.listAgents().filter(isTopLevelAgent);
-    switch (this.mode()) {
-      case "off": return [];
-      case "background": return all.filter(a => a.isBackground !== false);
-      default: return all;
+    const mode = this.mode();
+    if (mode === "off") return [];
+    type ListedAgent = ReturnType<AgentManager["listAgents"]>[number];
+    const list = (this.manager as { listAgentsReadonly?: () => readonly ListedAgent[] }).listAgentsReadonly?.() ?? this.manager.listAgents();
+    const out: ListedAgent[] = [];
+    const backgroundOnly = mode === "background";
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!isTopLevelAgent(a)) continue;
+      if (backgroundOnly && a.isBackground === false) continue;
+      out.push(a);
     }
+    return out;
   }
 
   /** Set the UI context (grabbed from first tool execution). */
@@ -460,10 +471,10 @@ export class AgentWidget {
   }
 
   /** Check if a finished agent should still be shown in the widget. */
-  private shouldShowFinished(agentId: string, status: string, completedAt: number): boolean {
+  private shouldShowFinished(agentId: string, status: string, completedAt: number, now = Date.now()): boolean {
     const age = this.finishedTurnAge.get(agentId) ?? 0;
     const maxAge = ERROR_STATUSES.has(status) ? AgentWidget.ERROR_LINGER_TURNS : 1;
-    return age < maxAge && Date.now() < AgentWidget.finishedExpiry(status, completedAt);
+    return age < maxAge && now < AgentWidget.finishedExpiry(status, completedAt);
   }
 
   private clearExpiryTimer(): void {
@@ -604,8 +615,11 @@ export class AgentWidget {
     const theme = this.theme;
     if (!tui || !theme) return;
     if (advance) this.advanceClock();
+    // When the TUI is already drawing on its own (`!request`), defer line
+    // formatting until `renderWidget()` is actually called by the TUI.
+    if (!request) return;
     const lines = this.cachedLines(tui.terminal.columns, theme, precomputedAgents);
-    if (!request || sameLines(lines, this.lastSent)) return;
+    if (sameLines(lines, this.lastSent)) return;
     this.lastSent = lines;
     this.ownFramePending = true;
     tui.requestRender();
@@ -717,6 +731,7 @@ export class AgentWidget {
     const allAgents = this.widgetAgents();
 
     // Lightweight existence checks — full categorization happens in renderWidget()
+    const now = Date.now();
     let runningCount = 0;
     let queuedCount = 0;
     let hasFinished = false;
@@ -724,7 +739,7 @@ export class AgentWidget {
     for (const a of allAgents) {
       if (a.status === "running") { runningCount++; }
       else if (a.status === "queued") { queuedCount++; }
-      else if (a.completedAt && this.shouldShowFinished(a.id, a.status, a.completedAt)) {
+      else if (a.completedAt && this.shouldShowFinished(a.id, a.status, a.completedAt, now)) {
         hasFinished = true;
         nextExpiry = Math.min(nextExpiry, AgentWidget.finishedExpiry(a.status, a.completedAt));
       }
@@ -740,7 +755,7 @@ export class AgentWidget {
     } else {
       this.ticker.delete(this);
       if (hasFinished) {
-        this.expiryTimer = setTimeout(() => { this.expiryTimer = undefined; this.update(); }, Math.max(0, nextExpiry - Date.now()));
+        this.expiryTimer = setTimeout(() => { this.expiryTimer = undefined; this.update(); }, Math.max(0, nextExpiry - now));
         this.expiryTimer.unref?.();
       }
     }
@@ -813,8 +828,8 @@ export class AgentWidget {
     this.ticker.delete(this);
     this.clearExpiryTimer();
     if (this.uiCtx) {
-      this.uiCtx.setWidget("agents", undefined);
-      this.uiCtx.setStatus("subagents", undefined);
+      if (this.widgetRegistered) this.uiCtx.setWidget("agents", undefined);
+      if (this.lastStatusText !== undefined) this.uiCtx.setStatus("subagents", undefined);
     }
     this.widgetRegistered = false;
     this.tui = undefined;

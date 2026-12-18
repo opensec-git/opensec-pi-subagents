@@ -52,7 +52,10 @@ export class RefreshTicker {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     this.timerPeriod = period;
-    if (period > 0) this.timer = setInterval(() => this.tick(), period);
+    if (period > 0) {
+      this.timer = setInterval(() => this.tick(), period);
+      this.timer.unref?.();
+    }
   }
 
   private tick(): void {

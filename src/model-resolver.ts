@@ -12,6 +12,7 @@ export interface ModelRegistry {
   find(provider: string, modelId: string): any;
   getAll(): any[];
   getAvailable?(): any[];
+  hasConfiguredAuth?(model: any): boolean;
 }
 
 /**
@@ -61,17 +62,33 @@ export type ModelResolution = { ok: true; model: any } | ModelResolutionFailure;
  * a silent pick across providers (another vendor's model under a similar name)
  * is worse than an error the caller can act on.
  */
+const DATE_STAMP_RE = /^\d{8}$/;
+const PART_SPLIT_RE = /[\s\-/]+/;
+
 export function resolveModelDetailed(input: string, registry: ModelRegistry, preferProvider?: string): ModelResolution {
+  // 1a. O(1) exact-case fast path when registry exposes `hasConfiguredAuth` (avoids copying all available models).
+  const slashIdx = input.indexOf("/");
+  if (slashIdx !== -1 && typeof registry.hasConfiguredAuth === "function") {
+    const provider = input.slice(0, slashIdx);
+    const modelId = input.slice(slashIdx + 1);
+    const found = registry.find(provider, modelId);
+    if (found && registry.hasConfiguredAuth(found)) {
+      return { ok: true, model: found };
+    }
+  }
+
   // Available models (those with auth configured)
   const all = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
 
-  // 1. Exact match: "provider/modelId" — only if available (has auth)
-  const slashIdx = input.indexOf("/");
+  // 1b. Exact match: "provider/modelId" (case-insensitive) — only if available (has auth)
   if (slashIdx !== -1) {
-    const exact = all.find(m => `${m.provider}/${m.id}`.toLowerCase() === input.toLowerCase());
-    if (exact) {
-      const found = registry.find(exact.provider, exact.id);
-      if (found) return { ok: true, model: found };
+    const inputLower = input.toLowerCase();
+    for (let i = 0; i < all.length; i++) {
+      const m = all[i];
+      if (`${m.provider}/${m.id}`.toLowerCase() === inputLower) {
+        const found = registry.find(m.provider, m.id);
+        if (found) return { ok: true, model: found };
+      }
     }
   }
 
@@ -80,35 +97,49 @@ export function resolveModelDetailed(input: string, registry: ModelRegistry, pre
   // "claude-haiku-4-5" (dot vs dash in the version) resolve to the same model.
   const normalize = (s: string) => s.toLowerCase().replace(/\./g, "-");
   const query = normalize(input);
+  // Pre-split & filter date-stamp tokens once outside the model loop.
+  const queryParts = query.split(PART_SPLIT_RE).filter(part => !DATE_STAMP_RE.test(part));
 
   // Score each model: exact id > id contains > name contains > all parts present.
   // The tier decides ambiguity; the score within it only orders the candidates.
   const matches: { model: ModelEntry; tier: number; score: number }[] = [];
-  for (const m of all) {
+  let bestTier = -1;
+  for (let i = 0; i < all.length; i++) {
+    const m = all[i];
     const id = normalize(m.id);
     const name = normalize(m.name);
-    const full = normalize(`${m.provider}/${m.id}`);
+    const full = `${normalize(m.provider)}/${id}`;
 
     if (id === query || full === query) {
       matches.push({ model: m, tier: 3, score: 100 });
+      if (3 > bestTier) bestTier = 3;
     } else if (id.includes(query) || full.includes(query)) {
       matches.push({ model: m, tier: 2, score: 60 + (query.length / id.length) * 30 }); // prefer tighter matches
+      if (2 > bestTier) bestTier = 2;
     } else if (name.includes(query)) {
       matches.push({ model: m, tier: 1, score: 40 + (query.length / name.length) * 20 });
-    } else if (
+      if (1 > bestTier) bestTier = 1;
+    } else if (bestTier <= 0) {
       // A trailing date-stamp token (e.g. "20251001") is optional, so a
       // date-pinned config like "claude-haiku-4-5-20251001" still matches an
       // undated registry id like "claude-haiku-4-5".
-      query
-        .split(/[\s\-/]+/)
-        .every(part => /^\d{8}$/.test(part) || id.includes(part) || name.includes(part) || m.provider.toLowerCase().includes(part))
-    ) {
-      matches.push({ model: m, tier: 0, score: 20 }); // all parts present somewhere
+      const providerLower = m.provider.toLowerCase();
+      let allPresent = true;
+      for (let j = 0; j < queryParts.length; j++) {
+        const part = queryParts[j];
+        if (!id.includes(part) && !name.includes(part) && !providerLower.includes(part)) {
+          allPresent = false;
+          break;
+        }
+      }
+      if (allPresent) {
+        matches.push({ model: m, tier: 0, score: 20 }); // all parts present somewhere
+        if (0 > bestTier) bestTier = 0;
+      }
     }
   }
 
   if (matches.length > 0) {
-    const bestTier = Math.max(...matches.map(match => match.tier));
     // Tightest first; equal scores in id order, so the pick never depends on registry order.
     let best = matches
       .filter(match => match.tier === bestTier)

@@ -162,6 +162,26 @@ export function appendToSessionFile(file: string | undefined, customType: string
 }
 
 /**
+ * Append multiple custom entries to a single non-open session file in one open/parse
+ * instead of re-reading and re-parsing the entire JSONL per agent.
+ */
+export function appendEntriesToSessionFile(
+  file: string | undefined,
+  entries: ReadonlyArray<{ customType: string; data: unknown }>,
+): boolean {
+  if (entries.length === 0 || !isSessionOnDisk(file)) return false;
+  try {
+    const sm = SessionManager.open(file);
+    for (let i = 0; i < entries.length; i++) {
+      sm.appendCustomEntry(entries[i].customType, entries[i].data);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A frozen copy of a context, for work that starts after its session is gone:
  * an agent that was queued (or still creating its worktree) when the session
  * switched. A live ctx throws on every read once Pi invalidates it; this holds

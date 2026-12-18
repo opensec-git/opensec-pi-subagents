@@ -206,7 +206,9 @@ export function getCachedSessionContextPercent(session: EventedSessionLike | und
       try {
         session.subscribe(event => {
           const t = event?.type;
-          if (t !== "message_update" && t !== "tool_execution_update") created.dirty = true;
+          if (t === "message_end" || t === "compaction_end" || t === "auto_compaction_end" || t === "session_compact") {
+            created.dirty = true;
+          }
         });
         created.evented = true;
       } catch { /* fall back to polling */ }

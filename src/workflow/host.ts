@@ -191,11 +191,21 @@ function toSpawnResult(record: AgentRecord, baseline?: SpendBaseline): WorkflowS
   return { ...common, ok: false, error: failure(record.error ?? `Agent ${record.status}.`) };
 }
 
-/** A signal that fires when either does, or whichever one exists. */
-function eitherSignal(a: AbortSignal | undefined, b: AbortSignal | undefined): AbortSignal | undefined {
-  if (a === undefined) return b;
-  if (b === undefined) return a;
-  return AbortSignal.any([a, b]);
+/** A signal that fires when any provided signal aborts, creating at most one composite signal. */
+function anySignal(...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+  let first: AbortSignal | undefined;
+  let active: AbortSignal[] | undefined;
+  for (let i = 0; i < signals.length; i++) {
+    const s = signals[i];
+    if (s === undefined) continue;
+    if (first === undefined) {
+      first = s;
+    } else {
+      if (active === undefined) active = [first];
+      active.push(s);
+    }
+  }
+  return active !== undefined ? AbortSignal.any(active) : first;
 }
 
 /** Shell used to run a `gate` command, mirroring how a user would type it. */
@@ -226,7 +236,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
    * decided from one behaviour, whichever route the command took.
    */
   async function executeGate(command: string, cwd: string, runSignal?: AbortSignal): Promise<WorkflowGateResult> {
-    const signal = eitherSignal(deps.signal, runSignal);
+    const signal = anySignal(deps.signal, runSignal);
     // Through `commandExec`: a timeout or abort ends the command's whole
     // process tree, escalating to SIGKILL, and processes the gate leaves
     // behind are ended when it exits.
@@ -323,7 +333,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       // creating its worktree, before `abortAgent` can know its id.
       const startupStop = new AbortController();
       startupStops.set(request.agentId, startupStop);
-      const signal = eitherSignal(eitherSignal(deps.signal, request.signal), startupStop.signal);
+      const signal = anySignal(deps.signal, request.signal, startupStop.signal);
 
       /**
        * Hand the child's EFFECTIVE configuration back to the run.
@@ -419,13 +429,14 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
           id => {
             spawnedId = id;
             records.set(request.agentId, id);
-            // Ahead of `reportResolved`, and not folded into it: that one waits
-            // for the child's session so it can name the effective model, while
-            // the record id is known here and is what the inspector opens a
-            // conversation on. A child that fails before its session resolves
-            // would otherwise never be openable at all.
-            request.onResolved?.({ recordId: id });
-            reportResolved();
+            // Coalesce into one onResolved call when sessionReady already fired,
+            // avoiding two back-to-back progress emits for the same agent.
+            if (sessionReady) {
+              const info = resolvedInfo(manager.getRecord(id));
+              request.onResolved?.(info ? { recordId: id, ...info } : { recordId: id });
+            } else {
+              request.onResolved?.({ recordId: id });
+            }
           },
         );
         return { ...toSpawnResult(record), ...(gate !== undefined ? { gate } : {}) };

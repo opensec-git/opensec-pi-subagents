@@ -48,6 +48,7 @@
 
 import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
+import { appendFile as appendFileAsync } from "node:fs/promises";
 
 /** One settled agent call, as replayed. */
 export interface WorkflowJournalEntry {
@@ -156,6 +157,49 @@ export function appendJournal(path: string, entry: WorkflowJournalEntry): void {
   } catch {
     // A journal that cannot be written costs a future resume, nothing more.
   }
+}
+
+/**
+ * Buffered async journal writer: coalesces rapid bursts (e.g. 200-1000 replayed
+ * entries or simultaneous agent completions) into single async writes off the
+ * main TUI thread while preserving append order via a serialized write chain.
+ */
+export interface JournalWriter {
+  append(entry: WorkflowJournalEntry): void;
+  flush(): Promise<void>;
+}
+
+export function createJournalWriter(path: string): JournalWriter {
+  let pendingLines: string[] = [];
+  let scheduled = false;
+  let chain: Promise<void> = Promise.resolve();
+
+  const drain = (): Promise<void> => {
+    scheduled = false;
+    if (pendingLines.length === 0) return chain;
+    const payload = pendingLines.join("");
+    pendingLines = [];
+    chain = chain.then(() => appendFileAsync(path, payload, "utf-8").catch(() => {}));
+    return chain;
+  };
+
+  return {
+    append(entry) {
+      try {
+        pendingLines.push(`${JSON.stringify(entry)}\n`);
+      } catch {
+        return;
+      }
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(() => { void drain(); });
+      }
+    },
+    async flush() {
+      await drain();
+      await chain;
+    },
+  };
 }
 
 function isEntry(value: unknown): value is WorkflowJournalEntry {
