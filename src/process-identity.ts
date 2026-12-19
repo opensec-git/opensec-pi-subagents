@@ -67,9 +67,20 @@ export function processState(pid: number): { start: number | null; zombie: boole
 }
 
 let self: ProcessIdentity | undefined;
-/** This process. */
+/**
+ * This process. On macOS its start time comes from the process's own uptime, floored to the second as `ps -o lstart`
+ * shows it to the other processes that check it (isOtherLiveProcess() allows a second either way): running `ps` here
+ * blocked Pi's event loop for 10-180 ms at the first subagent of a session, while the others were starting.
+ */
 export function selfIdentity(): ProcessIdentity {
-  self ??= { host: hostname(), pid: process.pid, start: processState(process.pid)?.start ?? null };
+  self ??= {
+    host: hostname(),
+    pid: process.pid,
+    start:
+      process.platform === "darwin"
+        ? Math.floor((Date.now() - process.uptime() * 1000) / 1000) * 1000
+        : (processState(process.pid)?.start ?? null),
+  };
   return self;
 }
 

@@ -10,6 +10,13 @@ describe("process identity", () => {
     if (process.platform === "linux" || process.platform === "darwin") expect(typeof me.start).toBe("number");
   });
 
+  it("this process's start time is the one another process reads for it, to the second", () => {
+    const seen = processState(process.pid)?.start;
+    if (seen == null) return;
+    // (isOtherLiveProcess() takes starts up to a second apart as the same process.)
+    expect(Math.abs((selfIdentity().start as number) - seen)).toBeLessThanOrEqual(1000);
+  });
+
   it("another live process is alive; after it exits, or with a different start (pid reused), it is not", async () => {
     const child = spawn("sleep", ["30"], { stdio: "ignore" });
     const pid = child.pid as number;
