@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-19
+
+### Changed
+
+- On macOS the extension reads its own process's start time from the process's uptime instead of running `ps`. The
+  synchronous `ps` blocked Pi's event loop when the first agent of a session started, while the others were starting.
+  Other processes still recognise the session's process: `ps` shows the start time to the second, and the check
+  already allows a second either way. Linux still reads `/proc`.
+
 ## [0.21.0] - 2026-12-19
 
 ### Changed
