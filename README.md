@@ -215,6 +215,13 @@ Agent({ resume: "<id>", prompt: "Now check the tests too", description: "Continu
   final result from that file (marked as read from the saved session). Sessions are saved by default (`rememberAgents`;
   turn it off and agents are resumable only for those ten minutes). The last 2000 such agents of a session stay
   addressable, and 4000 nested and workflow children, at a few hundred bytes each.
+- Where: a subagent's session is saved in a folder named after the session that spawned it, beside that session's file
+  (`<sessions dir>/<parent-session-id>/`). pi reads a sessions folder one level deep, so `pi --continue`, `/resume` and
+  `pi --session <id>` show only your own conversations; open a subagent's session with `pi --session <path>`. An agent
+  file's `session_dir` saves its sessions in that folder instead, and a spawning session without a file
+  (`--no-session`) leaves them in pi's own session folder. When `/fork` or `/clone` copies a session, the first resume
+  of one of its agents from the copy forks that agent's session into the copy's folder, so the two parents never write
+  into one file.
 - What survives a restart, `/resume`, `/fork` or `/reload`: finished, stopped and failed agents of that session (on its
   branch, for a fork) stay resumable by the model and by `@handle`. Agents still running when the session ended are
   named once, by id, in a notice ahead of the first prompt of the next start of that session (`pi -p --session-id`,

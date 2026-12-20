@@ -1044,6 +1044,35 @@ function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => 
   return () => signal.removeEventListener("abort", onAbort);
 }
 
+/**
+ * Open an agent's saved session to continue it, or a copy of it when the
+ * session belongs to another parent.
+ *
+ * pi's `/fork` and `/clone` copy the parent's entries, saved agent records
+ * included, so two parent sessions can each resume the same agent. Appending
+ * both continuations to one file would interleave two histories in it. The
+ * child's header names the parent that spawned it; a resume from any other
+ * parent forks the child, and the copy is that parent's from then on. A header
+ * with no parent (spawned from a context without a session file) gives nothing
+ * to compare, so it opens in place.
+ */
+function reopenSession(file: string, parentSessionFile: string | undefined, sessionDir: string | undefined): SessionManager {
+  const opened = SessionManager.open(file, sessionDir);
+  const owner = opened.getHeader()?.parentSession;
+  if (owner === undefined || owner === parentSessionFile) return opened;
+  const forked = SessionManager.forkFrom(file, opened.getCwd(), sessionDir);
+  const copy = forked.getSessionFile();
+  if (copy === undefined) return forked;
+  // pi's forkFrom names the source file as the copy's parent and ignores
+  // `options.parentSession`. Name the resuming parent instead, so its next
+  // resume continues this copy rather than forking another.
+  const text = readFileSync(copy, "utf-8");
+  const eol = text.indexOf("\n");
+  const header = { ...JSON.parse(text.slice(0, eol)), parentSession: parentSessionFile };
+  writeFileSync(copy, JSON.stringify(header) + text.slice(eol));
+  return SessionManager.open(copy, sessionDir);
+}
+
 function resolveConfiguredSessionDir(sessionDir: string | undefined, cwd: string): string | undefined {
   if (!sessionDir) return undefined;
   if (sessionDir === "~" || sessionDir.startsWith("~/")) return resolve(homedir(), sessionDir.slice(2));
@@ -1253,6 +1282,7 @@ export async function runAgent(
     modelRegistry: ctx.modelRegistry,
     thinkingLevel: ctx.thinkingLevel,
     sessionFile: ctx.sessionManager?.getSessionFile?.(),
+    sessionId: ctx.sessionManager?.getSessionId?.(),
     conversation: options.inheritContext ? buildParentContext(ctx) : "",
   };
 
@@ -1689,15 +1719,22 @@ export async function runAgent(
   // which `rememberAgents` supplies for top-level agents only. Same precedence
   // as `outputTranscript`.
   const persistSession = agentConfig?.persistSession ?? rememberAgents;
+  // A folder named after the spawning session, beside its file. pi reads a
+  // sessions folder one level deep, so `pi --continue`, `/resume` and
+  // `pi --session <id>` never pick a subagent's conversation. A parent with no
+  // file (`--no-session`, a bare ctx) has nowhere to nest it.
+  const childSessionDir = configuredSessionDir
+    ?? (parent.sessionFile && parent.sessionId ? join(dirname(parent.sessionFile), parent.sessionId) : defaultSessionDir);
   const sessionManager = options.resumeSessionFile
     // Reopening an existing conversation: the file already carries its own
     // header (cwd, parent) and history, so none of the create-time options
-    // apply. `sessionDir` still matters for a later /new or /branch off it.
-    ? SessionManager.open(options.resumeSessionFile, configuredSessionDir ?? defaultSessionDir)
+    // apply. `sessionDir` decides where the copy goes when another parent
+    // resumes it, and a later /new or /branch off it.
+    ? reopenSession(options.resumeSessionFile, parent.sessionFile, childSessionDir)
     : persistSession
-      ? SessionManager.create(effectiveCwd, configuredSessionDir ?? defaultSessionDir, {
-          // Optional metadata — it only nests the subagent under its spawner in
-          // `/resume`. Until `rememberAgents` this ran solely for the rare
+      ? SessionManager.create(effectiveCwd, childSessionDir, {
+          // Optional metadata: a resume compares it to tell whose child this
+          // is (reopenSession). Until `rememberAgents` this ran solely for the rare
           // `persist_session: true` agent; now it runs for every spawn, so a
           // context without a session manager (a bare programmatic ctx) must
           // still persist rather than take the whole spawn down.
