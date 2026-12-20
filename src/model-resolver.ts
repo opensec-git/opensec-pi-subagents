@@ -2,6 +2,8 @@
  * Model resolution: exact match ("provider/modelId") with fuzzy fallback.
  */
 
+import type { ThinkingLevel } from "./types.js";
+
 export interface ModelEntry {
   id: string;
   name: string;
@@ -48,23 +50,98 @@ export interface ModelResolutionFailure {
 
 export type ModelResolution = { ok: true; model: any } | ModelResolutionFailure;
 
+const THINKING_SUFFIX_RE = /^(.+):(off|minimal|low|medium|high|xhigh|max)$/;
+
+/**
+ * A model pin with pi's `:<thinking level>` suffix split off
+ * ("anthropic/claude-sonnet-4-6:high"). Any other `:` suffix, such as a
+ * `:cloud` tag or a Bedrock `:0` revision, is part of the id.
+ */
+export function splitThinkingSuffix(model: string): { model: string; thinking?: ThinkingLevel } {
+  const match = THINKING_SUFFIX_RE.exec(model);
+  return match ? { model: match[1], thinking: match[2] as ThinkingLevel } : { model };
+}
+
+const DATE_SUFFIX_RE = /-\d{8}$/;
+const BEDROCK_PREFIX_RE = /^(?:[a-z]+\.)+(?=[a-z])/;
+const BEDROCK_VERSION_RE = /(\d)-v\d+(?::\d+)?$/;
+const GEOGRAPHY_BOUND_RE = /^(?!global\.)[a-z]{2,4}\.[a-z]+\./;
+
+/**
+ * The spellings one model id goes by: lowercase with `.` read as `-`, and only
+ * the last path segment, since gateways carry the vendor inside the id
+ * (OpenRouter's "anthropic/claude-sonnet-4"). A Bedrock id
+ * ("us.anthropic.claude-haiku-4-5-20251001-v1:0") also goes by its id without
+ * the `[region.]vendor.` prefix, and without a `-vN[:M]` API version that
+ * follows a version number. The version stays when no number precedes it, where
+ * it names the model ("anthropic.claude-v2" is not "anthropic.claude-v2:1").
+ */
+function idForms(id: string): string[] {
+  const lower = id.toLowerCase();
+  const last = lower.slice(lower.lastIndexOf("/") + 1);
+  const forms = [last];
+  const prefix = BEDROCK_PREFIX_RE.exec(last);
+  if (prefix) {
+    const base = last.slice(prefix[0].length);
+    forms.push(base, base.replace(BEDROCK_VERSION_RE, "$1"));
+  }
+  return forms.map(form => form.replace(/\./g, "-"));
+}
+
+/**
+ * Whether two model ids name the same model under some spelling of each (see
+ * {@link idForms}). A trailing date stamp is optional on one side only, so a
+ * dated pin matches the undated id but never another snapshot. A suffix that is
+ * part of the name ("-flash", "-mini", ":cloud") keeps two ids apart.
+ */
+function sameModelId(a: string, b: string): boolean {
+  const formsOfB = idForms(b);
+  return idForms(a).some(x =>
+    formsOfB.some(y => x === y || x.replace(DATE_SUFFIX_RE, "") === y || x === y.replace(DATE_SUFFIX_RE, ""))
+  );
+}
+
+const DATE_STAMP_RE = /^\d{8}$/;
+const NUMBER_RE = /^\d+$/;
+const PART_SPLIT_RE = /[\s\-/]+/;
+
+/** Refuse matches that span several providers; otherwise resolve the first. */
+function pickOne(input: string, best: ModelEntry[], registry: ModelRegistry): ModelResolution | undefined {
+  if (new Set(best.map(m => m.provider.toLowerCase())).size === 1) {
+    const found = registry.find(best[0].provider, best[0].id);
+    return found ? { ok: true, model: found } : undefined;
+  }
+  const candidates = best.slice(0, MAX_CANDIDATES).map(m => `${m.provider}/${m.id}`);
+  const more = best.length > candidates.length ? ` (and ${best.length - candidates.length} more)` : "";
+  return {
+    ok: false,
+    reason: "ambiguous",
+    candidates,
+    message: `Model "${input}" is ambiguous: it matches ${best.length} available models, closest first: `
+      + `${candidates.join(", ")}${more}. Name one of them as provider/id.`,
+  };
+}
+
 /**
  * Resolve a model string to a Model instance, or say why it does not resolve.
  *
- * An exact "provider/modelId" (case-insensitive) always resolves. Anything else
- * is matched fuzzily against the available models in tiers — exact id, id
- * substring, name substring, all words present — and resolves only when the
- * best tier settles on one provider. Within that tier the parent's provider
- * (`preferProvider`) wins when it is among the matches; if the remaining
- * matches all share one provider, the tightest match is taken (ties broken by
- * id), so a Claude Code-style "haiku" or "sonnet" keeps working. Only matches
- * that still span several providers are refused, with the closest candidates:
- * a silent pick across providers (another vendor's model under a similar name)
- * is worse than an error the caller can act on.
+ * An exact "provider/modelId" (case-insensitive) always resolves. A model id
+ * that is registered anywhere, available or not, asks for that model: only the
+ * same model resolves (see {@link sameModelId}), under the named provider, else
+ * the exact spelling, else the parent's provider (`preferProvider`), else one
+ * other provider. A lookalike never stands in for it; the caller gets "not
+ * found" and the run's fallback note instead.
+ *
+ * Anything else is matched fuzzily against the available models in tiers —
+ * exact id, id substring, name substring, all words present — and resolves only
+ * when the best tier settles on one provider. Within that tier the parent's
+ * provider wins when it is among the matches; if the remaining matches all
+ * share one provider, the tightest match is taken (ties go to the highest
+ * version), so a Claude Code-style "haiku" or "sonnet" keeps working. Only
+ * matches that still span several providers are refused, with the closest
+ * candidates: a silent pick across providers (another vendor's model under a
+ * similar name) is worse than an error the caller can act on.
  */
-const DATE_STAMP_RE = /^\d{8}$/;
-const PART_SPLIT_RE = /[\s\-/]+/;
-
 export function resolveModelDetailed(input: string, registry: ModelRegistry, preferProvider?: string): ModelResolution {
   // 1a. O(1) exact-case fast path when registry exposes `hasConfiguredAuth` (avoids copying all available models).
   const slashIdx = input.indexOf("/");
@@ -92,7 +169,33 @@ export function resolveModelDetailed(input: string, registry: ModelRegistry, pre
     }
   }
 
-  // 2. Fuzzy match against available models. Normalize separators so cosmetic
+  // 2. A registered model id (the catalog includes providers without auth):
+  // the same model only, never a lookalike.
+  const requestedId = slashIdx === -1 ? input : input.slice(slashIdx + 1);
+  if (registry.getAll().some((m: ModelEntry) => sameModelId(requestedId, m.id))) {
+    let same = all.filter(m => sameModelId(requestedId, m.id));
+    const namedProvider = slashIdx === -1 ? undefined : input.slice(0, slashIdx).toLowerCase();
+    const exactId = idForms(requestedId)[0];
+    for (const narrow of [
+      (m: ModelEntry) => m.provider.toLowerCase() === namedProvider,
+      (m: ModelEntry) => idForms(m.id)[0] === exactId,
+      (m: ModelEntry) => m.provider.toLowerCase() === preferProvider?.toLowerCase(),
+    ]) {
+      const narrowed = same.filter(narrow);
+      if (narrowed.length > 0) same = narrowed;
+    }
+    // A Bedrock geography profile ("us.", "au.") runs only from its own regions,
+    // so `global.` or an unprefixed id goes first.
+    same.sort((a, b) =>
+      Number(GEOGRAPHY_BOUND_RE.test(a.id)) - Number(GEOGRAPHY_BOUND_RE.test(b.id)) || a.id.localeCompare(b.id)
+    );
+    const picked = same.length > 0 ? pickOne(input, same, registry) : undefined;
+    if (picked) return picked;
+    return notFound(input, all, `\n\n"${input}" is a registered model, but no provider with auth configured serves it `
+      + "(or auth was configured after this session started). A similarly named model is not used in its place.");
+  }
+
+  // 3. Fuzzy match against available models. Normalize separators so cosmetic
   // punctuation differences still match — e.g. "claude-haiku-4.5" and
   // "claude-haiku-4-5" (dot vs dash in the version) resolve to the same model.
   const normalize = (s: string) => s.toLowerCase().replace(/\./g, "-");
@@ -122,12 +225,16 @@ export function resolveModelDetailed(input: string, registry: ModelRegistry, pre
     } else if (bestTier <= 0) {
       // A trailing date-stamp token (e.g. "20251001") is optional, so a
       // date-pinned config like "claude-haiku-4-5-20251001" still matches an
-      // undated registry id like "claude-haiku-4-5".
+      // undated registry id like "claude-haiku-4-5". A number must be a whole
+      // token: the "5" of "opus 5" is not found inside "4-1-20250805".
       const providerLower = m.provider.toLowerCase();
       let allPresent = true;
       for (let j = 0; j < queryParts.length; j++) {
         const part = queryParts[j];
-        if (!id.includes(part) && !name.includes(part) && !providerLower.includes(part)) {
+        const present = NUMBER_RE.test(part)
+          ? id.split(PART_SPLIT_RE).includes(part) || name.split(PART_SPLIT_RE).includes(part)
+          : id.includes(part) || name.includes(part) || providerLower.includes(part);
+        if (!present) {
           allPresent = false;
           break;
         }
@@ -140,41 +247,33 @@ export function resolveModelDetailed(input: string, registry: ModelRegistry, pre
   }
 
   if (matches.length > 0) {
-    // Tightest first; equal scores in id order, so the pick never depends on registry order.
+    // Tightest first; equal scores to the highest version ("claude-haiku-5-5"
+    // before "claude-haiku-4-5"), so the pick never depends on registry order.
     let best = matches
       .filter(match => match.tier === bestTier)
-      .sort((a, b) => b.score - a.score || a.model.id.localeCompare(b.model.id));
+      .sort((a, b) => b.score - a.score || b.model.id.localeCompare(a.model.id, undefined, { numeric: true }))
+      .map(match => match.model);
     const preferred = preferProvider?.toLowerCase();
-    const fromParent = best.filter(match => match.model.provider.toLowerCase() === preferred);
+    const fromParent = best.filter(m => m.provider.toLowerCase() === preferred);
     if (fromParent.length > 0) best = fromParent;
-    if (new Set(best.map(match => match.model.provider.toLowerCase())).size === 1) {
-      const found = registry.find(best[0].model.provider, best[0].model.id);
-      if (found) return { ok: true, model: found };
-    } else {
-      const candidates = best.slice(0, MAX_CANDIDATES).map(match => `${match.model.provider}/${match.model.id}`);
-      const more = best.length > candidates.length ? ` (and ${best.length - candidates.length} more)` : "";
-      return {
-        ok: false,
-        reason: "ambiguous",
-        candidates,
-        message: `Model "${input}" is ambiguous: it matches ${best.length} available models, closest first: `
-          + `${candidates.join(", ")}${more}. Name one of them as provider/id.`,
-      };
-    }
+    const picked = pickOne(input, best, registry);
+    if (picked) return picked;
   }
 
-  // 3. Provider fallback: a "provider/modelId" query that didn't match under the
-  // named provider (exact or fuzzy above) retries against all providers. The
-  // named provider is preferred when present; this only kicks in when it isn't,
-  // so the same model from another provider beats falling back to "inherit".
+  // 4. Provider fallback: a "provider/modelId" query that didn't match under the
+  // named provider (fuzzy above) retries the bare name against all providers.
   // An ambiguous bare name is reported as such, not as "not found".
   if (slashIdx !== -1 && matches.length === 0) {
     const bare = resolveModelDetailed(input.slice(slashIdx + 1), registry, preferProvider);
     if (bare.ok || bare.reason === "ambiguous") return bare;
   }
 
-  // 4. No match — list available models
-  const modelList = all
+  return notFound(input, all, "");
+}
+
+/** "Model not found", why when known, and the available models. */
+function notFound(input: string, available: readonly ModelEntry[], why: string): ModelResolutionFailure {
+  const modelList = available
     .map(m => `  ${m.provider}/${m.id}`)
     .sort()
     .join("\n");
@@ -182,7 +281,7 @@ export function resolveModelDetailed(input: string, registry: ModelRegistry, pre
     ok: false,
     reason: "not-found",
     candidates: [],
-    message: `Model not found: "${input}".\n\nAvailable models:\n${modelList}`,
+    message: `Model not found: "${input}".${why}\n\nAvailable models:\n${modelList}`,
   };
 }
 

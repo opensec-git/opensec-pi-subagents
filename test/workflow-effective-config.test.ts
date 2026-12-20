@@ -101,7 +101,7 @@ describe("the workflow host reports a child's effective configuration", () => {
     // for an unresolvable model, and not what this test is about.
     const host = createWorkflowHost({
       pi,
-      ctx: ctx({ modelRegistry: { find: vi.fn(() => haiku), getAvailable: vi.fn(() => [haiku]) } }),
+      ctx: ctx({ modelRegistry: { find: vi.fn(() => haiku), getAll: vi.fn(() => [haiku]), getAvailable: vi.fn(() => [haiku]) } }),
       manager,
     });
     const reported: unknown[] = [];
@@ -158,6 +158,7 @@ describe("the workflow host reports a child's effective configuration", () => {
           find: vi.fn((provider: string, id: string) =>
             [haiku, opus].find(m => m.provider === provider && m.id === id),
           ),
+          getAll: vi.fn(() => [haiku, opus]),
           getAvailable: vi.fn(() => [haiku, opus]),
         },
       }),

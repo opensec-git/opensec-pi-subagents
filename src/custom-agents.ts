@@ -8,6 +8,7 @@ import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_TOOL_NAMES, isDefaultsDisabled } from "./agent-types.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { createDiscoveryCache } from "./discovery-cache.js";
+import { splitThinkingSuffix } from "./model-resolver.js";
 import type { AgentConfig, IsolationMode, MemoryScope, ThinkingLevel } from "./types.js";
 
 /**
@@ -64,6 +65,8 @@ const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
     const parsed = parseAgentFrontmatter<Record<string, unknown>>(readFileSync(path, "utf-8"));
     const fm = parsed.frontmatter;
     const { builtinToolNames, extSelectors } = parseToolsField(fm.tools);
+    const modelPin = str(fm.model);
+    const { model, thinking } = modelPin ? splitThinkingSuffix(modelPin) : { model: undefined, thinking: undefined };
     return {
       frontmatter: fm,
       body: parsed.body,
@@ -77,8 +80,9 @@ const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
       extensions: inheritField(fm.extensions ?? fm.inherit_extensions),
       excludeExtensions: csvListOptional(fm.exclude_extensions),
       skills: inheritField(fm.skills ?? fm.inherit_skills),
-      model: str(fm.model),
-      thinking: str(fm.thinking) as ThinkingLevel | undefined,
+      model,
+      // An explicit `thinking:` wins over a `model: provider/id:<level>` suffix.
+      thinking: (str(fm.thinking) as ThinkingLevel | undefined) ?? thinking,
       maxTurns: nonNegativeInt(fm.max_turns),
       persistSession: fm.persist_session != null ? fm.persist_session === true : undefined,
       outputTranscript: fm.output_transcript != null ? fm.output_transcript !== false : undefined,

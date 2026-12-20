@@ -232,6 +232,7 @@ describe("createWorkflowHost — spawn mapping", () => {
       ctx: ctx({
         modelRegistry: {
           find: vi.fn(() => model),
+          getAll: vi.fn(() => [model]),
           getAvailable: vi.fn(() => [model]),
         },
       }),
