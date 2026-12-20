@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The tool texts the model reads match what the tools do.** `isolation` and `list_subagents.status` are string
+  enums, which strict OpenAI-compatible gateways accept ([#469](https://github.com/tintinweb/pi-subagents/pull/469)).
+  Handles as `list_subagents` prints them (`@explore-2`) work in `get_subagent_result`, `steer_subagent` and `resume`,
+  and a spawn's `name` shows in its receipt, list row and notification. Resume hints spell `description` and appear
+  only for agents with a session to resume. The `Agent` tool lists agent files added mid-session, follows
+  `backgroundByDefault`, and names `Explore` only when it can be spawned
+  ([#330](https://github.com/tintinweb/pi-subagents/issues/330)); it is re-registered only when the agent types or that
+  setting change. The repeat-list note and the limit hint at the 500 cap no longer claim more than they know.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

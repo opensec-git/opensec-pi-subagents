@@ -330,7 +330,7 @@ describe("interruptedAgentsFromEntries", () => {
     const one = formatInterruptedNotice([{ id: "a", type: "Explore", description: "audit" }]);
     expect(one).toBe([
       "<interrupted-agents>",
-      "1 background agent of this session was still running when the session last ended, and was interrupted by that, not stopped by anyone. Each keeps its whole context: to finish its task, resume it with the Agent tool (`resume: \"<id>\"` and a prompt to continue) instead of starting a fresh agent, which would redo its work.",
+      "1 background agent of this session was still running when the session last ended, and was interrupted by that, not stopped by anyone. Each keeps its whole context: to finish its task, resume it with the Agent tool (`resume: \"<id>\"`, a prompt to continue and a description) instead of starting a fresh agent, which would redo its work.",
       "- a (Explore): audit",
       "</interrupted-agents>",
     ].join("\n"));

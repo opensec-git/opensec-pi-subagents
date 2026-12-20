@@ -12,13 +12,14 @@
 
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { StringEnum } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, Key, type KeyId, matchesKey, type ScrollViewScrollbar, type SettingItem, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { buildNewAgentFile, disableInContent, enableInContent, isEmptyStub, locateAgentFile, personalAgentsDir, projectAgentsDir, serializeAgentFile } from "./agent-file-toggle.js";
-import { AgentManager, type CompactionInfo, isTopLevelAgent, type ManagerObservers, managerServices, RECORD_ENTRY_TYPE, RESUME_ENTRY_TYPE, resumeStateOf, resumeStatesFromEntries } from "./agent-manager.js";
+import { AgentManager, type CompactionInfo, isTopLevelAgent, type ManagerObservers, managerServices, RECORD_ENTRY_TYPE, RESUME_ENTRY_TYPE, resumeStateOf, resumeStatesFromEntries, stripHandlePrefix } from "./agent-manager.js";
 import { boundBashTimeout, getAgentConversation, getDefaultMaxTurns, getGraceTurns, getRememberAgents, getToolTimeoutSeconds, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, setToolTimeoutSeconds, steerAgent } from "./agent-runner.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
@@ -43,7 +44,7 @@ import { isOtherLiveProcess, selfIdentity } from "./process-identity.js";
 import { isProjectCodeTrusted, isProjectTrustedBy, predictProjectCodeTrust, TRUST_PROJECT_HINT } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
-import { readSavedResult } from "./session-file.js";
+import { readSavedResult, sessionFileProblem } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
@@ -287,6 +288,7 @@ function formatTaskNotification(
   return [
     `<task-notification>`,
     `<task-id>${record.id}</task-id>`,
+    record.alias ? `<name>${escapeXml(record.alias)}</name>` : null,
     record.toolCallId ? `<tool-use-id>${escapeXml(record.toolCallId)}</tool-use-id>` : null,
     record.outputFile ? `<output-file>${escapeXml(record.outputFile)}</output-file>` : null,
     // A failed run's every turn is in its saved session.
@@ -519,7 +521,7 @@ export function formatInterruptedNotice(agents: readonly InterruptedAgent[]): st
   const lines = agents.map((a) => `- ${a.id} (${a.type}): ${a.description}`);
   return [
     `<interrupted-agents>`,
-    `${agents.length === 1 ? "1 background agent" : `${agents.length} background agents`} of this session ${agents.length === 1 ? "was" : "were"} still running when the session last ended, and ${agents.length === 1 ? "was" : "were"} interrupted by that, not stopped by anyone. Each keeps its whole context: to finish its task, resume it with the Agent tool (\`resume: "<id>"\` and a prompt to continue) instead of starting a fresh agent, which would redo its work.`,
+    `${agents.length === 1 ? "1 background agent" : `${agents.length} background agents`} of this session ${agents.length === 1 ? "was" : "were"} still running when the session last ended, and ${agents.length === 1 ? "was" : "were"} interrupted by that, not stopped by anyone. Each keeps its whole context: to finish its task, resume it with the Agent tool (\`resume: "<id>"\`, a prompt to continue and a description) instead of starting a fresh agent, which would redo its work.`,
     ...lines,
     `</interrupted-agents>`,
   ].join("\n");
@@ -787,6 +789,9 @@ export default function (pi: ExtensionAPI) {
   // the initial load, which happens hundreds of lines before settings are applied.
   let strictAgentFiles = loadSettings(process.cwd(), projectTrusted).strictAgentFiles === true;
 
+  /** Re-registers the Agent tool when its text is stale; set once the tool is registered. */
+  let refreshAgentToolText: (() => void) | undefined;
+
   /** Reload agents from project/global custom agent dirs and merge with defaults (called on init and each Agent invocation). */
   let customAgentsReloadedThisTick = false;
   const reloadCustomAgents = (strict = false, coalesce = false) => {
@@ -797,6 +802,7 @@ export default function (pi: ExtensionAPI) {
     }
     const userAgents = loadCustomAgents(process.cwd(), strict, { project: projectTrusted });
     registerAgents(userAgents);
+    refreshAgentToolText?.();
   };
 
   // Initial load — the only strict one. A bad edit mid-session must not kill the
@@ -1287,7 +1293,8 @@ export default function (pi: ExtensionAPI) {
    * not an id at all. Only live records: a tombstone has nothing to steer and
    * no result to read. Callers still enforce the nested-ownership rejection.
    */
-  const resolveAgentRef = (ref: string): AgentRecord | undefined => {
+  const resolveAgentRef = (raw: string): AgentRecord | undefined => {
+    const ref = stripHandlePrefix(raw);
     const byId = manager.getRecord(ref);
     // Another session's agent is not this session's to read or steer.
     if (byId) return manager.isVisible(byId) ? byId : undefined;
@@ -2111,7 +2118,10 @@ export default function (pi: ExtensionAPI) {
   // foreground default. Nested spawns ignore this — see nested-tools.ts.
   let backgroundByDefault = true;
   function getBackgroundByDefault(): boolean { return backgroundByDefault; }
-  function setBackgroundByDefault(b: boolean) { backgroundByDefault = b; }
+  function setBackgroundByDefault(b: boolean) {
+    backgroundByDefault = b;
+    refreshAgentToolText?.();
+  }
 
   // Master switch for the schedule subagent feature. Defaults to enabled.
   // Read once at extension init (before tool registration) so the Agent tool's
@@ -2789,7 +2799,13 @@ export default function (pi: ExtensionAPI) {
     ? `\n- isolation: "worktree" gives the agent its own git worktree (removed on completion); changes land on a branch named in the result.`
     : "";
 
-  // Compute typeListText at most once across Agent + SubagentWorkflow tool descriptions.
+  // The usage notes on where an unqualified Agent call runs, per `backgroundByDefault`.
+  const backgroundDefaultNotes = `- Agents run in the background by default. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.
+- **Foreground vs background**: Pass \`run_in_background: false\` only when your very next action depends on the agent's result and nothing else could usefully happen while it runs — e.g., a research agent whose finding gates the edit you're about to make. Otherwise let it run in the background (the default) — this includes fire-and-forget work, independent investigations, and anything where the user might hand you something else in the meantime. Wanting the result "next" is not enough on its own.`;
+  const foregroundDefaultNotes = `- Agents run in the foreground by default: the call blocks and returns the agent's full output inline.
+- **Foreground vs background**: Pass \`run_in_background: true\` for fire-and-forget work, independent investigations, and anything where the user might hand you something else in the meantime. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.`;
+
+  // Compute typeListText at most once per build of the Agent tool's text (reset on a rebuild).
   let cachedTypeListText: string | undefined;
   const getTypeListText = (): string => (cachedTypeListText ??= buildTypeListText());
 
@@ -2801,7 +2817,9 @@ Custom agents: .pi/agents/<name>.md (project) or ${getAgentDir()}/agents/<name>.
 Notes:
 - description: 3-5 words (shown in UI). Prompts must be self-contained — the agent has not seen this conversation.
 - Parallel work: one message, multiple Agent calls — they run concurrently.
-- Subagents run in the background by default; you'll be notified when one completes. Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen while it runs. Never fabricate or predict a pending agent's results — if the user asks before the notification arrives, say it's still running.
+- ${getBackgroundByDefault()
+    ? "Subagents run in the background by default; you'll be notified when one completes. Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen while it runs."
+    : "Subagents run in the foreground by default: the call blocks and returns the result inline. Pass run_in_background: true to run one detached; you'll be notified when it completes."} Never fabricate or predict a pending agent's results — if the user asks before the notification arrives, say it's still running.
 - The result is not shown to the user — summarize it for them. Verify an agent's claimed code changes before reporting work done.
 - resume continues a previous agent by ID; steer_subagent messages a running one; list_subagents lists every agent with its ID and status.${isolationCompactGuideline}`;
 
@@ -2824,8 +2842,7 @@ If the target is already known, use a direct tool — \`read\` for a known path,
 - When you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently. If the user specifies that they want you to run agents "in parallel", you MUST send a single message with multiple Agent tool use content blocks.
 - When the agent is done, it returns a single message back to you. The result is not visible to the user — to show the user, send a text message with a concise summary.
 - Trust but verify: an agent's summary describes what it intended to do, not necessarily what it did. When an agent writes or edits code, check the actual changes before reporting the work as done.
-- Agents run in the background by default. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.
-- **Foreground vs background**: Pass \`run_in_background: false\` only when your very next action depends on the agent's result and nothing else could usefully happen while it runs — e.g., a research agent whose finding gates the edit you're about to make. Otherwise let it run in the background (the default) — this includes fire-and-forget work, independent investigations, and anything where the user might hand you something else in the meantime. Wanting the result "next" is not enough on its own.
+${getBackgroundByDefault() ? backgroundDefaultNotes : foregroundDefaultNotes}
 - **Don't race**: after launching a background agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
 - Use resume with an agent ID to continue a previous agent's work. An agent that stopped or failed (a provider error, a restart of your own session) keeps its whole context: resume it rather than starting a fresh one, which would redo its work. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
 - Use steer_subagent to send mid-run messages to a running background agent.
@@ -2885,7 +2902,7 @@ Terse command-style prompts produce shallow, generic work.
     return undefined;
   };
 
-  const agentToolDescription = (() => {
+  const buildAgentToolDescription = (): string => {
     const mode = getToolDescriptionMode();
     if (mode === "compact") return buildCompactAgentToolDescription();
     if (mode === "custom") {
@@ -2894,7 +2911,21 @@ Terse command-style prompts produce shallow, generic work.
       console.warn('[pi-subagents] toolDescriptionMode is "custom" but no agent-tool-description.md found — using "full"');
     }
     return buildFullAgentToolDescription();
-  })();
+  };
+
+  // Names Explore only when it can be spawned, as Claude Code does (#330).
+  const agentToolGuidelines = (): string[] => [
+    "Use Agent with specialized agents when the task matches an agent type's description. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing — if you delegate research to a subagent, do not also perform the same searches yourself.",
+    `For broad codebase exploration or research, spawn Agent with an appropriate subagent_type${getAvailableTypes().includes("Explore") ? " (e.g. Explore)" : ""}. Otherwise use direct tools (read, grep, find) when the target is already known.`,
+    "When an agent runs in the background, you will be notified on completion — do not poll or sleep waiting for it. Continue with other work instead.",
+    "Trust but verify: an agent's summary describes intent, not outcome. When an agent writes or edits code, check the actual changes before reporting work as done.",
+  ];
+  const subagentTypeParamDescription = (): string =>
+    `The type of specialized agent to use. Available types: ${getAvailableTypes().join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`;
+  const runInBackgroundParamDescription = (): string =>
+    getBackgroundByDefault()
+      ? "Defaults to true — the agent runs detached, returning its ID immediately, and you are notified on completion. Set false only when your very next action depends on the result; the call then blocks and returns the agent's full output inline."
+      : "Defaults to false — the call blocks and returns the agent's full output inline. Set true to run the agent detached: the call returns its ID immediately and you are notified on completion.";
 
   // Held rather than registered inline: the mention clone reuses this exact
   // definition, so the agent it starts is an ordinary top-level spawn instead
@@ -2902,14 +2933,9 @@ Terse command-style prompts produce shallow, generic work.
   const agentTool = defineTool({
     name: SUBAGENT_TOOL_NAMES.AGENT,
     label: "Agent",
-    description: agentToolDescription,
+    description: buildAgentToolDescription(),
     promptSnippet: "Launch autonomous sub-agents for complex multi-step tasks",
-    promptGuidelines: [
-      "Use Agent with specialized agents when the task matches an agent type's description. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing — if you delegate research to a subagent, do not also perform the same searches yourself.",
-      "For broad codebase exploration or research, spawn Agent with an appropriate subagent_type (e.g. Explore). Otherwise use direct tools (read, grep, find) when the target is already known.",
-      "When an agent runs in the background, you will be notified on completion — do not poll or sleep waiting for it. Continue with other work instead.",
-      "Trust but verify: an agent's summary describes intent, not outcome. When an agent writes or edits code, check the actual changes before reporting work as done.",
-    ],
+    promptGuidelines: agentToolGuidelines(),
     parameters: Type.Object({
       prompt: Type.String({
         description: "The task for the agent to perform.",
@@ -2924,7 +2950,7 @@ Terse command-style prompts produce shallow, generic work.
         }),
       ),
       subagent_type: Type.String({
-        description: `The type of specialized agent to use. Available types: ${getAvailableTypes().join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`,
+        description: subagentTypeParamDescription(),
       }),
       ...modelParams,
       max_turns: Type.Optional(
@@ -2935,7 +2961,7 @@ Terse command-style prompts produce shallow, generic work.
       ),
       run_in_background: Type.Optional(
         Type.Boolean({
-          description: "Defaults to true — the agent runs detached, returning its ID immediately, and you are notified on completion. Set false only when your very next action depends on the result; the call then blocks and returns the agent's full output inline.",
+          description: runInBackgroundParamDescription(),
         }),
       ),
       resume: Type.Optional(
@@ -3318,9 +3344,10 @@ Terse command-style prompts produce shallow, generic work.
         // An id, or a handle as the user types it. A live record first; then
         // an evicted top-level agent, reopened from its session file.
         const live = resolveAgentRef(params.resume);
-        const resolved = live ? undefined : manager.resolveMention(params.resume);
+        const resumeRef = stripHandlePrefix(params.resume);
+        const resolved = live ? undefined : manager.resolveMention(resumeRef);
         // An exact id also finds a top-level agent recorded without a handle.
-        const byId = live || resolved ? undefined : manager.findTombstone(params.resume);
+        const byId = live || resolved ? undefined : manager.findTombstone(resumeRef);
         const evicted = resolved?.kind === "tombstone" ? resolved.entry : byId && isTopLevelAgent(byId) ? byId : undefined;
         const target = live && isTopLevelAgent(live) ? live : evicted;
         if (!target) {
@@ -3366,6 +3393,7 @@ Terse command-style prompts produce shallow, generic work.
           return textResult(
             `Agent ${isQueued ? "queued" : "resumed"} in background.\n` +
             `Agent ID: ${id}\n` +
+            (record.alias ? `Name: @${record.alias}\n` : "") +
             `Type: ${record.type}\n` +
             (record.outputFile ? `Output file: ${record.outputFile}\n` : "") +
             (isQueued ? `Position: queued (max ${manager.getMaxConcurrent()} concurrent)\n` : "") +
@@ -3446,6 +3474,7 @@ Terse command-style prompts produce shallow, generic work.
         return textResult(
           `${spawnNotes}Agent ${isQueued ? "queued" : "started"} in background.\n` +
           `Agent ID: ${id}\n` +
+          (record?.alias ? `Name: @${record.alias}\n` : "") +
           `Type: ${displayName}\n` +
           `Description: ${params.description}\n` +
           (record?.outputFile ? `Output file: ${record.outputFile}\n` : "") +
@@ -3741,7 +3770,7 @@ Terse command-style prompts produce shallow, generic work.
       if (record.status === "error") {
         // Error headline + any partial output the run produced before failing.
         return textResult(
-          `${spawnNotes}Agent failed: ${record.error}${partialOutputSuffix(record)}${sessionFileLine(record)}${agentIdLine(record.id)}`,
+          `${spawnNotes}Agent failed: ${record.error}${partialOutputSuffix(record)}${sessionFileLine(record)}${agentIdLine(record.id, record.session !== undefined)}`,
           details,
           true,
         );
@@ -3767,7 +3796,7 @@ Terse command-style prompts produce shallow, generic work.
         `${spawnNotes}${headline} ${formatMs(durationMs)} (${statsParts.join(", ")})${getForegroundOutcomeNote(record.status, record.stopCause)}.\n\n` +
         (record.result?.trim() || "No output.") +
         (isFailedStatus(record.status) ? sessionFileLine(record) : "") +
-        agentIdLine(record.id),
+        agentIdLine(record.id, record.session !== undefined),
         details,
         isFailedStatus(record.status),
       );
@@ -3804,8 +3833,37 @@ Terse command-style prompts produce shallow, generic work.
 
   // The mention path is handed THIS object, not the bare `agentTool` — see the
   // mention-clone header on why the clone must call the registered tool.
-  const registeredAgentTool = withUsageReporting(agentTool);
+  let registeredAgentTool = withUsageReporting(agentTool);
   pi.registerTool(registeredAgentTool);
+
+  // The Agent tool's text names the agent types and where an unqualified call
+  // runs, and both can change mid-session: an agent file added, removed or
+  // disabled, the project's trust decided at session start, or the
+  // `backgroundByDefault` toggle. Re-registering replaces the tool and costs the
+  // parent a prompt-cache miss, so it happens only when one of them changed.
+  const agentToolTextKey = (): string => `${getBackgroundByDefault()}|${getAvailableTypes().join(",")}`;
+  let registeredAgentToolKey = agentToolTextKey();
+  refreshAgentToolText = () => {
+    const key = agentToolTextKey();
+    if (disposed || key === registeredAgentToolKey) return;
+    registeredAgentToolKey = key;
+    cachedTypeListText = undefined;
+    const props = registeredAgentTool.parameters.properties;
+    registeredAgentTool = {
+      ...registeredAgentTool,
+      description: buildAgentToolDescription(),
+      promptGuidelines: agentToolGuidelines(),
+      parameters: {
+        ...registeredAgentTool.parameters,
+        properties: {
+          ...props,
+          subagent_type: { ...props.subagent_type, description: subagentTypeParamDescription() },
+          run_in_background: { ...props.run_in_background, description: runInBackgroundParamDescription() },
+        },
+      },
+    };
+    pi.registerTool(registeredAgentTool);
+  };
 
   // ---- Workflow tool ----
 
@@ -4262,7 +4320,8 @@ Terse command-style prompts produce shallow, generic work.
   // ---- get_subagent_result tool ----
 
   /** A finished top-level agent of this session whose record was released, by id or handle. */
-  function evictedTopLevelAgent(ref: string): AgentResumeState | undefined {
+  function evictedTopLevelAgent(raw: string): AgentResumeState | undefined {
+    const ref = stripHandlePrefix(raw);
     const byId = manager.findTombstone(ref);
     if (byId) return isTopLevelAgent(byId) ? byId : undefined;
     const resolved = manager.resolveMention(ref);
@@ -4515,6 +4574,7 @@ Terse command-style prompts produce shallow, generic work.
       return {
         id: record.id,
         handle: record.handle,
+        alias: record.alias,
         type: getDisplayName(record.type),
         description: record.description,
         status: record.status,
@@ -4525,6 +4585,7 @@ Terse command-style prompts produce shallow, generic work.
         lastWriteAt: running ? lastWrite(record.sessionFile) : undefined,
         toolUses: record.toolUses,
         result,
+        resumable: record.session !== undefined,
       };
     });
     for (const entry of manager.listTombstones()) {
@@ -4532,6 +4593,7 @@ Terse command-style prompts produce shallow, generic work.
       entries.push({
         id: entry.id,
         handle: entry.handle,
+        alias: entry.alias,
         type: getDisplayName(entry.type),
         description: entry.description,
         status: entry.status ?? "completed",
@@ -4540,6 +4602,7 @@ Terse command-style prompts produce shallow, generic work.
         // Released while its notification still waits (the 10-minute cleanup ran first): it is still coming.
         result: pending.has(entry.id) ? "pending" : "released",
         released: true,
+        resumable: sessionFileProblem(entry.sessionFile) === undefined,
       });
     }
     return entries;
@@ -4561,7 +4624,7 @@ Terse command-style prompts produce shallow, generic work.
     promptSnippet: "List all agents of this session with their IDs and status",
     parameters: Type.Object({
       status: Type.Optional(
-        Type.Union(LIST_FILTERS.map(f => Type.Literal(f)), {
+        StringEnum(LIST_FILTERS, {
           description:
             'Which agents to list: "all" (default), "running" (running or queued), "finished", "failed" ' +
             '(stopped, aborted or errored), or "undelivered" (finished, notification not yet delivered).',

@@ -172,6 +172,11 @@ function occupiesPoolSlot(
   return !!record.isBackground && isTopLevelAgent(record);
 }
 
+/** An agent reference without one leading `@`: list_subagents prints handles as `@explore-2`. */
+export function stripHandlePrefix(ref: string): string {
+  return ref.startsWith("@") ? ref.slice(1) : ref;
+}
+
 /**
  * Whether a record is one of the session's own agents, rather than something
  * another agent or a workflow owns.

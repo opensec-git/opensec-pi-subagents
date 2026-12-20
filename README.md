@@ -63,7 +63,7 @@ Agent({ subagent_type: "Explore", prompt: "Find authentication code", descriptio
 | `Agent` | Starts an agent. A background run returns an ID and notifies the main session when it finishes; set `run_in_background: false` when the next step must wait for its result. Also accepts session-scoped cron, interval, and one-shot schedules. |
 | `get_subagent_result` | Returns the full result of a finished agent, also after its record was released from memory. For an agent still running it says to wait for the completion notification instead of checking again (`wait: true` blocks, and is off by default). |
 | `steer_subagent` | Redirects a running agent. |
-| `list_subagents` | Lists every agent of the session — running, finished, or released from memory — with its ID, handle, type, status, times, and whether its result reached the parent (notification delivered, read, or still pending). For finding an agent's ID again after a compaction or restart, to resume, steer or read it; not for waiting. |
+| `list_subagents` | Lists every agent of the session — running, finished, or released from memory — with its ID, handle (and `name`, if set), type, status, times, and whether its result reached the parent (notification delivered, read, or still pending). For finding an agent's ID again after a compaction or restart, to resume, steer or read it; not for waiting. |
 | `SubagentWorkflow` | Runs repeatable multi-agent work (`agent()`, `parallel()`, `pipeline()`). |
 
 ### Commands
@@ -84,7 +84,8 @@ When a background agent (or workflow) finishes, the main session is notified, as
   starting a turn.
 - Reading a result with `get_subagent_result` (or the RPC `consume`) before the notification is sent suppresses it.
 - A notification carries the first 10 lines of the result (at most 500 characters, 300 per agent in a group), the
-  full result's size in `<result_bytes>`, the model and thinking level the run used (`<model>`, `<thinking>`), and,
+  full result's size in `<result_bytes>`, the spawn's `name` if it was given one (`<name>`), the model and thinking
+  level the run used (`<model>`, `<thinking>`), and,
   when anything was cut, how many lines and bytes were left out. `get_subagent_result` returns the rest.
 - A result that lands while another session is open, or that is still waiting for its parent's boundary when you switch
   away, is recorded in its own session and delivered the same way when you return there (see
@@ -131,7 +132,9 @@ as an error result (`isError`), not as a completed task: the foreground `Agent` 
   session interrupted (quit, `pi -p` exiting after a provider error, SIGTERM) says that instead (`interrupted when the
   parent session ended`, recorded as `stopCause: "session-end"`), and that the agent can be resumed.
 - Background notifications of failed, stopped and aborted runs end with `<resume>`, naming the id to pass as `resume`:
-  the agent keeps its context, so it is resumed rather than replaced. Only for agents with a saved session.
+  the agent keeps its context, so it is resumed rather than replaced. Only for agents with a saved session. The
+  foreground result and `list_subagents` likewise offer resume only for an agent with a live session or a readable
+  session file; a run that failed before it had a session is named by id alone.
 - Weak models' malformed tool arguments are repaired before Pi validates them: the arguments object sent as a JSON
   string or stuffed into one field, arrays for strings, `null` optional fields, `"true"` or `"5"` for booleans and
   numbers, and a missing `subagent_type` (the default type, under the `fallbackSubagent` policy). A missing prompt is
@@ -203,7 +206,8 @@ the same conversation instead of starting a fresh agent:
 Agent({ resume: "<id>", prompt: "Now check the tests too", description: "Continue audit", subagent_type: "Explore" })
 ```
 
-- `resume` accepts the id or the agent's handle (`explore`, `explore-2`, or its `name`). It runs detached unless
+- `resume` accepts the id or the agent's handle (`explore`, `explore-2`, or its `name`), with or without the leading
+  `@` that `list_subagents` prints; so do `get_subagent_result` and `steer_subagent`. It runs detached unless
   `run_in_background: false`; `subagent_type` is ignored. A running agent cannot be resumed: steer it instead.
 - The resumed run keeps what the agent ran with: its model, the thinking level saved in its session, its working
   directory, `isolated`, and its turn limit (`max_turns` on the resume call replaces it), with the same grace turns and
@@ -343,6 +347,7 @@ extension uses the project's agents, skills, workflows and `subagents.json`, wha
 | Setting | Default | Meaning |
 |---|---|---|
 | Background concurrency (`/agents → Settings`) | `10` | How many background agents run at once. |
+| Background by default (`/agents → Settings`, `backgroundByDefault`) | `true` | Whether an `Agent` call that does not set `run_in_background` runs detached. The `Agent` tool's description and `run_in_background` parameter state the current value. |
 | `backgroundKey` (`subagents.json`) | `ctrl+b` | Key that sends running foreground `Agent` calls to the background (see [Sending a foreground agent to the background](#sending-a-foreground-agent-to-the-background)); `"off"` disables it. |
 | Model override (`/agents → Settings`, `allowModelOverride`) | `false` | Whether a spawn's own `model` / `thinking` (Agent tool, nested tool, workflow `agent()`, scheduled jobs, RPC) may choose the subagent's model and thinking level. Off: subagents run on the parent's current model and level unless their agent file sets one, and the tools do not offer the parameters. |
 | Tool timeout (`/agents → Settings`, `toolTimeoutSeconds`) | `1200` | Seconds one subagent tool call may run (`0` = no limit). A `bash` call that sets no `timeout` gets this one and is killed at it, and the agent sees the timeout; a timeout the call sets is kept, longer or not. The watchdog stops any call still running a minute past its own limit (its `bash` timeout, a codemode script's deadline, else this) and tells the agent to continue another way (up to 3 times per run). The main agent's `bash` calls get the same timeout when they set none. |
