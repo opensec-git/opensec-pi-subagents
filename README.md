@@ -325,6 +325,12 @@ By default (`projectTrust: "pi"`) subagents and this extension follow Pi's proje
   asking when it holds nothing Pi gates, and these folders are not gated, so a cloned repo that ships only `.pi/agents`
   does not get its agents used until you run `/trust`. Otherwise a project agent named `general-purpose` would replace
   the built-in agent without any prompt.
+- `memory: project` and `memory: local` (the agent's directory under `.pi/agent-memory` or `.pi/agent-memory-local`)
+  are used under the same rule as the project's agent files. In a project you have not trusted, an agent with one of
+  them runs without memory; `memory: user` is unaffected.
+- With `scopeModels` on, subagent models are checked against `enabledModels` from Pi's global `settings.json`, or from
+  the project's `.pi/settings.json` when Pi trusts the project (the project's list replaces the global one). The list
+  is matched against the models available at each spawn, so a provider logged into mid-session counts at once.
 - When it leaves a project's agents out, the extension says so once at session start, naming them, and an `Agent` call
   for one of them says why it fell back (or was refused). To use them, run `/trust` in Pi, then restart Pi (or start it
   with `--approve` for one run).
@@ -369,6 +375,8 @@ extension uses the project's agents, skills, workflows and `subagents.json`, wha
   (snapshots, coverage, build output) is discarded and never reaches the branch.
 - A worktree agent's `memory: project` and `memory: local` directories are in the real project, not the copy, so
   they outlast the worktree.
+- `memory: project` and `memory: local` refuse a symlinked `.pi`, `agent-memory`, `agent-memory-local` or agent
+  directory, so a repository cannot point an agent's memory outside the project; the agent fails to start instead.
 - Review `/agents → Settings` before enabling delegation or isolation for write-capable agents.
 
 ## Security

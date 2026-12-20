@@ -17,6 +17,7 @@ import { isTopLevelAgent } from "./agent-manager.js";
 import { isModelOverrideAllowed } from "./invocation-config.js";
 import { type ModelRegistry, resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
+import { isProjectTrustedBy } from "./project-trust.js";
 import type { AgentRecord } from "./types.js";
 
 /** Minimal event bus interface needed by the RPC handlers. */
@@ -155,6 +156,7 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
         const verdict = checkModelScope({
           model,
           cwd: cwd ?? process.cwd(),
+          projectTrusted: isProjectTrustedBy(ctx as { isProjectTrusted?: () => boolean }),
           modelRegistry,
           callerSupplied: true,
           agentLabel: type,

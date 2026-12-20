@@ -1300,7 +1300,17 @@ export async function runAgent(
   // Project and local memory live in the real project, not in a worktree copy:
   // the copy is deleted when the agent finishes, and its memory with it.
   const memoryCwd = options.configCwd ?? options.worktreeBase ?? configCwd;
-  if (agentConfig?.memory) {
+  // Project and local memory are project files, used only where the project's
+  // agent files would be (see isProjectCodeTrusted).
+  const memoryAllowed = agentConfig?.memory === "user"
+    || (agentConfig?.memory !== undefined && isProjectCodeTrusted(projectTrusted, memoryCwd));
+  if (agentConfig?.memory && !memoryAllowed) {
+    options.onToolActivity?.({
+      type: "end",
+      toolName: `memory-error:${agentConfig.memory} memory of agent "${type}" was not loaded — the project is not trusted (trust it with /trust)`,
+    });
+  }
+  if (agentConfig?.memory && memoryAllowed) {
     const existingNames = new Set(toolNames);
     const denied = agentConfig.disallowedTools ? new Set(agentConfig.disallowedTools) : undefined;
     const effectivelyHas = (name: string) => existingNames.has(name) && !denied?.has(name);

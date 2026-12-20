@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agent memory and the `scopeModels` allowlist follow project trust.** `memory: project` and `memory: local` now
+  resolve only inside the project: a symlinked `.pi`, `agent-memory` or `agent-memory-local` is refused, where before
+  only the agent's own directory was checked. Both scopes are used only in a project whose agent files would be (see
+  Project trust in the README); otherwise the agent runs without that memory. With `scopeModels` on, a project's
+  `.pi/settings.json` `enabledModels` is read only when Pi trusts the project, as Pi does, and the allowlist follows
+  providers logged into or out of mid-session.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

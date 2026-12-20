@@ -25,6 +25,7 @@ import {
   streamToOutputFile,
   writeInitialEntry,
 } from "./output-file.js";
+import { isProjectTrustedBy } from "./project-trust.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, sessionFileLine } from "./status-note.js";
 import { argumentRepair, NESTED_AGENT_ARG_SHAPE, RESULT_ARG_SHAPE, STEER_ARG_SHAPE } from "./tool-args.js";
 import type {
@@ -318,6 +319,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       const scopeVerdict = checkModelScope({
         model,
         cwd: context.configCwd,
+        projectTrusted: isProjectTrustedBy(ctx),
         modelRegistry: ctx.modelRegistry,
         callerSupplied: invocation.modelFromParams,
         agentLabel: config?.displayName ?? resolvedType,

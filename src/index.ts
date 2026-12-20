@@ -3166,6 +3166,7 @@ Terse command-style prompts produce shallow, generic work.
       const scopeVerdict = checkModelScope({
         model,
         cwd: ctx.cwd,
+        projectTrusted: isProjectTrustedBy(ctx),
         modelRegistry: ctx.modelRegistry,
         callerSupplied: resolvedConfig.modelFromParams,
         agentLabel: customConfig?.displayName ?? subagentType,

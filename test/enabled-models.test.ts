@@ -48,19 +48,19 @@ describe("readEnabledModels", () => {
   }
 
   it("returns undefined when both settings files are missing", () => {
-    expect(readEnabledModels(projectDir)).toBeUndefined();
+    expect(readEnabledModels(projectDir, true)).toBeUndefined();
   });
 
   it("returns undefined when field absent from both files", () => {
     writeFileSync(globalFile(), JSON.stringify({ defaultProvider: "openai" }));
-    expect(readEnabledModels(projectDir)).toBeUndefined();
+    expect(readEnabledModels(projectDir, true)).toBeUndefined();
   });
 
   it("returns enabledModels from global when project file absent", () => {
     writeFileSync(globalFile(), JSON.stringify({
       enabledModels: ["anthropic/claude-sonnet-4-6", "google/gemma-4-31b-it"],
     }));
-    expect(readEnabledModels(projectDir)).toEqual([
+    expect(readEnabledModels(projectDir, true)).toEqual([
       "anthropic/claude-sonnet-4-6",
       "google/gemma-4-31b-it",
     ]);
@@ -68,7 +68,7 @@ describe("readEnabledModels", () => {
 
   it("returns enabledModels from project when global file absent", () => {
     writeProject({ enabledModels: ["anthropic/claude-haiku-4-5"] });
-    expect(readEnabledModels(projectDir)).toEqual(["anthropic/claude-haiku-4-5"]);
+    expect(readEnabledModels(projectDir, true)).toEqual(["anthropic/claude-haiku-4-5"]);
   });
 
   it("project overrides global (array replaces wholly, mirrors pi's deep-merge)", () => {
@@ -77,7 +77,7 @@ describe("readEnabledModels", () => {
     }));
     writeProject({ enabledModels: ["anthropic/claude-haiku-4-5"] });
     // Project replaces wholly — globals NOT merged in
-    expect(readEnabledModels(projectDir)).toEqual(["anthropic/claude-haiku-4-5"]);
+    expect(readEnabledModels(projectDir, true)).toEqual(["anthropic/claude-haiku-4-5"]);
   });
 
   it("falls back to global when project file has no enabledModels field", () => {
@@ -85,23 +85,36 @@ describe("readEnabledModels", () => {
       enabledModels: ["anthropic/claude-sonnet-4-6"],
     }));
     writeProject({ defaultProvider: "anthropic" }); // project exists but no enabledModels
-    expect(readEnabledModels(projectDir)).toEqual(["anthropic/claude-sonnet-4-6"]);
+    expect(readEnabledModels(projectDir, true)).toEqual(["anthropic/claude-sonnet-4-6"]);
   });
 
   it("returns undefined when global JSON is corrupt (try/catch swallow)", () => {
     writeFileSync(globalFile(), "not json {{{");
-    expect(readEnabledModels(projectDir)).toBeUndefined();
+    expect(readEnabledModels(projectDir, true)).toBeUndefined();
   });
 
   it("returns undefined when enabledModels is not an array (global)", () => {
     writeFileSync(globalFile(), JSON.stringify({ enabledModels: "anthropic/claude-sonnet-4-6" }));
-    expect(readEnabledModels(projectDir)).toBeUndefined();
+    expect(readEnabledModels(projectDir, true)).toBeUndefined();
   });
 
   it("returns undefined when enabledModels is not an array (project)", () => {
     writeProject({ enabledModels: "anthropic/claude-haiku-4-5" });
     // Project's non-array enabledModels is invalid → falls back to global; global empty → undefined
-    expect(readEnabledModels(projectDir)).toBeUndefined();
+    expect(readEnabledModels(projectDir, true)).toBeUndefined();
+  });
+
+  describe("in a project Pi does not trust", () => {
+    it("ignores the project file and reads global", () => {
+      writeFileSync(globalFile(), JSON.stringify({ enabledModels: ["anthropic/claude-sonnet-4-6"] }));
+      writeProject({ enabledModels: ["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-6"] });
+      expect(readEnabledModels(projectDir, false)).toEqual(["anthropic/claude-sonnet-4-6"]);
+    });
+
+    it("returns undefined when only the project file sets the field", () => {
+      writeProject({ enabledModels: ["anthropic/claude-haiku-4-5"] });
+      expect(readEnabledModels(projectDir, false)).toBeUndefined();
+    });
   });
 });
 
@@ -201,6 +214,24 @@ describe("resolveEnabledModels", () => {
       expect(result!.has("anthropic/claude-haiku-4-5".toLowerCase())).toBe(true);
       expect(result!.has("anthropic/claude-sonnet-4-6".toLowerCase())).toBe(false); // not available
       expect(result!.has("google/gemma-4-31b-it".toLowerCase())).toBe(true);
+    });
+
+    it("follows a provider logged into mid-session", () => {
+      const patterns = ["anthropic/claude-haiku-4-5", "google/gemma-4-31b-it"];
+      let available = [MODELS[3]]; // haiku only
+      const registry: ModelRegistryRef = { getAll: () => MODELS, getAvailable: () => available };
+      expect([...(resolveEnabledModels(patterns, registry) ?? [])]).toEqual(["anthropic/claude-haiku-4-5"]);
+      available = [MODELS[3], MODELS[0]]; // google logged in
+      expect([...(resolveEnabledModels(patterns, registry) ?? [])].sort()).toEqual(["anthropic/claude-haiku-4-5", "google/gemma-4-31b-it"]);
+    });
+
+    it("starts enforcing once a listed model becomes available", () => {
+      const patterns = ["google/gemma-4-31b-it"];
+      let available: typeof MODELS = [];
+      const registry: ModelRegistryRef = { getAll: () => MODELS, getAvailable: () => available };
+      expect(resolveEnabledModels(patterns, registry)).toBeUndefined();
+      available = [MODELS[0]];
+      expect([...(resolveEnabledModels(patterns, registry) ?? [])]).toEqual(["google/gemma-4-31b-it"]);
     });
   });
 });

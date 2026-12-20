@@ -7,7 +7,8 @@
  * deep-merge behavior and matching the precedence we use for our own
  * `subagents.json` settings (see `src/settings.ts:loadSettings`). If
  * project file has `enabledModels` set, it wholly replaces global's
- * (array fields are replaced, not concatenated).
+ * (array fields are replaced, not concatenated). In a project Pi does not
+ * trust, Pi ignores the project file, and so does this.
  *
  * **Limited subset of upstream's resolveModelScope.** We support exact
  * `provider/modelId` matching only. Upstream (pi-coding-agent's
@@ -26,7 +27,7 @@
  *   → resolves to { "anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6" }
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { createDiscoveryCache } from "./discovery-cache.js";
@@ -68,70 +69,41 @@ function readField(path: string): string[] | undefined {
 /**
  * Read enabledModels from pi's settings — project-local overrides global.
  * Mirrors pi's SettingsManager deep-merge for the `enabledModels` field
- * (and matches our own loadSettings precedence in src/settings.ts).
- * Returns undefined when neither file has the field.
+ * (and matches our own loadSettings precedence in src/settings.ts). The
+ * project file is read only when `projectTrusted` (Pi's decision for the
+ * session), as Pi does. Returns undefined when no file read has the field.
  */
-export function readEnabledModels(cwd: string): string[] | undefined {
+export function readEnabledModels(cwd: string, projectTrusted: boolean): string[] | undefined {
   const [project, global] = settingsPaths(cwd);
-  return readField(project) ?? readField(global);
+  return (projectTrusted ? readField(project) : undefined) ?? readField(global);
 }
 
-// Per-cwd bounded cache — invalidated when either settings.json changes or patterns differ.
-const MAX_RESOLVE_CACHE = 32;
-const resolveCache = new Map<string, { fileHash: string; patternsKey: string; allowed: Set<string> | undefined }>();
-
-/** mtime+size hash of one file, or "missing" if absent. */
-function hashOf(path: string): string {
-  try {
-    const s = statSync(path);
-    return `${s.mtimeMs}-${s.size}`;
-  } catch {
-    return "missing";
-  }
-}
-
+/**
+ * The `enabledModels` entries that name an available model, or undefined when
+ * none does. Resolved on every call: a provider logged into (or out of)
+ * mid-session changes what is available.
+ */
 export function resolveEnabledModels(
   patterns: string[] | undefined,
   registry: ModelRegistryRef,
-  cwd: string = process.cwd(),
 ): Set<string> | undefined {
-  // Fast path: check cache (stat both project and global settings.json files)
-  const patternsKey = JSON.stringify(patterns);
-  const [project, global] = settingsPaths(cwd);
-  const fileHash = `${hashOf(project)};${hashOf(global)}`;
-
-  const cached = resolveCache.get(cwd);
-  if (cached && cached.fileHash === fileHash && cached.patternsKey === patternsKey) {
-    return cached.allowed;
+  if (!patterns || patterns.length === 0) return undefined;
+  const available = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
+  const availableKeys = new Set<string>();
+  for (let i = 0; i < available.length; i++) {
+    availableKeys.add(modelKey(available[i]));
   }
-
-  // Cache miss — resolve
-  let result: Set<string> | undefined;
-  if (patterns && patterns.length > 0) {
-    const available = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
-    const availableKeys = new Set<string>();
-    for (let i = 0; i < available.length; i++) {
-      availableKeys.add(modelKey(available[i]));
+  const allowed = new Set<string>();
+  for (let i = 0; i < patterns.length; i++) {
+    const trimmed = patterns[i].trim();
+    if (!trimmed) continue;
+    if (trimmed.indexOf("/") === -1) continue;
+    const key = trimmed.toLowerCase();
+    if (availableKeys.has(key)) {
+      allowed.add(key);
     }
-    const allowed = new Set<string>();
-    for (let i = 0; i < patterns.length; i++) {
-      const trimmed = patterns[i].trim();
-      if (!trimmed) continue;
-      if (trimmed.indexOf("/") === -1) continue;
-      const key = trimmed.toLowerCase();
-      if (availableKeys.has(key)) {
-        allowed.add(key);
-      }
-    }
-    result = allowed.size > 0 ? allowed : undefined;
   }
-
-  resolveCache.set(cwd, { fileHash, patternsKey, allowed: result });
-  if (resolveCache.size > MAX_RESOLVE_CACHE) {
-    const oldest = resolveCache.keys().next().value;
-    if (oldest !== undefined) resolveCache.delete(oldest);
-  }
-  return result;
+  return allowed.size > 0 ? allowed : undefined;
 }
 
 /**
