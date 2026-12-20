@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Scheduled jobs keep their timing and record failed starts.** An interval job's next run now counts from its last run (or creation) instead of from each pi start, `/reload` or `/resume`, so a `1d` job in a session reloaded more often than daily runs; a run that came due while pi was closed runs once at start. Cron schedules are held to the one-minute floor (a seconds field such as `*/5` is refused), and a cron that never fires (`0 0 0 30 2 *`) is refused. A run whose worktree cannot be created is recorded as an error with an `error` event even while another process holds the schedule store lock.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

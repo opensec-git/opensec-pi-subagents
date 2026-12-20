@@ -203,14 +203,19 @@ export class SubagentScheduler {
         // clamped to 1 ms, which turned "30d" into a fire every millisecond.
         // The floor also covers jobs stored before the minimum existed.
         const every = Math.min(Math.max(job.intervalMs, this.minIntervalMs), MAX_SCHEDULE_MS);
-        const arm = () => {
-          this.nextFire.set(job.id, Date.now() + every);
+        const arm = (delay: number) => {
+          this.nextFire.set(job.id, Date.now() + delay);
           this.intervals.set(job.id, setLongTimeout(() => {
-            arm();
+            arm(every);
             void this.executeJob(job.id);
-          }, every));
+          }, delay));
         };
-        arm();
+        // Keep the cadence across scheduler starts (pi restart, /reload,
+        // /resume): the first fire is one interval after the last run, not
+        // after this start. A run that came due meanwhile fires once now. A
+        // date that is unreadable or ahead of the clock counts as now.
+        const since = Date.now() - new Date(job.lastRun ?? job.createdAt).getTime();
+        arm(since >= 0 ? Math.max(every - since, 0) : every);
       } else if (job.scheduleType === "once") {
         const target = new Date(job.schedule).getTime();
         const delay = target - Date.now();
@@ -231,7 +236,10 @@ export class SubagentScheduler {
         // `catch: true` as a backstop: executeJob never rejects, but croner
         // runs the callback in an async trigger that would otherwise turn a
         // throw into an unhandled rejection — which ends pi.
-        const cron = new Cron(job.schedule, { catch: true }, () => { void this.executeJob(job.id); });
+        // `interval` holds jobs stored before cron had a floor to it.
+        const cron = new Cron(job.schedule, { catch: true, interval: this.minIntervalMs / 1000 }, () => {
+          void this.executeJob(job.id);
+        });
         this.jobs.set(job.id, cron);
       }
     } catch (err) {
@@ -326,6 +334,7 @@ export class SubagentScheduler {
     }
 
     let agentId: string;
+    let started: Promise<void>;
     try {
       // Re-resolve at fire time against the registry as it stands. This does not
       // reload from disk (the scheduler has no reason to rebuild process-global
@@ -360,6 +369,9 @@ export class SubagentScheduler {
           isolation: job.isolation,
         },
       });
+      // Same tick as the spawn: a failed startup removes its entry and the
+      // record, so taken any later it would find nothing to wait on.
+      started = manager.awaitStartup(agentId);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       // Ordered after `marked` by the store.
@@ -385,18 +397,20 @@ export class SubagentScheduler {
     // AgentManager's promise resolves either way (its .catch returns ""), so we
     // can't infer success/failure from the promise — read record.status instead.
     // Terminal states: completed/steered = success; error/aborted/stopped = error.
-    // awaitStartup first: with isolation: "worktree" the run promise only exists
-    // once the repo copy is made, and a failed copy rejects here. Detached, so a
-    // long run does not hold this fire; its own failure becomes an event.
+    // Startup first: with isolation: "worktree" the run promise only exists
+    // once the repo copy is made, and a failed copy rejects `started`. Detached,
+    // so a long run does not hold this fire; its own failure becomes an event.
     void (async () => {
       let failed = true;
       try {
         await marked.catch(() => {});
-        await manager.awaitStartup(agentId);
+        await started;
         await manager.getRecord(agentId)?.promise;
         const r = manager.getRecord(agentId);
-        failed = r?.status === "error" || r?.status === "aborted" || r?.status === "stopped";
-      } catch { /* a failed startup is a failed run */ }
+        failed = !r || r.status === "error" || r.status === "aborted" || r.status === "stopped";
+      } catch (err) {
+        this.emit({ type: "error", jobId: id, error: err instanceof Error ? err.message : String(err) });
+      }
       try {
         await finalize(failed ? "error" : "success");
       } catch (err) {
@@ -451,7 +465,10 @@ export class SubagentScheduler {
     }
     // Cron — 6-field
     const cronCheck = SubagentScheduler.validateCronExpression(trimmed);
-    if (cronCheck.valid) return { type: "cron", normalized: trimmed };
+    if (cronCheck.valid) {
+      SubagentScheduler.assertCronCadence(trimmed);
+      return { type: "cron", normalized: trimmed };
+    }
     throw new Error(
       `Invalid schedule "${s}". Use 6-field cron (e.g. "0 0 9 * * 1" — 9am every Monday), interval ("5m"/"1h"), or one-shot ("+10m" / ISO).`
     );
@@ -475,6 +492,23 @@ export class SubagentScheduler {
       return { valid: true };
     } catch (e) {
       return { valid: false, error: e instanceof Error ? e.message : "Invalid cron expression" };
+    }
+  }
+
+  /** Throws if a valid cron expression never fires, or fires more than once a minute. */
+  private static assertCronCadence(expr: string): void {
+    const cron = new Cron(expr);
+    const first = cron.nextRun();
+    if (!first) throw new Error(`Cron "${expr}" never fires: no date matches it.`);
+    // Fields match independently, so a seconds field with more than one value
+    // fires more than once in every matching minute, and one with a single
+    // value never does. List the fires of the first matching minute.
+    const minuteStart = Math.floor(first.getTime() / 60_000) * 60_000;
+    const [a, b] = cron.nextRuns(2, new Date(minuteStart - 1));
+    if (a && b && b.getTime() - a.getTime() < MIN_INTERVAL_MS) {
+      throw new Error(
+        `Cron "${expr}" fires more than once a minute: jobs can repeat at most once a minute. Give the seconds field one value (e.g. "0 */5 * * * *" — every 5 minutes).`,
+      );
     }
   }
 
