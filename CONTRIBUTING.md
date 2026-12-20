@@ -66,6 +66,29 @@ Other guidelines:
 - Do not edit `CHANGELOG.md`. Changelog entries are added by the maintainer.
 - Update the README when you add or change user-facing behavior.
 
+## The Bun build and releases
+
+Pi-Bolt runs the extension from a Bun bundle, `dist-bun/`, built by `scripts/build.ts`. It needs
+[Bun](https://bun.sh):
+
+```bash
+npm run build:bun   # build dist-bun/
+npm run test:bun    # load dist-bun/index.js under Bun and check that it exports the extension factory
+```
+
+The `bun-bundle` CI job runs both, then `npm run pack:bun`. `dist-bun/` and `publish/` are not committed.
+
+The npm package `opensec-pi-subagents` is published from `publish/`:
+
+```bash
+npm run pack:bun          # build the bundle into publish/, load it, copy the docs, write publish/package.json
+cd publish && npm publish
+```
+
+`publish/package.json` is derived from the repo's: the unscoped name, the repo's version, `./dist-bun/index.js` as the
+Pi entry point, and no dependencies or scripts. `npm publish` in `publish/` therefore runs no checks: run the full
+suite first. `npm run pack:bun` never publishes; the maintainer runs `npm publish`.
+
 ## Questions?
 
 Open an [issue](https://github.com/opensec-git/opensec-pi-subagents/issues) — questions and

@@ -20,12 +20,13 @@
  * compiled to reads of that global (see `hostModules` below).
  */
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { BunPlugin } from "bun";
 
 // ROOT: the package to build (default: this script's parent directory).
 const root = process.env.ROOT ? `${process.env.ROOT.replace(/\/$/, "")}/` : new URL("../", import.meta.url).pathname;
-// OUTDIR lets the bundle test build somewhere disposable.
-const outdir = process.env.OUTDIR ? `${process.env.OUTDIR.replace(/\/$/, "")}/` : `${root}dist-bun/`;
+// OUTDIR: where to write the bundle (default: dist-bun/). pack-bun.ts builds into publish/dist-bun/.
+const outdir = process.env.OUTDIR ? `${resolve(process.env.OUTDIR)}/` : `${root}dist-bun/`;
 const { name, version } = JSON.parse(readFileSync(`${root}package.json`, "utf8"));
 // The unscoped name: what the published 0.20.x Bun builds use in the key and messages.
 const pkgName = name.replace(/^@[^/]+\//, "");

@@ -146,8 +146,13 @@ Before a release:
   ```
   `PI_E2E_LIVE=1` swaps the scripted faux suite for the live one (the faux suite is `skipIf(LIVE)`).
   (`prepublishOnly` runs lint + typecheck + test + build; the live e2e is the smoke test to run by hand before publishing.)
+- After the version bump, assemble the folder npm publishes from:
+  ```bash
+  npm run pack:bun                 # publish/: the Bun bundle (loaded once under Bun), docs, and the published package.json
+  ```
+  The npm package is `opensec-pi-subagents`, the Bun build. `publish/package.json` takes the repo's version and has no scripts, so `npm publish` in `publish/` runs no checks; the steps above are the checks.
 
-**Never publish.** The user runs `npm version` / `npm publish` and any tagging manually. Do not run those commands unless the user explicitly asks.
+**Never publish.** The user runs `npm version`, `npm publish` (in `publish/`) and any tagging manually. Do not run those commands unless the user explicitly asks.
 
 ## User Override
 

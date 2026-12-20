@@ -44,6 +44,9 @@
   },
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "build:bun": "bun scripts/build.ts",
+    "test:bun": "bun scripts/check-bundle.ts",
+    "pack:bun": "bun scripts/pack-bun.ts",
     "prepublishOnly": "npm run lint && npm run typecheck && npm run test && npm run build",
     "test": "vitest run",
     "test:watch": "vitest",

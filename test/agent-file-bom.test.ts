@@ -39,7 +39,8 @@ describe("BOM-prefixed agent files", () => {
     originalHome = process.env.HOME;
     originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.HOME = tmpDir;
-    delete process.env.PI_CODING_AGENT_DIR;
+    // Bun's os.homedir() ignores a runtime HOME change, so point the agent dir at the sandbox too.
+    process.env.PI_CODING_AGENT_DIR = join(tmpDir, ".pi", "agent");
   });
 
   afterEach(() => {
