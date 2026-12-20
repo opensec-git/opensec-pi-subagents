@@ -8,27 +8,25 @@
 
 <p align="center">
   <img alt="Pi extension" src="https://img.shields.io/badge/Pi-extension-2A78D6?style=flat-square">
-  <img alt="Node build: latest" src="https://img.shields.io/badge/node-latest-4C96EA?style=flat-square&logo=nodedotjs&logoColor=white">
-  <img alt="Bun build: @bun" src="https://img.shields.io/badge/bun-%40bun-F7C04A?style=flat-square&logo=bun&logoColor=black">
+  <img alt="npm: opensec-pi-subagents (Bun build)" src="https://img.shields.io/npm/v/opensec-pi-subagents?style=flat-square&logo=bun&logoColor=black&label=opensec-pi-subagents&color=F7C04A">
   <img alt="License: proprietary" src="https://img.shields.io/badge/license-proprietary-555?style=flat-square">
 </p>
 
 ## Install
 
-| Runtime | Command |
-|---|---|
-| **Pi on Node** (`latest`) | `pi install npm:@kushalkhemka/opensec-pi-subagents` |
-| **pi-bolt** (`bun`) | `pi-bolt install npm:@kushalkhemka/opensec-pi-subagents@bun` |
+| Runtime | Package | Command |
+|---|---|---|
+| **pi-bolt** (Bun) | [`opensec-pi-subagents`](https://www.npmjs.com/package/opensec-pi-subagents) | `pi-bolt install npm:opensec-pi-subagents` |
 
-> Pick the one that matches the Pi you run: `pi-bolt` → `@bun`; Pi on Node → the plain name.
-> The builds are maintained per runtime and can differ in details (the Bun README lists what differs). These are private packages: log in to npm with an account that can read
-> `@kushalkhemka` first (`npm login`), or put a read token in `~/.npmrc`.
+> The npm package is the Bun build (`dist-bun/`, Bun 1.3.0 or newer), made for pi-bolt; it is public, so no npm login
+> is needed. No Node build of this version is published: `@kushalkhemka/opensec-pi-subagents` (private) carries Node
+> builds up to 0.20.13 only.
 >
-> pi-bolt and Node Pi share `~/.pi/agent`, so installing the `@bun` build with either command replaces the Node
-> build for both. To run both side by side, give one of them its own agent dir with `PI_CODING_AGENT_DIR`.
+> pi-bolt and Node Pi share `~/.pi/agent`, so a package installed with either replaces the other's for both. To run
+> both side by side, give one of them its own agent dir with `PI_CODING_AGENT_DIR`.
 
-Restart Pi or run `/reload` after installing. Update with `pi update --extensions` (pi-bolt: `pi-bolt update --extensions`); remove with
-`pi remove npm:@kushalkhemka/opensec-pi-subagents` (pi-bolt: `pi-bolt remove npm:@kushalkhemka/opensec-pi-subagents`).
+Restart pi-bolt or run `/reload` after installing. Update with `pi-bolt update --extensions`; remove with
+`pi-bolt remove npm:opensec-pi-subagents`.
 
 ### Requirements
 
