@@ -103,7 +103,7 @@ Four things the table cannot show:
 
 `subagents:rpc:stop` aborts the agent, then replies only once its run and the runs of every agent it owns, directly or transitively, have settled (`AgentManager.waitForSettled`). Without the wait, a caller that started replacement work on the reply could have a write from the stopped work land on top of it: `abort()` marks the record `stopped` at once, but a tool call that does not stop on the signal, such as a file write in progress or a shell command, keeps running until it returns.
 
-The wait is bounded by `STOP_SETTLE_TIMEOUT_MS` (5 s, `src/cross-extension-rpc.ts`), below the 10 s pi-tasks gives the stop reply. `settled: false` means the bound passed first and something may still be running. Anything the tree spawns while it unwinds is waited for too. `subagents:failed` for the stopped agent fires when its own run settles, so it can precede the stop reply. A caller that does not need the guarantee need not await the reply.
+The wait is bounded by `STOP_SETTLE_TIMEOUT_MS` (5 s, `src/cross-extension-rpc.ts`), below the 10 s pi-tasks gives the stop reply. `settled: false` means the bound passed first and something may still be running. Anything the tree spawns while it unwinds is waited for too, and so is a run that was abandoned after a stop but whose tool is still going. `subagents:failed` for the stopped agent fires when its own run settles, so it can precede the stop reply. A caller that does not need the guarantee need not await the reply.
 
 ## Ownership
 

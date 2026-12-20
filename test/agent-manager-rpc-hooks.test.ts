@@ -124,6 +124,41 @@ describe("AgentManager — waitForSettled", () => {
     openGate();
   });
 
+  // An abandoned run is settled for the manager, but the tool that ignored the
+  // abort is still going: it can still write, so the tree is not settled.
+  it("waits for a descendant whose run was abandoned while its tool still runs", async () => {
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    const writes: string[] = [];
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, prompt, opts: any) => {
+      if (prompt === "child") {
+        await gate;
+        writes.push("OLD");
+      } else {
+        await new Promise<void>((resolve) => opts.signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      return { responseText: "", session: mockSession(), aborted: true, steered: false };
+    });
+    manager = new AgentManager();
+    manager.setStopGraceMs(10);
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", { description: "parent", isBackground: true });
+    const childId = manager.spawn(mockPi, mockCtx, "general-purpose", "child", {
+      description: "child", isBackground: true, parentAgentId: parentId, depth: 2,
+    });
+
+    // The child is stopped on its own and abandoned after the grace period.
+    manager.abort(childId);
+    await manager.getRecord(childId)!.promise;
+    expect(writes).toEqual([]);
+
+    manager.abort(parentId);
+    expect(await manager.waitForSettled(parentId, 50)).toBe(false);
+
+    openGate();
+    expect(await manager.waitForSettled(parentId, 1_000)).toBe(true);
+    expect(writes).toEqual(["OLD"]);
+  });
+
   it("does not wait for agents outside the stopped agent's tree", async () => {
     vi.mocked(runAgent).mockImplementation(async (_ctx, _type, prompt, opts: any) => {
       if (prompt === "other") await new Promise(() => {});

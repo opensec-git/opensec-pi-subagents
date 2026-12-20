@@ -823,6 +823,12 @@ export class AgentManager {
   private runningForeground = 0;
   /** Runs that have not settled yet, by agent id — including stopped ones still winding down. */
   private runs = new Map<string, LiveRun>();
+  /**
+   * The runs of a record that have not ended, abandoned ones included:
+   * `record.promise` resolves at abandonment, while the run itself (a tool that
+   * ignored the abort) can go on. What `waitForSettled` awaits.
+   */
+  private executions = new WeakMap<AgentRecord, Set<Promise<unknown>>>();
   private stopGraceMs = DEFAULT_STOP_GRACE_MS;
   /** Records whose finished session was released (shut down and disposed). */
   private released = new WeakSet<AgentRecord>();
@@ -1844,6 +1850,7 @@ export class AgentManager {
 
     // Every waiter (spawnAndWait, waitForAll, result tools, resume) joins the
     // run — or its abandonment, whichever comes first.
+    this.trackExecution(record, promise);
     record.promise = Promise.race([promise, run.whenAbandoned.then(() => record.result ?? "")]);
 
     // Notify caller that spawn is complete (record is in the map, promise is set).
@@ -2221,6 +2228,7 @@ export class AgentManager {
       this.abortOwnedChildren(id);
       await this.finishResumedWorktree(record);
     };
+    this.trackExecution(record, promise);
     record.promise = Promise.race([promise, run.whenAbandoned.then(() => record.result ?? "")]);
     await this.waitInline(record, record.promise);
     return record;
@@ -2475,6 +2483,7 @@ export class AgentManager {
         return "";
       });
 
+    this.trackExecution(record, promise);
     record.promise = Promise.race([promise, run.whenAbandoned.then(() => record.result ?? "")]);
   }
 
@@ -2847,7 +2856,8 @@ export class AgentManager {
    * Resolve once `id`'s run and the runs of every agent it owns, directly or
    * transitively, have settled: true then, or false if `timeoutMs` passes
    * first. Reads promises, not status: `abort()` marks a record "stopped" at
-   * once, while a tool call that ignores the signal can still be running.
+   * once, while a tool call that ignores the signal can still be running, even
+   * after its run was abandoned (see `executions`).
    *
    * Loops to a fixed point, as `waitForAll` does: a parent stops its children
    * only when it settles, and a descendant can be spawned while the tree unwinds.
@@ -2864,6 +2874,7 @@ export class AgentManager {
           const startup = this.startups.get(record.id);
           if (startup) pending.add(startup);
           if (record.promise) pending.add(record.promise);
+          for (const execution of this.executions.get(record) ?? []) pending.add(execution);
         }
         if ([...pending].every(p => seen.has(p))) return true;
         seen = pending;
@@ -2875,6 +2886,18 @@ export class AgentManager {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** Track a run's own promise until it ends; see `executions`. */
+  private trackExecution(record: AgentRecord, promise: Promise<unknown>): void {
+    let set = this.executions.get(record);
+    if (!set) {
+      set = new Set();
+      this.executions.set(record, set);
+    }
+    set.add(promise);
+    const end = () => { set.delete(promise); };
+    promise.then(end, end);
   }
 
   /** Whether `record` is `rootId` itself or one of the agents it owns. */
