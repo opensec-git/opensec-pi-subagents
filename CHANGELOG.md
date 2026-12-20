@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The Bun build is scripted and checked in CI.** `npm run build:bun` builds `dist-bun/`, `npm run test:bun` loads it
+  under Bun, and `npm run pack:bun` writes `publish/`, the folder `opensec-pi-subagents` is published from, with a
+  `package.json` derived from the repo's. A CI job runs all three. The tests that sandbox `HOME` for agent discovery now
+  also set `PI_CODING_AGENT_DIR`, since Bun's `os.homedir()` does not follow a runtime `HOME` change.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed
