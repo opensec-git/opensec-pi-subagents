@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A pinned model runs only that model.** A registered model id, such as `opencode-go/glm-5.3` with that provider out
+  of auth, used to resolve to a lookalike (`ollama-cloud/glm-5.3-flash:cloud`) or another provider's older model, and
+  the run reported no fallback. It now resolves only to the same model, from any provider, or is not found and the
+  agent runs on the parent's model with the fallback note. A `model: provider/id:<level>` suffix now sets the thinking
+  level, and a short name whose matches tie resolves to the highest version (`haiku` to `claude-haiku-5-5`).
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

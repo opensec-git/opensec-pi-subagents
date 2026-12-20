@@ -447,6 +447,31 @@ Think hard.`);
     expect(result.get("deepthink")!.thinking).toBe("max");
   });
 
+  it("reads a model's :<level> suffix as its thinking level", () => {
+    writeAgent("suffixed", `---
+model: "anthropic/claude-sonnet-4-6:high"
+---
+
+Suffixed.`);
+    writeAgent("both", `---
+model: anthropic/claude-sonnet-4-6:high
+thinking: low
+---
+
+Both.`);
+    writeAgent("tagged", `---
+model: ollama-cloud/glm-5.3-flash:cloud
+---
+
+Tagged.`);
+
+    const result = loadCustomAgents(tmpDir);
+    expect(result.get("suffixed")).toMatchObject({ model: "anthropic/claude-sonnet-4-6", thinking: "high" });
+    // An explicit thinking: wins over the suffix.
+    expect(result.get("both")).toMatchObject({ model: "anthropic/claude-sonnet-4-6", thinking: "low" });
+    expect(result.get("tagged")).toMatchObject({ model: "ollama-cloud/glm-5.3-flash:cloud", thinking: undefined });
+  });
+
   it("accepts max_turns: 0 as unlimited", () => {
     writeAgent("unlimited", `---
 max_turns: 0
