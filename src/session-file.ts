@@ -74,9 +74,9 @@ export function sessionFileProblem(path: string): string | undefined {
 
 /** What an agent's saved session says about how its last run ended. */
 export interface SavedResult {
-  /** Text of the last assistant message that has any; "" when none does. */
+  /** Text of the last run's last assistant message that has any; "" when none does. */
   text: string;
-  /** The provider error the final assistant message stopped on, if it did. */
+  /** The provider error the last run's final assistant message stopped on, if it did. */
   error?: string;
   /** `provider/id` the session last ran on, when it records one. */
   model?: string;
@@ -114,6 +114,8 @@ function tryReadSavedResultFromTail(path: string, size: number): SavedResult | s
     const result: SavedResult = { text: "" };
     let foundText = false;
     let sawFinalAssistant = false;
+    // The last run starts at the last user prompt: nothing before it is its answer.
+    let pastLastPrompt = false;
     let expectedParentId: string | null | undefined;
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i].trim();
@@ -148,15 +150,16 @@ function tryReadSavedResultFromTail(path: string, size: number): SavedResult | s
           provider?: string;
           model?: string;
         } | undefined;
+        if (message?.role === "user") pastLastPrompt = true;
         if (message?.role === "assistant") {
           if (!result.model && typeof message.provider === "string" && typeof message.model === "string") {
             result.model = `${message.provider}/${message.model}`;
           }
-          if (!sawFinalAssistant && message.stopReason === "error") {
+          if (!sawFinalAssistant && !pastLastPrompt && message.stopReason === "error") {
             result.error = message.errorMessage?.trim() || "provider error with no output";
           }
           sawFinalAssistant = true;
-          if (!foundText) {
+          if (!foundText && !pastLastPrompt) {
             const text = extractText(message.content as never).trim();
             if (text) {
               result.text = text;
@@ -165,7 +168,7 @@ function tryReadSavedResultFromTail(path: string, size: number): SavedResult | s
           }
         }
       }
-      if (foundText && result.model && result.thinking) {
+      if ((foundText || pastLastPrompt) && result.model && result.thinking) {
         return result;
       }
     }
@@ -200,6 +203,8 @@ export function readSavedResult(path: string): SavedResult | string {
     let final = true;
     for (let i = context.messages.length - 1; i >= 0; i--) {
       const message = context.messages[i];
+      // The last run starts at the last user prompt: nothing before it is its answer.
+      if (message.role === "user") break;
       if (message.role !== "assistant") continue;
       if (final && message.stopReason === "error") result.error = message.errorMessage?.trim() || "provider error with no output";
       final = false;

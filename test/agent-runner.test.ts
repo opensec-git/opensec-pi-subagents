@@ -587,6 +587,124 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
     expect(result.text).toBe("new partial"); // this resume's progress, not the prior answer
   });
 
+  // An extension inside the child called ctx.abort(): pi ends the run on an
+  // "aborted" turn that no parent stop or turn limit caused (upstream #494).
+  it("flags a final turn aborted from inside the child, with its reason", async () => {
+    const session = sessionEnding({
+      role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard: model mismatch",
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("guard: model mismatch");
+  });
+
+  it("flags an aborted final turn that carries no reason", async () => {
+    const session = sessionEnding({ role: "assistant", content: [], stopReason: "aborted" });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("run was aborted");
+  });
+
+  it("flags an aborted final turn that left partial text, and keeps the text", async () => {
+    const session = sessionEnding({
+      role: "assistant", content: [{ type: "text", text: "half an ans" }], stopReason: "aborted", errorMessage: "aborted",
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("aborted");
+    expect(result.responseText).toBe("half an ans");
+  });
+
+  // Upstream #355: the child dies right after issuing a tool call. pi only
+  // leaves a tool call without a result when the turn stopped on "aborted"
+  // or "error", so the final assistant message is the unanswered call.
+  it("flags a run whose final turn is a tool call cut off before its result (#355)", async () => {
+    const session = sessionEnding(
+      { role: "assistant", content: [{ type: "text", text: "reading files" }, { type: "toolCall", id: "t1", name: "bash", arguments: {} }], stopReason: "toolUse" },
+      { role: "toolResult", content: [] },
+      { role: "assistant", content: [{ type: "toolCall", id: "t2", name: "bash", arguments: {} }], stopReason: "aborted" },
+    );
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("run was aborted");
+  });
+
+  it("resumeAgent flags an aborted resumed turn, not the prior clean one", async () => {
+    const { session } = createSession("");
+    session.messages.push(
+      { role: "assistant", content: [{ type: "text", text: "PREVIOUS ANSWER" }], stopReason: "stop" },
+    );
+    session.prompt = vi.fn(async () => {
+      session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
+    }) as any;
+
+    const result = await resumeAgent(session as any, "go");
+
+    expect(result.failure).toBe("guard");
+    expect(result.text).toBe("");
+  });
+
+  // Compaction rewrites `session.messages` mid-run, and can leave it shorter
+  // than it was when the prompt went in. The run's own turns are known from
+  // its message_end events, not from an index into that array.
+  it("resume whose final turn fails after compaction shrank the history is still a failure", async () => {
+    const { session, listeners } = createSession("");
+    for (let i = 0; i < 6; i++) {
+      session.messages.push(
+        { role: "user", content: `question ${i}` },
+        { role: "assistant", content: [{ type: "text", text: `OLD ANSWER ${i}` }], stopReason: "stop" },
+      );
+    }
+    session.prompt = vi.fn(async () => {
+      const overflow = { role: "assistant", content: [], stopReason: "error", errorMessage: "maximum context length exceeded" };
+      for (const l of listeners) l({ type: "message_end", message: overflow });
+      // pi compacts on overflow: the history is replaced by a summary plus the
+      // kept tail, then the retry fails too.
+      session.messages.splice(0, session.messages.length,
+        { role: "compactionSummary", summary: "earlier work" },
+        { role: "user", content: "question 5" },
+        { role: "assistant", content: [{ type: "text", text: "OLD ANSWER 5" }], stopReason: "stop" },
+      );
+      const retry = { role: "assistant", content: [], stopReason: "error", errorMessage: "retry failed" };
+      session.messages.push(retry);
+      for (const l of listeners) l({ type: "message_end", message: retry });
+    }) as any;
+
+    const result = await resumeAgent(session as any, "follow-up");
+
+    expect(result.failure).toBe("retry failed");
+    expect(result.text).toBe(""); // not "OLD ANSWER 5" from before this run
+  });
+
+  it("keeps this run's text from before a compaction that shrank the history", async () => {
+    const { session, listeners } = createSession("");
+    for (let i = 0; i < 6; i++) {
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: `OLD ${i}` }], stopReason: "stop" });
+    }
+    session.prompt = vi.fn(async () => {
+      const progress = { role: "assistant", content: [{ type: "text", text: "new partial" }], stopReason: "toolUse" };
+      session.messages.push(progress);
+      for (const l of listeners) l({ type: "message_end", message: progress });
+      session.messages.splice(0, session.messages.length, { role: "compactionSummary", summary: "s" });
+      const final = { role: "assistant", content: [], stopReason: "error", errorMessage: "overloaded" };
+      session.messages.push(final);
+      for (const l of listeners) l({ type: "message_end", message: final });
+    }) as any;
+
+    const result = await resumeAgent(session as any, "go");
+
+    expect(result.failure).toBe("overloaded");
+    expect(result.text).toBe("new partial");
+  });
+
   it("collector: a toolResult/user message_start no longer wipes collected assistant text", async () => {
     const { session, listeners } = createSession("");
     createAgentSession.mockResolvedValue({ session });
@@ -612,7 +730,7 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
 // is the source of truth for total tokens (survives compaction).
 describe("agent-runner usage callback wiring", () => {
   function emitMessageEnd(listeners: Array<(e: any) => void>, usage: any) {
-    const event = { type: "message_end", message: { role: "assistant", usage } };
+    const event = { type: "message_end", message: { role: "assistant", content: [], usage } };
     for (const l of listeners) l(event);
   }
 
@@ -1462,6 +1580,25 @@ describe("agent-runner master tool allowlist", () => {
       // Re-prompting something the user just stopped would be the opposite of
       // what they asked for.
       expect(session.prompt).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not ask again after the child's own extension aborted the run", async () => {
+      vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: true }));
+      vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ extensions: true }));
+      vi.mocked(getToolNamesForType).mockReturnValueOnce(BUILTINS_7);
+      withExtensions({ "/ext/ok.ts": ["ok_ext"] });
+      const { session } = createSession("");
+      createAgentSession.mockResolvedValue({ session });
+      session.prompt.mockImplementation(async () => {
+        session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
+      });
+
+      const result = await runAgent(ctx, "Explore", "go", { pi, structuredOutput: STRUCTURED });
+
+      // The retry would override the abort the child's extension asked for.
+      expect(session.prompt).toHaveBeenCalledTimes(1);
+      expect(result.structuredRetried).toBeUndefined();
+      expect(result.failure).toBe("guard");
     });
 
     it("a partial denial does not take down the whole nested set", async () => {

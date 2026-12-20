@@ -6,6 +6,7 @@
  * says enough afterwards to tell "never answered" from "answered wrongly".
  */
 
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import {
   createStructuredCapture,
@@ -104,6 +105,24 @@ describe("the StructuredOutput tool", () => {
   it("leaves an unparseable string alone for validation to reject", async () => {
     const { tool } = build();
     expect(tool.prepareArguments?.("not json at all")).toBe("not json at all");
+  });
+
+  it("records a payload pi rejects before execute as a schema mismatch, not as no call", () => {
+    // pi prepares the arguments, then validates them against the same schema
+    // and answers a mismatch itself: `execute` never runs. Same order as
+    // pi-agent-core's prepareToolCall.
+    const { tool, capture } = build();
+    const prepared = tool.prepareArguments?.({ line: 0 });
+    expect(() =>
+      validateToolArguments(tool as never, { type: "toolCall", id: "tc-1", name: tool.name, arguments: prepared as never }),
+    ).toThrow();
+
+    expect(capture.called).toBe(true);
+    expect(capture.lastError).toContain("file");
+    expect(capture.json).toBeUndefined();
+    const prompt = structuredRetryPrompt(capture);
+    expect(prompt).toMatch(/did not match the required schema/);
+    expect(prompt).not.toMatch(/did not call/i);
   });
 });
 

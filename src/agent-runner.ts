@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import type { Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, LoadExtensionsResult, ResourceLoader } from "@earendil-works/pi-coding-agent";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import {
@@ -998,31 +998,37 @@ function getLastAssistantText(session: AgentSession, startIndex = 0): string {
   return "";
 }
 
+/** The last assistant message at or after `startIndex`: how this invocation's final turn ended. */
+function finalAssistant(session: AgentSession, startIndex: number): AssistantMessage | undefined {
+  for (let i = session.messages.length - 1; i >= startIndex; i--) {
+    const msg = session.messages[i];
+    if (msg.role === "assistant") return msg;
+  }
+  return undefined;
+}
+
 /**
  * Error message of THIS invocation's final assistant message, when that turn
- * failed. Two failure shapes, both keyed off how the final turn STOPPED:
+ * failed. Three failure shapes, all keyed off how the final turn STOPPED:
  *   - stopReason "error": a provider failure pi resolved instead of rejecting
  *     (any text; partial output is surfaced separately).
+ *   - stopReason "aborted": the run was cut short, e.g. an extension inside the
+ *     child called `ctx.abort()`. This also covers a child that died right
+ *     after a tool call: pi leaves a call without a result only on an aborted
+ *     or failed turn. Aborts this extension causes still settle as "stopped"
+ *     (parent/user stop) or "aborted" (turn limit): the manager ranks both
+ *     above a failure.
  *   - stopReason "length" with NO text: a silent max-token death — the run hit
  *     the output-token ceiling before writing anything, which would otherwise
  *     land as a "completed" run with an empty result (the #144 symptom).
  * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
  * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
- * "aborted" is handled by the manager's abort flag / "stopped" guard, not here.
- * Bounded by `startIndex` (like the text fallback) so a resume that produced no
- * assistant message of its own never inherits a PRIOR turn's stop reason.
  */
-function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
-  for (let i = session.messages.length - 1; i >= startIndex; i--) {
-    const msg = session.messages[i];
-    if (msg.role !== "assistant") continue;
-    if (msg.stopReason === "error") {
-      return (msg as { errorMessage?: string }).errorMessage?.trim() || "provider error with no output";
-    }
-    if (msg.stopReason === "length" && !extractText(msg.content).trim()) {
-      return "run hit the output token limit before producing any text";
-    }
-    return undefined;
+function finalTurnError(msg: AssistantMessage | undefined): string | undefined {
+  if (msg?.stopReason === "error") return msg.errorMessage?.trim() || "provider error with no output";
+  if (msg?.stopReason === "aborted") return msg.errorMessage?.trim() || "run was aborted";
+  if (msg?.stopReason === "length" && !extractText(msg.content).trim()) {
+    return "run hit the output token limit before producing any text";
   }
   return undefined;
 }
@@ -1868,6 +1874,11 @@ export async function driveSession(session: AgentSession, prompt: string, option
   let aborted = false;
 
   let collectedText = "";
+  // This run's turns as they finish. Compaction can shrink `session.messages`
+  // below the count taken before the prompt, so an index into it cannot say
+  // which messages are this run's; the events can.
+  let lastAssistant: AssistantMessage | undefined;
+  let lastAssistantText = "";
   const onTextDelta = options.onTextDelta;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
     switch (event.type) {
@@ -1906,6 +1917,8 @@ export async function driveSession(session: AgentSession, prompt: string, option
         break;
       case "message_end":
         if (event.message.role === "assistant") {
+          lastAssistant = event.message;
+          lastAssistantText = extractText(event.message.content).trim() || lastAssistantText;
           const u = (event.message as any).usage;
           if (u) options.onAssistantUsage?.({
             input: u.input ?? 0,
@@ -1926,10 +1939,12 @@ export async function driveSession(session: AgentSession, prompt: string, option
 
   const cleanupAbort = forwardAbortSignal(session, options.signal);
 
-  // Boundary for the history fallback: only assistant text produced from here
-  // on counts as this run's output. A resumed session already holds prior
-  // turns, and a failed resume must not surface the previous answer (#144).
+  // Boundary for the history fallback, used only when no assistant event
+  // arrived: only assistant messages from here on are this run's. A resumed
+  // session already holds prior turns, and a failed resume must not surface
+  // the previous answer (#144).
   const startLen = session.messages.length;
+  const final = () => lastAssistant ?? finalAssistant(session, startLen);
   // One prompt, raced against the watchdog's escalation. False when the run is
   // stuck in a tool that ignored the abort: the prompt is left behind (its
   // eventual settle is swallowed) and the run ends here as aborted.
@@ -1957,7 +1972,9 @@ export async function driveSession(session: AgentSession, prompt: string, option
       }
       live = await send(hungToolPrompt(hung));
     }
-    if (live && !aborted && options.signal?.aborted !== true) {
+    // A run its own extension aborted (`ctx.abort()`) is not asked again: the
+    // follow-up would override the abort.
+    if (live && !aborted && options.signal?.aborted !== true && final()?.stopReason !== "aborted") {
       const followUp = options.followUp?.();
       if (followUp !== undefined) await send(followUp);
     }
@@ -1968,10 +1985,10 @@ export async function driveSession(session: AgentSession, prompt: string, option
   }
 
   return {
-    responseText: collectedText.trim() || getLastAssistantText(session, startLen),
+    responseText: collectedText.trim() || (lastAssistant ? lastAssistantText : getLastAssistantText(session, startLen)),
     aborted,
     steered: softLimitReached,
-    failure: finalTurnError(session, startLen),
+    failure: finalTurnError(final()),
   };
 }
 

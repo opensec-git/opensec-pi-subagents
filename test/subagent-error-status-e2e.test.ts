@@ -1,7 +1,9 @@
 /**
- * subagent-error-status-e2e.test.ts — regression for issue #144: a subagent
- * whose final assistant turn is a provider error must be reported as a
- * failure, not as "completed" with an empty (or stale) result.
+ * subagent-error-status-e2e.test.ts — a subagent whose final assistant turn
+ * failed must be reported as a failure, not as "completed" with an empty (or
+ * stale) result. Covers a provider error (#144), and a run cut short from
+ * inside the child: its own extension aborted it (upstream #494), or it died
+ * right after a tool call (upstream #355).
  *
  * Full-stack: real pi loader + real extension + real runAgent + real child
  * sessions on a faux model. Faux is the point, not a shortcut — the scenario is
@@ -130,5 +132,52 @@ describe("issue #144 — empty-error final turns must not be 'completed'", () =>
     const path = agentToolResult(run.parentSession).match(/Session file \(every turn of this agent\): (\S+)/)?.[1];
     expect(path).toBeDefined();
     expect(existsSync(path!)).toBe(true);
+  });
+});
+
+describe("a run cut short from inside the child must not be 'completed'", () => {
+  let run: PrintModeRun | undefined;
+  afterEach(async () => {
+    await run?.dispose();
+    run = undefined;
+  });
+
+  // Upstream #494: the child's own extension aborted the run (no parent stop, no turn limit).
+  it("a run aborted from inside the child is a failure naming the reason, not an empty success", async () => {
+    const GUARD = "guard: refusing to call an unpinned model";
+    run = await runPrintMode({
+      prompt: "Delegate.",
+      respond: routeBySession({
+        parentInitial: agentCall({ run_in_background: false, description: "guarded", prompt: "Do work." }),
+        parentFinal: "parent done",
+        subagent: () => fauxAssistantMessage([], { stopReason: "aborted", errorMessage: GUARD }),
+      }),
+      live: false,
+    });
+
+    const toolResult = agentToolResult(run.parentSession);
+    expect(agentToolResultIsError(run.parentSession)).toBe(true);
+    expect(toolResult).toContain(GUARD);
+    expect(toolResult).not.toContain("No output.");
+  });
+
+  // Upstream #355: the child dies right after a tool call, before its result.
+  it("a child that dies right after a tool call is a failure, and the earlier text is only partial output", async () => {
+    run = await runPrintMode({
+      prompt: "Delegate.",
+      respond: routeBySession({
+        parentInitial: agentCall({ run_in_background: false, description: "dies", prompt: "Do work." }),
+        parentFinal: "parent done",
+        subagent: (ctx) => ctx.messages.some((m) => m.role === "toolResult")
+          ? fauxAssistantMessage([fauxToolCall("bash", { command: "echo never-run" })], { stopReason: "aborted" })
+          : fauxAssistantMessage([fauxText("EARLIER-TURN-TEXT"), fauxToolCall("bash", { command: "echo hi" })]),
+      }),
+      live: false,
+    });
+
+    const toolResult = agentToolResult(run.parentSession);
+    expect(agentToolResultIsError(run.parentSession)).toBe(true);
+    expect(toolResult).toContain("Partial output before the failure:");
+    expect(toolResult.indexOf("Partial output before the failure:")).toBeLessThan(toolResult.indexOf("EARLIER-TURN-TEXT"));
   });
 });

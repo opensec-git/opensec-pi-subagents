@@ -2096,6 +2096,34 @@ describe("AgentManager — background resume", () => {
     expect(onComplete).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["background", { isBackground: true }],
+    ["foreground", undefined],
+  ] as const)("a %s resume drops the first run's structured payload", async (_mode, options) => {
+    // The workflow host prefers `structuredJson` over `result`, so a payload
+    // left from the first run would be returned as the resumed run's answer.
+    manager = new AgentManager();
+    vi.mocked(runAgent).mockResolvedValue({
+      responseText: "first prose",
+      session: mockSession(),
+      aborted: false,
+      steered: false,
+      structuredJson: '{"v":1}',
+      structuredRetried: true,
+    } as never);
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "task", { description: "task", isBackground: true });
+    await manager.getRecord(id)!.promise;
+    expect(manager.getRecord(id)!.structuredJson).toBe('{"v":1}');
+
+    vi.mocked(resumeAgent).mockResolvedValue({ text: "SECOND ANSWER" } as any);
+    const record = await manager.resume(id, "again", undefined, options);
+    await record!.promise;
+
+    expect(record!.result).toBe("SECOND ANSWER");
+    expect(record!.structuredJson).toBeUndefined();
+    expect(record!.structuredRetried).toBeUndefined();
+  });
+
   it("forwards activity/usage callbacks to the resumed run", async () => {
     manager = new AgentManager();
     const id = await spawnSettled(manager);
