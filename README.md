@@ -8,27 +8,25 @@
 
 <p align="center">
   <img alt="Pi extension" src="https://img.shields.io/badge/Pi-extension-2A78D6?style=flat-square">
-  <img alt="Node build: latest" src="https://img.shields.io/badge/node-latest-4C96EA?style=flat-square&logo=nodedotjs&logoColor=white">
-  <img alt="Bun build: @bun" src="https://img.shields.io/badge/bun-%40bun-F7C04A?style=flat-square&logo=bun&logoColor=black">
+  <img alt="npm: opensec-pi-subagents (Bun build)" src="https://img.shields.io/npm/v/opensec-pi-subagents?style=flat-square&logo=bun&logoColor=black&label=opensec-pi-subagents&color=F7C04A">
   <img alt="License: proprietary" src="https://img.shields.io/badge/license-proprietary-555?style=flat-square">
 </p>
 
 ## Install
 
-| Runtime | Command |
-|---|---|
-| **Pi on Node** (`latest`) | `pi install npm:@kushalkhemka/opensec-pi-subagents` |
-| **pi-bolt** (`bun`) | `pi-bolt install npm:@kushalkhemka/opensec-pi-subagents@bun` |
+| Runtime | Package | Command |
+|---|---|---|
+| **pi-bolt** (Bun) | [`opensec-pi-subagents`](https://www.npmjs.com/package/opensec-pi-subagents) | `pi-bolt install npm:opensec-pi-subagents` |
 
-> Pick the one that matches the Pi you run: `pi-bolt` → `@bun`; Pi on Node → the plain name.
-> The builds are maintained per runtime and can differ in details (the Bun README lists what differs). These are private packages: log in to npm with an account that can read
-> `@kushalkhemka` first (`npm login`), or put a read token in `~/.npmrc`.
+> The npm package is the Bun build (`dist-bun/`, Bun 1.3.0 or newer), made for pi-bolt; it is public, so no npm login
+> is needed. No Node build of this version is published: `@kushalkhemka/opensec-pi-subagents` (private) carries Node
+> builds up to 0.20.13 only.
 >
-> pi-bolt and Node Pi share `~/.pi/agent`, so installing the `@bun` build with either command replaces the Node
-> build for both. To run both side by side, give one of them its own agent dir with `PI_CODING_AGENT_DIR`.
+> pi-bolt and Node Pi share `~/.pi/agent`, so a package installed with either replaces the other's for both. To run
+> both side by side, give one of them its own agent dir with `PI_CODING_AGENT_DIR`.
 
-Restart Pi or run `/reload` after installing. Update with `pi update --extensions` (pi-bolt: `pi-bolt update --extensions`); remove with
-`pi remove npm:@kushalkhemka/opensec-pi-subagents` (pi-bolt: `pi-bolt remove npm:@kushalkhemka/opensec-pi-subagents`).
+Restart pi-bolt or run `/reload` after installing. Update with `pi-bolt update --extensions`; remove with
+`pi-bolt remove npm:opensec-pi-subagents`.
 
 ### Requirements
 
@@ -320,7 +318,10 @@ By default (`projectTrust: "pi"`) subagents and this extension follow Pi's proje
   example `shellCommandPrefix`), skills or prompts, exactly like the parent.
 - This extension uses the project's own files only in a project you trusted: agent files in `.pi/agents` and
   `.agents/agents` (and the paths their `extensions:` name), `.pi/subagents.json`, `.pi/agent-tool-description.md`, and
-  saved workflows in `.pi/workflows` and `.agents/workflows`. "You trusted" means you trusted the folder at Pi's prompt,
+  saved workflows in `.pi/workflows` and `.agents/workflows` looked up by name (`SubagentWorkflow({ name })`, or
+  `workflow(name)` inside a script). The gate covers that name lookup only: a script given as `scriptPath` (also a
+  path into `.pi/workflows`), an inline `script`, and `--subagents-workflow-file=<path>` run whatever the folder's
+  trust, since the caller names the code to run. "You trusted" means you trusted the folder at Pi's prompt,
   `/trust` recorded it, `defaultProjectTrust` is `"always"`, or Pi runs with `--approve`. Pi trusts a folder without
   asking when it holds nothing Pi gates, and these folders are not gated, so a cloned repo that ships only `.pi/agents`
   does not get its agents used until you run `/trust`. Otherwise a project agent named `general-purpose` would replace
@@ -333,21 +334,130 @@ By default (`projectTrust: "pi"`) subagents and this extension follow Pi's proje
 - The extension starts before Pi asks about trust. A folder you trust at the prompt gets its project agents and settings
   for that session, but the `Agent` tool's description, built at startup, lists them from the next session on.
 
-To trust every project instead, as before 0.20.1 and in 0.20.2 to 0.20.8, set `"projectTrust": "full"` in the global
+To trust every project instead, set `"projectTrust": "full"` in the global
 `~/.pi/agent/subagents.json`: a child session then loads the project's `.pi/extensions` and `.pi/settings.json`, and the
 extension uses the project's agents, skills, workflows and `subagents.json`, whatever Pi decided. A project's own
 `subagents.json` cannot set `projectTrust`.
 
+## Tool reference
+
+Parameter tables for the tools in [Tools](#tools). Parameters marked *conditional* are in the schema only when the
+named setting allows them; the schema is built at session start, so a change to that setting applies from the next
+session.
+
+### `Agent`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `prompt` | string | yes | The task for the agent. |
+| `description` | string | yes | Short (3-5 word) summary, shown in the UI. |
+| `subagent_type` | string | yes | Built-in or custom agent type. An unknown, disabled or case-ambiguous type falls back to `fallbackSubagent`. |
+| `name` | string | no | Memorable handle (`auth-audit`), addressable as `@name` and by `steer_subagent` / `get_subagent_result`. The type-derived handle (`explore`, `explore-2`) still works. |
+| `max_turns` | number | no | Turn limit (at least 1). Omitted: `defaultMaxTurns`, unlimited by default. |
+| `run_in_background` | boolean | no | Defaults to `true` (`backgroundByDefault`); `false` blocks and returns the result inline. |
+| `resume` | string | no | Id or handle of an earlier agent to continue (see [Resuming agents](#resuming-agents)). |
+| `isolated` | boolean | no | No extension or MCP tools, skills or nested agents. Not a sandbox. |
+| `inherit_context` | boolean | no | Fork the parent conversation into the agent. Default `false`. |
+| `model` | string | conditional (`allowModelOverride`) | `provider/modelId` or a short name such as `haiku`. |
+| `thinking` | string | conditional (`allowModelOverride`) | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. |
+| `isolation` | `"off"` \| `"worktree"` | conditional (`worktreeIsolation`) | `worktree` runs the agent in a temporary git worktree; `off` (the default) does not. |
+| `schedule` | string | conditional (`schedulingEnabled`) | Run later instead of now: 6-field cron (`0 0 9 * * 1`), interval (`5m`, at least `1m`) or one-shot (`+10m` or ISO time). Forces background; not with `inherit_context` or `resume`. Returns a job id. |
+
+### `get_subagent_result`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `agent_id` | string | yes | Agent id or handle. |
+| `wait` | boolean | no | Block until the agent finishes. Default `false`. |
+| `verbose` | boolean | no | Include the agent's full conversation. Default `false`. |
+
+### `steer_subagent`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `agent_id` | string | yes | Id or handle of a running agent. |
+| `message` | string | yes | Message injected into the agent's conversation after its current tool call. |
+
+### `list_subagents`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `status` | string | no | `all` (default), `running` (running or queued), `finished`, `failed` (stopped, aborted or errored) or `undelivered` (finished, notification not yet delivered). |
+| `limit` | number | no | How many finished, stopped or failed agents to show, most recent first. Default `30`, at most `500`. Running agents and undelivered results are always shown. |
+
+### `SubagentWorkflow`
+
+Registered only while `workflowsEnabled` is on. The full guide is [`docs/workflows.md`](docs/workflows.md).
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `script` | string | no | Inline source (at most 512 KiB). Must begin with `export const meta = { name, description }`. |
+| `scriptPath` | string | no | A script file, absolute or relative to the project. Wins over `script` and `name`. |
+| `name` | string | no | A saved workflow, `<name>.js` in `.pi/workflows/`, `.agents/workflows/` or `<agent dir>/workflows/`. Lowest precedence. |
+| `args` | any | no | Passed to the script as the `args` global, verbatim. Must be JSON-shaped. |
+| `resumeFromRunId` | string | no | Replay an earlier run of this session (`wf_…`): its unchanged leading `agent()` calls return their recorded results. |
+| `title` / `description` | string | no | Accepted and ignored; a workflow is named by its `meta` block. |
+
+At least one of `script`, `scriptPath` or `name` is required.
+
+## CLI flags
+
+| Flag | Meaning |
+|---|---|
+| `--subagents-workflow-file=<path>` | Runs a workflow script at startup, also under `pi -p`. Use the `=` form: the space form takes the next argument as the path. Refused with a warning when workflows are off. |
+
 ## Configuration
+
+Settings are read from the global `~/.pi/agent/subagents.json` and the project's `.pi/subagents.json` (the project file
+wins, and is read only in a trusted project; see [Project trust](#project-trust)). `/agents → Settings` writes the
+project file.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Background concurrency (`/agents → Settings`) | `10` | How many background agents run at once. |
-| `backgroundKey` (`subagents.json`) | `ctrl+b` | Key that sends running foreground `Agent` calls to the background (see [Sending a foreground agent to the background](#sending-a-foreground-agent-to-the-background)); `"off"` disables it. |
-| Model override (`/agents → Settings`, `allowModelOverride`) | `false` | Whether a spawn's own `model` / `thinking` (Agent tool, nested tool, workflow `agent()`, scheduled jobs, RPC) may choose the subagent's model and thinking level. Off: subagents run on the parent's current model and level unless their agent file sets one, and the tools do not offer the parameters. |
+| Background concurrency (`/agents → Settings`, `maxConcurrent`) | `10` | How many background agents run at once. |
+| Max foreground concurrency (`/agents → Settings`, `maxConcurrentForeground`) | `0` | How many foreground (blocking) agents run at once (`0` = unlimited). Nested children are not counted. |
+| Default max turns (`/agents → Settings`, `defaultMaxTurns`) | unlimited | Turn limit for agents that set none (`0` = unlimited). |
+| Grace turns (`/agents → Settings`, `graceTurns`) | `5` | Turns an agent gets after the wrap-up steer at its turn limit. |
 | Tool timeout (`/agents → Settings`, `toolTimeoutSeconds`) | `1200` | Seconds one subagent tool call may run (`0` = no limit). A `bash` call that sets no `timeout` gets this one and is killed at it, and the agent sees the timeout; a timeout the call sets is kept, longer or not. The watchdog stops any call still running a minute past its own limit (its `bash` timeout, a codemode script's deadline, else this) and tells the agent to continue another way (up to 3 times per run). The main agent's `bash` calls get the same timeout when they set none. |
+| Nested depth (`/agents → Settings`, `maxSubagentDepth`) | `2` | Ceiling on nested delegation: the main session is 0, its subagents 1. `0` or `1` turns nesting off. |
+| Join mode (`/agents → Settings`, `defaultJoinMode`) | `smart` | See [Background completions](#background-completions). |
+| Background by default (`/agents → Settings`, `backgroundByDefault`) | `true` | Whether an `Agent` call that does not set `run_in_background` runs detached. Nested spawns always default to foreground. |
+| Scheduling (`/agents → Settings`, `schedulingEnabled`) | `true` | The `Agent` tool's `schedule` parameter and `/agents → Scheduled jobs`. |
+| Workflows (`/agents → Settings`, `workflowsEnabled`) | auto | The `SubagentWorkflow` tool. Unset means on unless another extension already offers a workflow tool; `true` or `false` pins it. |
+| Scope models (`/agents → Settings`, `scopeModels`) | `false` | See [Model scope](#model-scope). |
+| Model override (`/agents → Settings`, `allowModelOverride`) | `false` | Whether a spawn's own `model` / `thinking` (Agent tool, nested tool, workflow `agent()`, scheduled jobs, RPC) may choose the subagent's model and thinking level. Off: subagents run on the parent's current model and level unless their agent file sets one, and the tools do not offer the parameters. |
+| Strict agent files (`/agents → Settings`, `strictAgentFiles`) | `false` | Fail startup on an unreadable or unparseable agent file instead of skipping it with a warning. |
+| Disable defaults (`/agents → Settings`, `disableDefaultAgents`) | `false` | Leave out the built-in `general-purpose`, `Explore` and `Plan` agents. Custom agents are unaffected. |
+| Fallback agent (`/agents → Settings`, `fallbackSubagent`) | `general-purpose` | Agent used when `subagent_type` is unknown, disabled or ambiguous. `"none"` (or `false`) refuses the call instead. |
+| Output transcript (`/agents → Settings`, `outputTranscript`) | `true` | Write each subagent's `.output` JSONL transcript. An agent file's `output_transcript:` overrides it. |
+| Worktree isolation (`/agents → Settings`, `worktreeIsolation`) | `true` | Whether `isolation: "worktree"` may create a worktree. Off: a requested worktree is dropped without a note, and the `isolation` parameter leaves the tool schemas. |
+| Report usage to session (`/agents → Settings`, `reportUsage`) | `false` | Add subagent tokens and cost to the parent session's own totals (footer, `/cost`). |
+| Show cost (`/agents → Settings`, `showCost`) | `false` | Show an estimated cost beside subagent token counts. |
+| Show model (`/agents → Settings`, `showModel`) | `false` | Name the model and thinking level on the widget's running rows. |
+| Fleet view (`/agents → Settings`, `fleetView`) | `true` | The main-plus-subagents list below the editor. |
+| Agent mentions (`/agents → Settings`, `agentMentions`) | `model` | How `@handle message` at the prompt starts an agent that is not running: `model` (the main model spawns it), `direct` (started from your text) or `off`. Messaging and resuming are direct in both `model` and `direct`. |
+| Remember agents (`/agents → Settings`, `rememberAgents`) | `true` | Persist subagent sessions so agents stay resumable after their record is released. An agent file's `persist_session:` overrides it. |
+| Widget (`/agents → Settings`, `widgetMode`) | `background` | Above-editor widget: `all`, `background` (hides foreground agents) or `off`. |
+| Tool description (`/agents → Settings`, `toolDescriptionMode`) | `full` | `Agent` tool description: `full`, `compact`, or `custom` (`.pi/agent-tool-description.md`, falling back to `<agent dir>/agent-tool-description.md`). Applies from the next session. |
+| `projectTrust` (global `subagents.json` only) | `pi` | See [Project trust](#project-trust). |
+| `backgroundKey` (`subagents.json`) | `ctrl+b` | Key that sends running foreground `Agent` calls to the background (see [Sending a foreground agent to the background](#sending-a-foreground-agent-to-the-background)); `"off"` disables it. |
 | `watchdogExemptTools` (`subagents.json`) | `["second_opinion_agent"]` | Tools the subagent tool watchdog never stops, because they keep their own deadline. A list here replaces the default. |
 | `codemodeTimeoutSeconds` (`subagents.json`) | `1800` | Deadline in seconds for a Pi `codemode` script whose first line sets no `timeout_ms` (`0` = none), in the main agent and in subagents; a deadline the script sets is kept. Every call a script makes is logged raw to `$PI_CODEMODE_AUDIT_DIR/<session>/<call id>.log` (default `<agent dir>/opensec/codemode/`, capped at `PI_CODEMODE_AUDIT_MAX_BYTES`, default 16 MiB), and the script's result names the file. |
+
+### Model scope
+
+Off by default; turn it on with `/agents → Settings → Scope models` (`scopeModels`). When on, each spawn's resolved
+model is checked against Pi's `enabledModels` (set with Pi's `/scoped-models`), read from the project's
+`.pi/settings.json` when it sets the field, else from the global `settings.json`.
+
+| Model source | Out of scope |
+|---|---|
+| A caller's `model` (the `Agent` tool, the nested tool, workflow `agent()`, `subagents:rpc:spawn`; only with `allowModelOverride`) | Refused with an error listing the allowed models. |
+| The agent file's `model:` | Runs, with a warning (none for a nested spawn, which has no UI). |
+| Inherited from the parent | Runs, with a warning (none for a nested spawn). |
+
+Only exact `provider/modelId` entries count; globs, bare model ids and `:thinking` suffixes are ignored. An empty or
+missing `enabledModels`, or one with no usable entry, turns the check off.
 
 ## Notes
 
@@ -370,6 +480,75 @@ extension uses the project's agents, skills, workflows and `subagents.json`, wha
 - A worktree agent's `memory: project` and `memory: local` directories are in the real project, not the copy, so
   they outlast the worktree.
 - Review `/agents → Settings` before enabling delegation or isolation for write-capable agents.
+
+## Events
+
+Emitted on `pi.events`. The agent events cover top-level agents of the open session only: nested agents and workflow
+children emit none, and neither do agents of another session (see [Switching sessions](#switching-sessions)).
+
+| Event | When | Payload |
+|---|---|---|
+| `subagents:ready` | The RPC handlers are registered, at the first `session_start` of an activation. | `{}` |
+| `subagents:created` | A background `Agent` spawn, a detached resume, or a foreground call sent to the background. Not for spawns that bypass the `Agent` tool: RPC, the manager registry, scheduled jobs and `direct` mentions. | `{ id, type, description, isBackground: true }` |
+| `subagents:started` | An agent starts running, also after waiting in the queue. | `{ id, type, description }` |
+| `subagents:completed` | An agent finishes with status `completed` or `steered`. | `{ id, type, description, result, error, status, toolUses, durationMs, tokens?, usage? }` |
+| `subagents:failed` | An agent ends as `error`, `stopped` or `aborted`. | Same as `subagents:completed`. |
+| `subagents:compacted` | An agent's session compacts. | `{ id, type, description, reason, tokensBefore, compactionCount }` |
+| `subagents:steered` | `steer_subagent` or an `@handle` message reaches a running agent. | `{ id, message }` |
+| `subagents:settings_loaded` | Settings are read and applied at startup. | `{ settings }` |
+| `subagents:settings_changed` | A change in `/agents → Settings`, whether or not it was saved. | `{ settings, persisted }` |
+| `subagents:scheduler_ready` | The scheduler binds to a session. | `{ sessionId, jobCount }` |
+| `subagents:scheduled` | A scheduled job is added, removed, updated, fired or skipped, or fails. | `{ type: "added" \| "updated", job }`, `{ type: "removed", jobId }`, `{ type: "fired", jobId, agentId, name }`, `{ type: "skipped", jobId, agentId, reason }` or `{ type: "error", jobId, error }` |
+
+`tokens` (`{ input, output, total }`, without cache reads) and `usage` (Pi's `Usage`, with cost) are left out when the
+agent spent nothing. Each settled top-level agent is also written to the session as a `subagents:record` entry; that is
+session history, not an event.
+
+## Cross-extension RPC
+
+Another extension can drive subagents over `pi.events` without importing this package. Each channel takes a payload
+with a `requestId` and answers on `<channel>:reply:<requestId>` with `{ success: true, data? }` or
+`{ success: false, error }`. The handlers are registered at the first `session_start` and announced with
+`subagents:ready`. Source: `src/cross-extension-rpc.ts`.
+
+| Channel | Payload | Reply `data` |
+|---|---|---|
+| `subagents:rpc:ping` | `{ requestId }` | `{ version: 2 }` |
+| `subagents:rpc:spawn` | `{ requestId, type, prompt, options? }` | `{ id }`, once the agent has started |
+| `subagents:rpc:stop` | `{ requestId, agentId }` | none |
+| `subagents:rpc:consume` | `{ requestId, agentId }` (id or handle) | none; marks the result read, so a completion notification not yet sent is dropped |
+
+An RPC spawn always runs detached. Its `model` and `thinkingLevel` options are dropped unless `allowModelOverride` is
+on. `stop` refuses nested and workflow agents. The full option list, every error string, the completion-notification
+race and the `Symbol.for("pi-subagents:manager")` registry are in [`docs/rpc.md`](docs/rpc.md).
+
+## Architecture
+
+| Path | Role |
+|---|---|
+| `src/index.ts` | Extension entry: registers the tools, `/agents`, the CLI flag, the event and RPC wiring, mentions and notifications. |
+| `src/agent-manager.ts` | Agent records, the background and foreground pools, queueing, resume, worktree setup. |
+| `src/agent-runner.ts` | Builds a subagent's Pi session and runs it: tools, extensions, turn limits, the tool watchdog. |
+| `src/agent-types.ts`, `src/default-agents.ts`, `src/custom-agents.ts` | The agent type registry: built-in agents plus agent files from `.pi/agents`, `.agents/agents` and the global agent dir. |
+| `src/agent-file-toggle.ts`, `src/agent-color.ts` | `/agents` file editing; agent name badges. |
+| `src/nested-tools.ts` | The delegation tools a subagent gets for its own children. |
+| `src/invocation-config.ts`, `src/tool-args.ts` | How a call's parameters and an agent file combine; repair of malformed tool arguments. |
+| `src/model-resolver.ts`, `src/model-scope.ts`, `src/enabled-models.ts` | Model name resolution and the `scopeModels` check. |
+| `src/settings.ts` | `subagents.json` loading, validation and saving. |
+| `src/project-trust.ts` | Pi's project trust decision as this extension applies it. |
+| `src/cross-extension-rpc.ts` | The `subagents:rpc:*` handlers. |
+| `src/completion-outbox.ts`, `src/group-join.ts`, `src/headless-hold.ts` | When completion notifications reach the parent; `group` join mode; holding a `pi -p` run open. |
+| `src/session-handoff.ts`, `src/session-file.ts`, `src/process-identity.ts` | Agents that outlive a session switch; reopening saved sessions; detecting a crashed Pi. |
+| `src/list-subagents.ts`, `src/status-note.ts`, `src/structured-output.ts`, `src/xml.ts` | `list_subagents` output; result status notes; the `StructuredOutput` tool; notification escaping. |
+| `src/mention.ts`, `src/mention-clone.ts` | `@handle` parsing and the `model` mention mode. |
+| `src/schedule.ts`, `src/schedule-store.ts` | Scheduled agents. |
+| `src/worktree.ts`, `src/exec-tree.ts` | Git worktree isolation; process-tree-bounded commands. |
+| `src/memory.ts`, `src/skill-loader.ts`, `src/prompts.ts`, `src/context.ts`, `src/env.ts` | Agent memory, skill preloading, system prompt, inherited context, environment details. |
+| `src/orchestration.ts`, `src/codemode-guard.ts` | Watchdog exemptions and inherited prompt lines; `codemode` deadline and audit log. |
+| `src/output-file.ts`, `src/usage.ts` | `.output` transcripts; token and cost accounting. |
+| `src/abortable.ts`, `src/long-timer.ts`, `src/discovery-cache.ts`, `src/child-context.ts`, `src/types.ts` | Shared helpers and types. |
+| `src/workflow/` | `SubagentWorkflow`: worker runtime (`runtime.ts`, `worker-source.ts`), manager binding (`host.ts`), resume journal, saved workflows, progress model, tool description. |
+| `src/ui/` | Widget, FleetView, conversation viewer, `/agents` menus, workflow card and inspector, `@` autocomplete, terminal text sanitizing. |
 
 ## Security
 
