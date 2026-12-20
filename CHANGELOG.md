@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Main-screen rows now clean the text they show.** Agent descriptions, workflow `meta.name`, errors, activity
+  previews and result text drawn in the agent widget, FleetView, the `Agent` and `SubagentWorkflow` tool rows,
+  completion notifications and `@` suggestions now have escape and control sequences removed, as the conversation
+  viewer and workflow card already did. One-row fields also fold line breaks and tabs to spaces, so a multi-line name
+  no longer adds rows the TUI does not count and misplaces the next redraw.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

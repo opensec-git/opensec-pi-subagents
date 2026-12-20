@@ -370,6 +370,10 @@ extension uses the project's agents, skills, workflows and `subagents.json`, wha
 - A worktree agent's `memory: project` and `memory: local` directories are in the real project, not the copy, so
   they outlast the worktree.
 - Review `/agents → Settings` before enabling delegation or isolation for write-capable agents.
+- Text a model, an agent or a workflow script supplies (agent descriptions, workflow names, errors, result text) has
+  its escape and control sequences removed before it is drawn in the agent widget, FleetView, the `Agent` and
+  `SubagentWorkflow` tool rows, completion notifications and `@` suggestions. In one-row fields, line breaks and tabs
+  show as spaces.
 
 ## Security
 

@@ -19,6 +19,7 @@ import { getLifetimeCost, getLifetimeTotal } from "../usage.js";
 import { type AgentActivity, formatCost, type Theme } from "./agent-widget.js";
 import { ConversationViewer, getConversationOverlayOptions, type ViewerBackgroundAction, type ViewerRenderOptions } from "./conversation-viewer.js";
 import { RefreshTicker } from "./refresh-ticker.js";
+import { sanitizeTerminalLine } from "./terminal-text.js";
 
 /** Widget key for the below-editor fleet list. */
 const FLEET_KEY = "fleet";
@@ -614,7 +615,8 @@ export class FleetList {
   ): string {
     const selected = rosterIndex === sel;
     const kind = theme.fg(selected ? "text" : "muted", "workflow");
-    const name = selected ? theme.fg("text", workflow.name) : workflow.name;
+    const workflowName = sanitizeTerminalLine(workflow.name);
+    const name = selected ? theme.fg("text", workflowName) : workflowName;
     const left = `  ${this.bullet(rosterIndex, sel, theme)} ${kind}  ${name}`;
     // Frozen once the run settles, exactly as an agent's clock is.
     const elapsed = (workflow.completedAt ?? Date.now()) - workflow.startedAt;
@@ -632,7 +634,8 @@ export class FleetList {
     const name = renderAgentName(record.type, theme, selected
       ? { fallbackColor: "text", bold: hasAgentBadge(record.type) }
       : { fallbackColor: "muted" });
-    const description = selected ? theme.fg("text", record.description) : record.description;
+    const plainDescription = sanitizeTerminalLine(record.description);
+    const description = selected ? theme.fg("text", plainDescription) : plainDescription;
     const left = `  ${this.bullet(rosterIndex, sel, theme)} ${name}  ${description}`;
     // The record, not the activity tracker — see the note in AgentWidget's
     // running line: only the record carries a nested child's spend, and only it

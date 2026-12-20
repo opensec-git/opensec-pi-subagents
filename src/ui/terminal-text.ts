@@ -34,3 +34,12 @@ export function sanitizeTerminalText(text: string): string {
   if (!HAS_CONTROL.test(text)) return text;
   return text.replace(ANSI_SEQUENCE, "").replace(CONTROL, "");
 }
+
+/**
+ * `sanitizeTerminalText` for text drawn on one row: tabs and line breaks become
+ * spaces too. A line break inside a row adds a terminal row the TUI never
+ * counted, which leaves the next redraw misplaced.
+ */
+export function sanitizeTerminalLine(text: string): string {
+  return sanitizeTerminalText(text).replace(/[\t\n]/g, " ");
+}

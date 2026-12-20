@@ -74,6 +74,7 @@ import { FleetList, type FleetUICtx, type FleetWorkflow } from "./ui/fleet-list.
 import { RefreshTicker } from "./ui/refresh-ticker.js";
 import { showSchedulesMenu } from "./ui/schedule-menu.js";
 import { selectItem } from "./ui/select-item.js";
+import { sanitizeTerminalLine, sanitizeTerminalText } from "./ui/terminal-text.js";
 import { renderWorkflowCard, renderWorkflowEntryCard } from "./ui/workflow-card.js";
 import { openWorkflowFromFleet, showWorkflowsMenu, type WorkflowMenuDeps } from "./ui/workflow-menu.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, PendingUsagePool, toReportedUsage } from "./usage.js";
@@ -707,7 +708,7 @@ export default function (pi: ExtensionAPI) {
           : "completed";
 
         // Line 1: icon + agent description + status
-        let line = `${icon} ${theme.bold(d.description)} ${theme.fg("dim", statusText)}`;
+        let line = `${icon} ${theme.bold(sanitizeTerminalLine(d.description))} ${theme.fg("dim", statusText)}`;
 
         // Line 2: stats
         const parts: string[] = [];
@@ -726,9 +727,9 @@ export default function (pi: ExtensionAPI) {
         // Line 3: result preview (collapsed) or full (expanded)
         if (expanded) {
           const lines = d.resultPreview.split("\n").slice(0, 30);
-          for (const l of lines) line += "\n" + theme.fg("dim", `  ${l}`);
+          for (const l of lines) line += "\n" + theme.fg("dim", `  ${sanitizeTerminalText(l)}`);
         } else {
-          const preview = d.resultPreview.split("\n")[0]?.slice(0, 80) ?? "";
+          const preview = sanitizeTerminalLine(d.resultPreview.split("\n")[0]?.slice(0, 80) ?? "");
           line += "\n  " + theme.fg("dim", `⎿  ${preview}`);
         }
 
@@ -2973,7 +2974,7 @@ Terse command-style prompts produce shallow, generic work.
       const rowBackground = hasAgentBadge(args.subagent_type)
         ? theme.getBgAnsi(context.isPartial ? "toolPendingBg" : context.isError ? "toolErrorBg" : "toolSuccessBg")
         : "";
-      const desc = args.description ?? "";
+      const desc = sanitizeTerminalLine(args.description ?? "");
       const name = renderAgentName(args.subagent_type, theme, {
         fallbackColor: "toolTitle",
         restoreBackground: rowBackground,
@@ -2996,7 +2997,7 @@ Terse command-style prompts produce shallow, generic work.
       // A failed run is an error result too, but one of ours: it carries the
       // agent's id and keeps its status line.
       if (!details?.status || (renderContext.isError && details.agentId === undefined)) {
-        return new Text(text, 0, 0);
+        return new Text(sanitizeTerminalText(text), 0, 0);
       }
 
       // Helper: build "haiku · thinking: high · ↻5≤30 · 3 tool uses · 33.8k tokens" stats string
@@ -3045,13 +3046,12 @@ Terse command-style prompts produce shallow, generic work.
         line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", duration);
 
         if (expanded) {
-          const resultText = result.content[0]?.type === "text" ? result.content[0].text : "";
-          if (resultText) {
-            const split = resultText.split("\n", 51);
+          if (text) {
+            const split = text.split("\n", 51);
             const hasMore = split.length > 50;
             const limit = hasMore ? 50 : split.length;
             for (let i = 0; i < limit; i++) {
-              line += "\n" + theme.fg("dim", `  ${split[i]}`);
+              line += "\n" + theme.fg("dim", `  ${sanitizeTerminalText(split[i])}`);
             }
             if (hasMore) {
               line += "\n" + theme.fg("muted", "  ... (use get_subagent_result with verbose for full output)");
@@ -3075,7 +3075,7 @@ Terse command-style prompts produce shallow, generic work.
       // Anything left ("queued", or a status added later) has no rendering of
       // its own — the turn-limit wording below must not be the catch-all.
       if (details.status !== "error" && details.status !== "aborted") {
-        return new Text(text, 0, 0);
+        return new Text(sanitizeTerminalText(text), 0, 0);
       }
 
       // ---- Error / Aborted (hard max_turns) ----
@@ -3083,7 +3083,7 @@ Terse command-style prompts produce shallow, generic work.
       let line = theme.fg("error", "✗") + (s ? " " + s : "");
 
       if (details.status === "error") {
-        line += "\n" + theme.fg("error", `  ⎿  Error: ${details.error ?? "unknown"}`);
+        line += "\n" + theme.fg("error", `  ⎿  Error: ${sanitizeTerminalText(details.error ?? "unknown")}`);
       } else {
         line += "\n" + theme.fg("warning", "  ⎿  Aborted (max turns exceeded)");
       }
@@ -3970,7 +3970,7 @@ Terse command-style prompts produce shallow, generic work.
       // Parse `meta` only once the arguments stop streaming (or on a replayed
       // call, which arrives with its result): every delta is a new prefix.
       const parse = !context || context.argsComplete || context.executionStarted || !context.isPartial;
-      const nextText = `${theme.fg("toolTitle", "▸ ")}${theme.bold(theme.fg("toolTitle", "SubagentWorkflow"))}  ${theme.fg("muted", workflowCallName(args, { parse }))}`;
+      const nextText = `${theme.fg("toolTitle", "▸ ")}${theme.bold(theme.fg("toolTitle", "SubagentWorkflow"))}  ${theme.fg("muted", sanitizeTerminalLine(workflowCallName(args, { parse })))}`;
       if (context?.lastComponent instanceof Text) {
         context.lastComponent.setText(nextText);
         return context.lastComponent;
@@ -3984,7 +3984,7 @@ Terse command-style prompts produce shallow, generic work.
       const task = taskId !== undefined ? workflowTasks.get(taskId) : undefined;
       // No task means the run predates this session (a reloaded transcript) or
       // the call never started one — show what `execute` said instead.
-      if (renderContext.isError || !task) return new Text(text, 0, 0);
+      if (renderContext.isError || !task) return new Text(sanitizeTerminalText(text), 0, 0);
       return renderWorkflowCard(
         {
           progress: task.workflowProgress,
