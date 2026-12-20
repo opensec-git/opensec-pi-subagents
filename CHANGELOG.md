@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`SubagentWorkflow` runtime fixes.** Under standalone Pi-Bolt the guard against `Date.now()` and `Math.random()`
+  did nothing, so a resumed run re-ran every agent; the guard now shadows both names in the script's scope, which every
+  runtime allows. Run stats count agents rather than progress entries (a 3-agent run no longer reads "3/12 agents" or
+  stays running), a user retry keeps the stopped attempt's tokens in the run's totals and `budget.spent()`, and each run
+  reloads agent files so children use the definition as it is now. A nested `workflow()` may return nothing or declare
+  its own `args`, a `pipeline` stage that returns `null` ends that item's chain, and the completion notification lists
+  why each agent failed under `<failures>`.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

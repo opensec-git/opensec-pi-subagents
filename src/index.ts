@@ -3855,6 +3855,9 @@ Terse command-style prompts produce shallow, generic work.
    */
   async function runWorkflowTask(ctx: ExtensionContext, task: WorkflowTask): Promise<void> {
     try {
+      // Agent files edited mid-session apply to this run's children, as they do
+      // to an Agent tool spawn. Once per run rather than per child.
+      reloadCustomAgents();
       const result = await runWorkflow({
         script: task.script,
         args: task.args,

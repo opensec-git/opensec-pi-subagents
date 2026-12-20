@@ -234,7 +234,7 @@ At least one of `script` / `scriptPath` / `name` is required; `scriptPath` wins 
 
 Spawns one subagent and resolves to its final text — or, with `schema`, to a validated object.
 
-**Returns `null` if the agent failed terminally *or* if you skipped it from the inspector**, indistinguishably. Filter with `.filter(Boolean)` when a `null` would break a later stage, and be careful with in-script retry loops: retrying on `null` will re-run something you deliberately skipped.
+**Returns `null` if the agent failed terminally *or* if you skipped it from the inspector**, indistinguishably. Filter with `.filter(Boolean)` when a `null` would break a later stage, and be careful with in-script retry loops: retrying on `null` will re-run something you deliberately skipped. The run's completion notification lists why each agent failed under `<failures>`, one `[label] failed: …` line per agent; skipped agents are not listed.
 
 | Option | Type | Notes |
 |---|---|---|
@@ -261,7 +261,7 @@ await pipeline(items, ...stages)   // no barrier between stages
 await parallel(thunks)             // barrier: waits for all of them
 ```
 
-**`pipeline` has no barrier.** Item A can be in stage 3 while item B is still in stage 1, so the total time is the slowest single *chain* rather than the sum of the slowest per stage. Each stage receives `(previousResult, originalItem, index)` — the original item and its index stay available in later stages, so you do not have to thread them through the return value. A stage that throws drops that one item to `null` and skips its remaining stages.
+**`pipeline` has no barrier.** Item A can be in stage 3 while item B is still in stage 1, so the total time is the slowest single *chain* rather than the sum of the slowest per stage. Each stage receives `(previousResult, originalItem, index)` — the original item and its index stay available in later stages, so you do not have to thread them through the return value. A stage that throws drops that one item to `null` and skips its remaining stages. A stage that returns `null` ends that item's chain too, as does a `null` item, so a failed `agent()` never feeds the next stage.
 
 **`parallel` is a barrier.** It waits for everything before anything moves on, so if five agents run and the slowest takes three times the fastest, four sit finished doing nothing. A thunk that throws becomes `null` without taking its siblings down.
 

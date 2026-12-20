@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import type { WorkflowJournalEntry } from "../src/workflow/journal.js";
 import { buildPhaseGroups, type WorkflowAgentEntry, type WorkflowEntry } from "../src/workflow/progress.js";
@@ -295,6 +296,25 @@ describe("pipeline", () => {
     expect(result.value).toEqual(["keep:done", null]);
   });
 
+  it("ends an item's chain when a stage returns null, so no agent is spent on it", async () => {
+    // The failed agent() is the usual source of that null: the next stage
+    // would otherwise prompt a child with "null".
+    const { host, calls } = stubHost(request =>
+      request.prompt === "find drop" ? { ok: false, error: "died" } : { ok: true, text: request.prompt },
+    );
+    const result = await run(
+      [
+        'return await pipeline(["keep", "drop"],',
+        '  (value) => agent("find " + value),',
+        '  (found) => agent("verify " + found),',
+        ");",
+      ].join("\n"),
+      { host },
+    );
+    expect(result.value).toEqual(["verify find keep", null]);
+    expect(calls.map(call => call.prompt).sort()).toEqual(["find drop", "find keep", "verify find keep"]);
+  });
+
   it("rejects more items than the cap allows", async () => {
     const { host } = stubHost();
     const result = await run("return await pipeline(new Array(5).fill(1), async v => v);", {
@@ -400,6 +420,65 @@ describe("determinism prelude", () => {
     expect(value.messages[2]).toContain("Math.random()");
     // An explicit timestamp still works — only the clock reads are blocked.
     expect(value.stamped).toBe(0);
+  });
+
+  it("also blocks the clock through globalThis.Date where the realm lets it be replaced", async () => {
+    const { host } = stubHost();
+    const result = await run(
+      [
+        "const messages = [];",
+        "const capture = (fn) => { try { fn(); messages.push(null); } catch (error) { messages.push(error.message); } };",
+        "capture(() => new globalThis.Date());",
+        "capture(() => globalThis.Date.now());",
+        "capture(() => globalThis.Math.random());",
+        "return messages;",
+      ].join("\n"),
+      { host },
+    );
+    expect(result.status).toBe("completed");
+    expect(result.value).toEqual([
+      expect.stringContaining("new Date()"),
+      expect.stringContaining("Date.now()"),
+      expect.stringContaining("Math.random()"),
+    ]);
+  });
+
+  it("holds in a realm whose built-ins are read-only, as under standalone Pi-Bolt", async () => {
+    // Pi-Bolt hardens every intrinsic in every realm: `Date.now`, `Math.random`
+    // and the global `Date`/`Math` bindings are writable:false and
+    // configurable:false, so a prelude that assigns over them changes nothing,
+    // without an error. Node's realms are writable, so CI only sees this by
+    // hardening a context the same way.
+    const { DETERMINISM_PRELUDE } = await import("../src/workflow/worker-source.js");
+    const context = vm.createContext({});
+    vm.runInContext(
+      [
+        "for (const [owner, key] of [[Date, 'now'], [Math, 'random'], [globalThis, 'Date'], [globalThis, 'Math']]) {",
+        "  Object.defineProperty(owner, key, { value: owner[key], writable: false, configurable: false });",
+        "}",
+      ].join("\n"),
+      context,
+    );
+    const probe = vm.runInContext(
+      `(function () {${DETERMINISM_PRELUDE}` +
+        "const out = [];" +
+        "const capture = (fn) => { try { out.push(String(fn())); } catch (error) { out.push('threw: ' + error.message); } };" +
+        "capture(() => Date.now()); capture(() => Math.random()); capture(() => new Date());" +
+        "capture(() => Math.max(1, 2)); capture(() => new Date(0).getTime()); capture(() => Date.UTC(1970, 0, 2));" +
+        "capture(() => Math.PI > 3);" +
+        "return out; })()",
+      context,
+    ) as string[];
+
+    // The hardening took: the old prelude's assignments would not have.
+    expect(vm.runInContext("Object.getOwnPropertyDescriptor(Date, 'now').writable", context)).toBe(false);
+    expect(probe.slice(0, 3)).toEqual([
+      expect.stringMatching(/^threw: Date\.now\(\) is unavailable/),
+      expect.stringMatching(/^threw: Math\.random\(\) is unavailable/),
+      expect.stringMatching(/^threw: new Date\(\) is unavailable/),
+    ]);
+    // Everything that is not a clock or a random source keeps working.
+    expect(probe.slice(3)).toEqual(["2", "0", "86400000", "true"]);
   });
 
   it("blocks code generation from strings", async () => {
@@ -859,6 +938,36 @@ describe("run control", () => {
     });
   });
 
+  it("keeps a retried attempt's tokens on the row and in budget.spent()", async () => {
+    const started: string[] = [];
+    const release = new Map<string, (r: WorkflowSpawnResult) => void>();
+    const host: WorkflowHost = {
+      spawnAgent(request) {
+        started.push(request.agentId);
+        return new Promise<WorkflowSpawnResult>(resolve => release.set(request.agentId, resolve));
+      },
+      // The real host: a stopped child comes back skipped, carrying what its record spent.
+      abortAgent(agentId) {
+        release.get(agentId)?.({ ok: false, skipped: true, error: "Stopped.", tokens: 70, outputTokens: 7, toolCalls: 2 });
+      },
+    };
+    let control: WorkflowControl | undefined;
+    const done = run("const r = await agent('one'); return [r, budget.spent()];", {
+      host,
+      onControl: c => { control = c; },
+    });
+
+    await until(() => started.length === 1, "the first attempt to start");
+    expect(control?.retry(0)).toBe(true);
+    await until(() => started.length === 2, "the second attempt to start");
+    release.get("wf-agent-0")?.({ ok: true, text: "ok", tokens: 30, outputTokens: 3, toolCalls: 1 });
+
+    const result = await done;
+    // Both attempts ran and both spent: the stopped one is not refunded by the retry.
+    expect(result.value).toEqual(["ok", 10]);
+    expect(agentEntries(result.progress).at(-1)).toMatchObject({ state: "done", attempt: 2, tokens: 100, toolCalls: 3 });
+  });
+
   it("refuses to act on an agent that is not live", async () => {
     const stub = controllableHost();
     let control: WorkflowControl | undefined;
@@ -1208,6 +1317,24 @@ describe("nested workflow()", () => {
     const result = await run("return await workflow('audit', { n: 7 });", { host: stub.host });
 
     expect(JSON.parse(result.value as string)).toEqual([7, "audit"]);
+  });
+
+  it("returns undefined from a child that returns nothing, after its agents ran", async () => {
+    const stub = nestingHost({ audit: child("audit", "await agent('child-a');") });
+    const result = await run("const r = await workflow('audit'); return r === undefined;", { host: stub.host });
+
+    expect(result.status).toBe("completed");
+    expect(result.value).toBe(true);
+  });
+
+  it("lets a child declare its own args, log or agent without a SyntaxError", async () => {
+    const stub = nestingHost({
+      audit: child("audit", "const args = 'mine'; const log = (x) => x; const agent = 1; return args + agent;"),
+    });
+    const result = await run("return await workflow('audit', { n: 1 });", { host: stub.host });
+
+    expect(result.status).toBe("completed");
+    expect(result.value).toBe("mine1");
   });
 
   it("shares the parent's agent counter, so ids never collide", async () => {

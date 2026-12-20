@@ -1046,6 +1046,14 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // since changed.
       const intent = (): LiveAgent["intent"] => live.intent;
       let attempt = 1;
+      // What attempts the user retried away spent. Still spent, so it stays on
+      // the row, in the run's totals and in `budget.spent()`.
+      let carriedTokens = 0;
+      let carriedToolCalls = 0;
+      const carriedUsage = () => ({
+        ...(carriedTokens > 0 ? { tokens: carriedTokens } : {}),
+        ...(carriedToolCalls > 0 ? { toolCalls: carriedToolCalls } : {}),
+      });
       try {
         for (;;) {
           // Held before the slot, not after: a paused run must not sit on
@@ -1080,7 +1088,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
           // why it is on its second attempt instead of losing it to the next
           // progress update.
           const attemptMark =
-            attempt > 1 ? { attempt, lastAttemptReason: "user-retry" as const } : {};
+            attempt > 1 ? { attempt, lastAttemptReason: "user-retry" as const, ...carriedUsage() } : {};
 
           const startedAt = Date.now();
           emit([{ ...base, queuedAt, startedAt, ...attemptMark }]);
@@ -1180,7 +1188,10 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
           if (intent() === "retry" && !aborted) {
             live.intent = undefined;
             attempt++;
-            emit([{ ...base, queuedAt, attempt, lastAttemptReason: "user-retry" }]);
+            spentOutputTokens += result.outputTokens ?? 0;
+            carriedTokens += result.tokens ?? 0;
+            carriedToolCalls += result.toolCalls ?? 0;
+            emit([{ ...base, queuedAt, attempt, lastAttemptReason: "user-retry", ...carriedUsage() }]);
             continue;
           }
 
@@ -1197,8 +1208,12 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
             ...attemptMark,
             lastProgressAt: finishedAt,
             durationMs: finishedAt - startedAt,
-            ...(result.tokens !== undefined ? { tokens: result.tokens } : {}),
-            ...(result.toolCalls !== undefined ? { toolCalls: result.toolCalls } : {}),
+            ...(result.tokens !== undefined || carriedTokens > 0
+              ? { tokens: carriedTokens + (result.tokens ?? 0) }
+              : {}),
+            ...(result.toolCalls !== undefined || carriedToolCalls > 0
+              ? { toolCalls: carriedToolCalls + (result.toolCalls ?? 0) }
+              : {}),
             ...(result.branch !== undefined ? { branch: result.branch } : {}),
             ...(result.worktreePath !== undefined ? { worktreePath: result.worktreePath } : {}),
           };
