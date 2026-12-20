@@ -8,12 +8,12 @@
 
 import type { AgentRecord } from "./types.js";
 
-export type DeliveryCallback = (records: AgentRecord[], partial: boolean) => void;
+export type DeliveryCallback<T> = (records: T[], partial: boolean) => void;
 
-interface AgentGroup {
+interface AgentGroup<T> {
   groupId: string;
   agentIds: Set<string>;
-  completedRecords: Map<string, AgentRecord>;
+  completedRecords: Map<string, T>;
   timeoutHandle?: ReturnType<typeof setTimeout>;
   delivered: boolean;
   /** Shorter timeout for stragglers after a partial delivery. */
@@ -25,18 +25,23 @@ const DEFAULT_TIMEOUT = 30_000;
 /** Straggler re-batch timeout: 15s. */
 const STRAGGLER_TIMEOUT = 15_000;
 
-export class GroupJoinManager {
-  private groups = new Map<string, AgentGroup>();
+/**
+ * `T` is what is held for each finished agent until its group reports. The
+ * extension holds the notification built at completion, so a resume before
+ * the group reports cannot rewrite the answer it delivers.
+ */
+export class GroupJoinManager<T extends { id: string } = AgentRecord> {
+  private groups = new Map<string, AgentGroup<T>>();
   private agentToGroup = new Map<string, string>();
 
   constructor(
-    private deliverCb: DeliveryCallback,
+    private deliverCb: DeliveryCallback<T>,
     private groupTimeout = DEFAULT_TIMEOUT,
   ) {}
 
   /** Register a group of agent IDs that should be joined. */
   registerGroup(groupId: string, agentIds: string[]): void {
-    const group: AgentGroup = {
+    const group: AgentGroup<T> = {
       groupId,
       agentIds: new Set(agentIds),
       completedRecords: new Map(),
@@ -62,6 +67,13 @@ export class GroupJoinManager {
     return false;
   }
 
+  /** The agents whose results a group holds for a later notification. */
+  heldIds(): string[] {
+    const ids: string[] = [];
+    for (const group of this.groups.values()) if (!group.delivered) ids.push(...group.completedRecords.keys());
+    return ids;
+  }
+
   /**
    * Called when an agent completes.
    * Returns:
@@ -69,12 +81,15 @@ export class GroupJoinManager {
    * - 'held'      — result held, waiting for group completion
    * - 'delivered'  — this completion triggered the group notification
    */
-  onAgentComplete(record: AgentRecord): 'delivered' | 'held' | 'pass' {
+  onAgentComplete(record: T): 'delivered' | 'held' | 'pass' {
     const groupId = this.agentToGroup.get(record.id);
     if (!groupId) return 'pass';
 
     const group = this.groups.get(groupId);
     if (!group || group.delivered) return 'pass';
+    // A resumed run of an agent whose first result is still held: that one
+    // stays for the group, this one is reported on its own.
+    if (group.completedRecords.has(record.id)) return 'pass';
 
     group.completedRecords.set(record.id, record);
 
@@ -96,7 +111,7 @@ export class GroupJoinManager {
     return 'held';
   }
 
-  private onTimeout(group: AgentGroup): void {
+  private onTimeout(group: AgentGroup<T>): void {
     if (group.delivered) return;
     group.timeoutHandle = undefined;
 
@@ -121,7 +136,7 @@ export class GroupJoinManager {
     // Timeout will be started when the next straggler completes
   }
 
-  private deliver(group: AgentGroup, partial: boolean): void {
+  private deliver(group: AgentGroup<T>, partial: boolean): void {
     if (group.timeoutHandle) {
       clearTimeout(group.timeoutHandle);
       group.timeoutHandle = undefined;

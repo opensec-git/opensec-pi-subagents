@@ -413,6 +413,8 @@ interface ResumeOptions {
   onTurnEnd?: (turnCount: number) => void;
   /** The extension API for git calls (restoring a worktree). Default: the latest spawn's. */
   pi?: ExtensionAPI;
+  /** The resume call's description of the task, replacing the agent's. Omitted keeps it. */
+  description?: string;
   /**
    * The session context to reopen an evicted agent in. Without it, only an
    * agent still in memory can be resumed.
@@ -431,12 +433,12 @@ interface ResumeOptions {
    */
   onRecord?: (record: AgentRecord) => void;
   /**
-   * Background resume only: called synchronously when the run actually starts —
-   * immediately, or later from drainQueue. Callers wire per-run side effects
-   * (output-file streaming) here rather than at the call site, so a resume that
-   * is stopped while still queued never leaves a subscription behind: `abort()`
-   * drops a queued record without reaching `settle()`, which is what would have
-   * torn that subscription down.
+   * Called synchronously when the run actually starts — immediately, later
+   * from drainQueue, or once a reopened session exists. Callers wire per-run
+   * side effects (output-file streaming) here rather than at the call site, so
+   * a resume that is stopped while still queued never leaves a subscription
+   * behind: `abort()` drops a queued record without reaching `settle()`, which
+   * is what would have torn that subscription down.
    */
   onStarted?: () => void;
 }
@@ -2093,6 +2095,7 @@ export class AgentManager {
     }
     // Stopped while it was being prepared.
     if (record.status !== "queued") return record;
+    if (options?.description !== undefined) record.description = options.description;
     options?.onRecord?.(record);
 
     // Background resume: settle asynchronously and notify on completion exactly
@@ -2152,6 +2155,8 @@ export class AgentManager {
     record.resultConsumed = true;
     record.status = "running";
     record.startedAt = Date.now();
+    // The newest-first list is ordered by startedAt.
+    this.invalidateAgentCaches();
     record.completedAt = undefined;
     record.result = undefined;
     record.error = undefined;
@@ -2169,6 +2174,8 @@ export class AgentManager {
     const promise = (async () => {
       try {
         try { this.onStart?.(record); } catch { /* a start observer must not fail the run */ }
+        // Per-run side effects (output streaming, the activity tracker's session), as for a background resume.
+        try { options?.onStarted?.(); } catch { /* ignore caller wiring errors */ }
         if (signal?.aborted) this.abort(id);
         else signal?.addEventListener("abort", onParentAbort, { once: true });
         const { text, failure, aborted, steered } = abortController.signal.aborted ? { text: "" } : await this.svc().resumeAgent(session, prompt, {
@@ -2266,7 +2273,7 @@ export class AgentManager {
     const cwd = entry.cwd ?? (entry.baseCwd !== undefined && entry.baseCwd !== ctx.cwd ? entry.baseCwd : undefined);
 
     const spawnOptions: SpawnOptions = {
-      description: entry.description,
+      description: options?.description ?? entry.description,
       reuseId: entry.id,
       carry,
       reclaim: entry.handle !== undefined ? { handle: entry.handle, alias: entry.alias } : undefined,
@@ -2385,6 +2392,8 @@ export class AgentManager {
 
     record.status = "running";
     record.startedAt = Date.now();
+    // The newest-first list is ordered by startedAt.
+    this.invalidateAgentCaches();
     const runStart = messageCount(record.session);
     recordRunModel(record, record.session);
     const run = this.beginRun(id, record, occupiesPoolSlot(record) ? "background" : undefined);
@@ -2504,12 +2513,19 @@ export class AgentManager {
   }
 
   /**
-   * Resolve an `@name` from the prompt. Matches a top-level agent's handle
-   * case-insensitively, preferring one that can still be steered and otherwise
-   * the most recently started (which is the one a resume should continue), then
-   * falls back to an exact agent id so `@<agentId>` works too.
+   * Resolve an `@name` from the prompt. An exact agent id first, so
+   * `@<agentId>` works and no handle or alias can shadow an agent's id; then a
+   * top-level agent's handle case-insensitively, preferring one that can still
+   * be steered and otherwise the most recently started (which is the one a
+   * resume should continue).
    */
   resolveMention(name: string): MentionResolution | undefined {
+    const byId = this.agents.get(name);
+    if (byId?.parentAgentId === undefined && byId !== undefined && this.isVisible(byId)) return { kind: "live", record: byId };
+    // A tombstone only when no record holds the id: reopening one while its
+    // record still exists would fork the session.
+    const savedById = byId === undefined ? this.tombstones.get(name) : undefined;
+    if (savedById && isTopLevelTombstone(savedById)) return { kind: "tombstone", entry: savedById };
     const wanted = name.toLowerCase();
     let fallback: AgentRecord | undefined;
     for (const record of this.agents.values()) {
@@ -2521,13 +2537,11 @@ export class AgentManager {
       if (!fallback || record.startedAt > fallback.startedAt) fallback = record;
     }
     if (fallback) return { kind: "live", record: fallback };
-    const byId = this.agents.get(name);
-    if (byId?.parentAgentId === undefined && byId !== undefined && this.isVisible(byId)) return { kind: "live", record: byId };
     // Only once nothing live answers: a tombstone is a conversation to reopen,
     // and reopening one while its record still exists would fork the session.
     for (const entry of this.tombstones.values()) {
       if (!isTopLevelTombstone(entry)) continue;
-      if (entry.handle.toLowerCase() === wanted || entry.alias?.toLowerCase() === wanted || entry.id === name) {
+      if (entry.handle.toLowerCase() === wanted || entry.alias?.toLowerCase() === wanted) {
         return { kind: "tombstone", entry };
       }
     }
@@ -2714,6 +2728,10 @@ export class AgentManager {
       // A stopped record whose run has not settled still owns its session.
       if (this.isRunActive(id)) continue;
       if ((record.completedAt ?? 0) >= cutoff) continue;
+      // A nested child's only reader is its parent: keep it while the parent
+      // stays. The map is in spawn order, so the sweep that evicts the parent
+      // reaches its children after.
+      if (record.parentAgentId !== undefined && this.agents.has(record.parentAgentId)) continue;
       this.removeRecord(id, record);
     }
   }
@@ -2723,13 +2741,20 @@ export class AgentManager {
    * Called on session start/switch so tasks from a prior session don't persist.
    * Pass skipUnconsumed=true to preserve records the LLM hasn't read yet
    * (resultConsumed=false) — they will be evicted by the 10-minute cleanup timer instead.
+   * A nested child stays exactly while its parent does: the parent is its only
+   * reader, read or not. One pass reaches grandchildren too, as the map is in
+   * spawn order and a parent is visited before its children.
    */
   clearCompleted(skipUnconsumed = false): void {
     for (const [id, record] of this.agents) {
       if (this.isRunActive(id)) continue;
-      // Kept too: another session's agent that finished while that session was
-      // closed, until it is opened again and told (or the cleanup evicts it).
-      if (skipUnconsumed && !record.resultConsumed) continue;
+      if (record.parentAgentId !== undefined) {
+        if (this.agents.has(record.parentAgentId)) continue;
+      } else if (skipUnconsumed && !record.resultConsumed) {
+        // Kept too: another session's agent that finished while that session was
+        // closed, until it is opened again and told (or the cleanup evicts it).
+        continue;
+      }
       this.removeRecord(id, record);
     }
     // Unconditional: both callers are session boundaries (`session_start` and
