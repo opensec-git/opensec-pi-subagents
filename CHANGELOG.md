@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **README and `docs/rpc.md` match the code.** README gains the tool parameter tables, the CLI flag, every
+  `subagents.json` setting with its default, Model scope, the `pi.events` event table, the RPC channel list and the
+  `src/` map that `docs/rpc.md` and `docs/workflows.md` link to. `docs/rpc.md` names functions instead of line numbers,
+  and Project trust now states that only workflows run by name are gated, not `scriptPath` or inline `script`.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed
