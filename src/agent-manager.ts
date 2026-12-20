@@ -711,6 +711,7 @@ export function resumeStateOf(record: AgentRecord): AgentResumeState | undefined
     stopCause: record.status === "stopped" ? record.stopCause : undefined,
     handle: record.handle,
     alias: record.alias,
+    ownerSession: record.ownerSession,
     parentAgentId: record.parentAgentId,
     workflowId: record.workflowId,
     depth: record.depth,
@@ -1200,6 +1201,16 @@ export class AgentManager {
   }
 
   /**
+   * The run has ended on its own; what is left is its settle (committing the
+   * worktree), not a tool ignoring the stop. Abandoning it now would run that
+   * cleanup a second time beside the first and report a stop it honoured.
+   */
+  private endStopGrace(run: LiveRun): void {
+    if (run.graceTimer) clearTimeout(run.graceTimer);
+    run.graceTimer = undefined;
+  }
+
+  /**
    * Settle a stopped run that did not end within the grace period. Its record
    * stays "stopped" — and resumable: a resume reopens the conversation from its
    * session file, since the in-memory session is still stuck in the tool.
@@ -1548,12 +1559,15 @@ export class AgentManager {
         record.status = "stopped";
         record.completedAt = Date.now();
       }
+      this.endStopGrace(run);
       // Free the slot before the git cleanup, so the queue need not wait on it.
       this.releaseRunSlot(run);
       this.drainQueue();
       try {
         record.worktreeResult = await svc.cleanupWorktree(pi, baseCwd, wt, options.description);
       } catch { /* best effort */ }
+      // An inline caller returns the stopped record itself, as on every other foreground settle.
+      if (record.isBackground === false) record.resultConsumed = true;
       this.endRun(run);
     };
 
@@ -1725,6 +1739,7 @@ export class AgentManager {
         // Abandoned after a stop it ignored: the record was settled without
         // this run, and may already belong to a newer one.
         if (run.abandoned) return responseText;
+        this.endStopGrace(run);
         record.maxTurns = maxTurns;
         record.modelNote ??= modelNote;
         // Don't overwrite status if externally stopped via abort()
@@ -1780,6 +1795,7 @@ export class AgentManager {
       })
       .catch(async (err) => {
         if (run.abandoned) return "";
+        this.endStopGrace(run);
         // Don't overwrite status if externally stopped via abort()
         if (record.status !== "stopped") {
           record.status = "error";
@@ -2043,9 +2059,10 @@ export class AgentManager {
     // "Agent is already processing", or lets the old settle path overwrite the
     // new run's status, append its worktree note to the new result and remove
     // the worktree under it. Wait for it, then check again: another resume may
-    // have claimed the record meanwhile.
+    // have claimed the record meanwhile — or reopened the agent, replacing the
+    // record with a new one that this resume must not remove and reopen again.
     await this.waitForSettle(record);
-    if (isBusy(record)) return undefined;
+    if (this.agents.get(id) !== record || isBusy(record)) return undefined;
 
     // Its last run settled, but the session is still inside it: a tool that
     // ignored the stop (the run was abandoned) or the watchdog. Prompting it
@@ -2089,6 +2106,8 @@ export class AgentManager {
         record.status = before.status;
         record.completedAt = before.completedAt;
       }
+      // Nothing ran: the session goes back to being released on schedule.
+      this.scheduleRelease(record);
       throw err;
     }
     // Stopped while it was being prepared.
@@ -2204,6 +2223,7 @@ export class AgentManager {
         salvagePartial(record, runStart);
       }
       signal?.removeEventListener("abort", onParentAbort);
+      this.endStopGrace(run);
       this.abortOwnedChildren(id);
       await this.finishResumedWorktree(record);
       // Completion observers never replace the inline result: endRun guards them.
@@ -2428,6 +2448,7 @@ export class AgentManager {
     };
     run.onAbandon = windDown;
     const settle = async () => {
+      this.endStopGrace(run);
       await windDown();
       this.endRun(run);
     };
@@ -2526,7 +2547,7 @@ export class AgentManager {
     // Only once nothing live answers: a tombstone is a conversation to reopen,
     // and reopening one while its record still exists would fork the session.
     for (const entry of this.tombstones.values()) {
-      if (!isTopLevelTombstone(entry)) continue;
+      if (!isTopLevelTombstone(entry) || !this.isVisible(entry)) continue;
       if (entry.handle.toLowerCase() === wanted || entry.alias?.toLowerCase() === wanted || entry.id === name) {
         return { kind: "tombstone", entry };
       }
@@ -2534,7 +2555,11 @@ export class AgentManager {
     return undefined;
   }
 
-  /** The resume state of an evicted agent, by id. */
+  /**
+   * The resume state of an evicted agent, by id, whichever session it belongs
+   * to: an owner's nested tools and the workflow host reach their children by
+   * id. Top-level surfaces check {@link isVisible} on it.
+   */
   findTombstone(id: string): AgentResumeState | undefined {
     return this.tombstones.get(id);
   }
@@ -2555,9 +2580,11 @@ export class AgentManager {
     }
   }
 
-  /** Evicted top-level agents whose conversation can still be reopened, newest first. */
+  /** Evicted top-level agents of the session the surfaces show whose conversation can still be reopened, newest first. */
   listTombstones(): AgentTombstone[] {
-    return [...this.tombstones.values()].filter(isTopLevelTombstone).sort((a, b) => b.completedAt - a.completedAt);
+    return [...this.tombstones.values()]
+      .filter((entry): entry is AgentTombstone => isTopLevelTombstone(entry) && this.isVisible(entry))
+      .sort((a, b) => b.completedAt - a.completedAt);
   }
 
   /** Read-only cached view of visible agents, newest first (do not mutate). */
@@ -2630,10 +2657,14 @@ export class AgentManager {
     record.completedAt = Date.now();
     if (record.isBackground === false) record.resultConsumed = true;
     this.notifyComplete(record);
+    // A resume stopped before it ran leaves a finished session to release again.
+    this.scheduleRelease(record);
   }
 
   /** Dispose a record's session and remove it from the map. */
   private removeRecord(id: string, record: AgentRecord): void {
+    // A stale caller must not take a newer record of the same agent with it.
+    if (this.agents.get(id) !== record) return;
     this.tombstone(record);
     this.cancelRelease(record);
     // Already shut down and disposed: once is all a session's extensions get.
@@ -2758,15 +2789,11 @@ export class AgentManager {
   /** Abort all running and queued agents immediately (`cause`: see {@link abort}). */
   abortAll(cause?: StopCause): number {
     let count = 0;
-    // Clear queued agents first
+    // Clear queued agents first: those waiting for a slot, and a resume still
+    // being prepared (restoring its worktree), which is "queued" in no queue.
     const queued: AgentRecord[] = [];
-    for (const entry of this.bgQueue.values()) {
-      const r = this.agents.get(entry.id);
-      if (r?.status === "queued") queued.push(r);
-    }
-    for (const entry of this.fgQueue.values()) {
-      const r = this.agents.get(entry.id);
-      if (r?.status === "queued") queued.push(r);
+    for (const r of this.agents.values()) {
+      if (r.status === "queued") queued.push(r);
     }
     this.clearQueue();
     for (const record of queued) {

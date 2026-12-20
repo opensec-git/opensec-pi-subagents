@@ -1402,7 +1402,8 @@ export default function (pi: ExtensionAPI) {
       .filter((d) => manager.getRecord(d.id as string) === undefined && !manager.isRunActive(d.id as string));
     for (const data of crashed) writeEntry(currentSession, RECORD_ENTRY_TYPE, data);
     const entries = crashed.length === 0 ? branch : [...branch, ...crashed.map((data) => ({ type: "custom", customType: RECORD_ENTRY_TYPE, data }))];
-    manager.restoreTombstones(resumeStatesFromEntries(entries));
+    // This session's, whichever file wrote them: a fork's entries name the session it was forked from.
+    manager.restoreTombstones(resumeStatesFromEntries(entries).map((state) => ({ ...state, ownerSession: currentSession })));
     // Results of this session's agents that finished while another session
     // was open, recorded here for delivery now.
     const pendingResults = deliverPendingResults(branch);
@@ -1914,6 +1915,9 @@ export default function (pi: ExtensionAPI) {
     } else {
       manager.abortAll("session-end");
     }
+    // Taken before the wait below: a send armed earlier (by the aborted turn's
+    // `agent_end`) can fire during it, taking these into the torn-down session.
+    const undelivered = outbox.pendingIds();
     // A stopped worktree agent still commits its changes to a branch while it
     // settles; dispose() does not wait for that, and the process may exit next.
     await manager.awaitWorktreeCleanup(15_000, kept.size > 0 ? new Set(interrupted.map(r => r.id)) : undefined);
@@ -1928,7 +1932,7 @@ export default function (pi: ExtensionAPI) {
     // interrupted parent): marked pending in the session they belong to, so
     // its next start (a switch back, a restart) delivers them like any result
     // that landed while another session was open.
-    for (const id of outbox.pendingIds()) {
+    for (const id of new Set([...undelivered, ...outbox.pendingIds()])) {
       const record = manager.getRecord(id);
       if (record && isTopLevelAgent(record) && !record.resultConsumed && !manager.isRunActive(id)) appendRecordEntry(record, true);
     }
@@ -3321,7 +3325,8 @@ Terse command-style prompts produce shallow, generic work.
         const resolved = live ? undefined : manager.resolveMention(params.resume);
         // An exact id also finds a top-level agent recorded without a handle.
         const byId = live || resolved ? undefined : manager.findTombstone(params.resume);
-        const evicted = resolved?.kind === "tombstone" ? resolved.entry : byId && isTopLevelAgent(byId) ? byId : undefined;
+        const evicted = resolved?.kind === "tombstone" ? resolved.entry
+          : byId && isTopLevelAgent(byId) && manager.isVisible(byId) ? byId : undefined;
         const target = live && isTopLevelAgent(live) ? live : evicted;
         if (!target) {
           return errorResult(
@@ -4264,7 +4269,7 @@ Terse command-style prompts produce shallow, generic work.
   /** A finished top-level agent of this session whose record was released, by id or handle. */
   function evictedTopLevelAgent(ref: string): AgentResumeState | undefined {
     const byId = manager.findTombstone(ref);
-    if (byId) return isTopLevelAgent(byId) ? byId : undefined;
+    if (byId) return isTopLevelAgent(byId) && manager.isVisible(byId) ? byId : undefined;
     const resolved = manager.resolveMention(ref);
     return resolved?.kind === "tombstone" ? resolved.entry : undefined;
   }
