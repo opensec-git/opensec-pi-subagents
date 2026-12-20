@@ -10,7 +10,10 @@
  * from the session's saved state; subagents do not inherit the tool; the Agent
  * tool's description names it.
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type * as AgentRunnerModule from "../src/agent-runner.js";
 
 vi.mock("../src/agent-runner.js", async () => {
@@ -94,17 +97,85 @@ describe("formatAgentList", () => {
     expect(text).toContain("last session write 30s ago");
     expect(text).toContain("12 tool uses");
     expect(text).toContain("next: steer_subagent to redirect it");
-    expect(text).toMatch(/- a2 .* ended 2026-11-24T12:59Z \(1m ago\).*next: Agent\(\{ resume \}\) continues it with its context/);
+    expect(text).toMatch(/- a2 .* ended 2026-11-24T12:59Z \(1m ago\).*next: Agent\(\{ resume, prompt, description \}\) continues it with its context/);
   });
 
   it("notes a repeat call that found nothing new while agents run, and only then", () => {
     const running = [agent({ id: "r", status: "running", result: "none" })];
     const sig = listSignature(running);
-    expect(formatAgentList(running, { now: NOW, previousSignature: sig })).toContain("Nothing changed since your last list_subagents call");
-    expect(formatAgentList(running, { now: NOW })).not.toContain("Nothing changed");
+    expect(formatAgentList(running, { now: NOW, previousSignature: sig })).toContain("No agent changed status or result since your last list_subagents call");
+    expect(formatAgentList(running, { now: NOW })).not.toContain("No agent changed");
     const settled = [agent({ id: "r" })];
-    expect(formatAgentList(settled, { now: NOW, previousSignature: listSignature(settled) })).not.toContain("Nothing changed");
-    expect(formatAgentList(settled, { now: NOW, previousSignature: sig })).not.toContain("Nothing changed");
+    expect(formatAgentList(settled, { now: NOW, previousSignature: listSignature(settled) })).not.toContain("No agent changed");
+    expect(formatAgentList(settled, { now: NOW, previousSignature: sig })).not.toContain("No agent changed");
+  });
+
+  // The signature leaves out tool uses and session writes on purpose (a model
+  // that lists to wait must not see progress), so the note may not claim that
+  // nothing changed at all.
+  it("does not claim nothing changed when only tool uses did", () => {
+    const sig = listSignature([agent({ id: "r", status: "running", result: "none", toolUses: 1 })]);
+    const text = formatAgentList([agent({ id: "r", status: "running", result: "none", toolUses: 7 })], { now: NOW, previousSignature: sig });
+    expect(text).toContain("7 tool uses");
+    expect(text).toContain("No agent changed status or result");
+    expect(text).not.toContain("Nothing changed");
+  });
+
+  it("shows a spawn's name beside the type handle", () => {
+    const text = formatAgentList([agent({ id: "a1", handle: "explore", alias: "auth-audit", status: "running", result: "none" })], { now: NOW });
+    expect(text).toContain("- a1 (@auth-audit, @explore) · general-purpose · running");
+  });
+
+  it("spells every resume call it recommends with the required description", () => {
+    const text = formatAgentList([agent({ id: "f", status: "error" }), agent({ id: "ok" })], { now: NOW });
+    expect(text).toContain('Agent({ resume: "<id>", prompt, description })');
+    expect(text).not.toMatch(/Agent\(\{ resume \}\)|resume: "<id>", prompt \}/);
+    expect(lineOf(text, "f")).toContain("next: Agent({ resume, prompt, description }) continues it with its context");
+    expect(lineOf(text, "ok")).toContain("next: Agent({ resume, prompt, description }) continues it");
+  });
+
+  it("offers no resume for an agent with nothing to resume", () => {
+    const text = formatAgentList(
+      [
+        agent({ id: "no-session", status: "error", resumable: false }),
+        agent({ id: "done-no-session", resumable: false }),
+        agent({ id: "gone", status: "stopped", result: "released", released: true, resumable: false }),
+      ],
+      { now: NOW },
+    );
+    expect(lineOf(text, "no-session")).toContain("next: it has no session to resume");
+    expect(lineOf(text, "done-no-session")).toContain("next: get_subagent_result rereads its result");
+    expect(lineOf(text, "done-no-session")).not.toContain("resume");
+    expect(lineOf(text, "gone")).toContain("its saved session is gone");
+    expect(lineOf(text, "gone")).not.toContain("resume");
+    expect(lineOf(text, "gone")).not.toContain("get_subagent_result reads it");
+  });
+
+  describe("agents beyond the limit", () => {
+    const done = (n: number, status = "completed") =>
+      Array.from({ length: n }, (_, i) => agent({ id: `${status}-${i}`, status, completedAt: NOW - i * 1000 }));
+    const moreLine = (text: string) => text.split("\n").find(l => l.includes("not shown")) ?? "";
+
+    it("suggests a larger limit below the maximum", () => {
+      expect(moreLine(formatAgentList(done(40), { now: NOW }))).toBe("(10 older agents not shown: pass a larger limit.)");
+    });
+
+    it("says the maximum is reached at the cap, however large the limit asked for", () => {
+      for (const limit of [500, 1000]) {
+        expect(moreLine(formatAgentList(done(600), { now: NOW, limit }))).toBe("(100 older agents not shown: 500 is the most one call lists.)");
+      }
+    });
+
+    it("points to a status filter only when one would narrow the hidden agents", () => {
+      const mixed = [...done(300), ...done(300, "error")];
+      expect(moreLine(formatAgentList(mixed, { now: NOW, limit: 500 }))).toBe(
+        "(100 older agents not shown: 500 is the most one call lists; a status filter narrows them.)",
+      );
+      expect(moreLine(formatAgentList(mixed, { now: NOW, limit: 500, filter: "failed" }))).toBe("");
+      expect(moreLine(formatAgentList(mixed, { now: NOW }))).toBe(
+        "(570 older agents not shown: pass a larger limit, or a status filter.)",
+      );
+    });
   });
 });
 
@@ -218,8 +289,8 @@ describe("list_subagents through the extension", () => {
     controllableRuns();
     const b = await boot();
     await spawn(b, b.parentCtx, "alpha");
-    expect(await list(b, b.parentCtx)).not.toContain("Nothing changed");
-    expect(await list(b, b.parentCtx)).toContain("Nothing changed");
+    expect(await list(b, b.parentCtx)).not.toContain("No agent changed");
+    expect(await list(b, b.parentCtx)).toContain("No agent changed");
   });
 
   it("restores agents from every entry when a damaged line cut the branch short", async () => {
@@ -248,12 +319,15 @@ describe("list_subagents through the extension", () => {
   });
 
   it("lists an agent whose record was released, from the session's saved state", async () => {
+    const sessionFile = join(tmpdir(), `list-released-${process.pid}.jsonl`);
+    writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: "s", timestamp: new Date(0).toISOString(), cwd: "/" })}\n`);
+    onTestFinished(() => rmSync(sessionFile, { force: true }));
     const b = await boot([{
       type: "custom",
       customType: RECORD_ENTRY_TYPE,
       data: {
         id: "agent-9", type: "Explore", description: "audit parser", status: "completed",
-        resume: { id: "agent-9", type: "Explore", description: "audit parser", sessionFile: "/tmp/none.jsonl", completedAt: NOW, handle: "explore", status: "completed" },
+        resume: { id: "agent-9", type: "Explore", description: "audit parser", sessionFile, completedAt: NOW, handle: "explore", status: "completed" },
       },
     }]);
     const line = lineOf(await list(b, b.parentCtx), "agent-9");
