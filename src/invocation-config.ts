@@ -74,7 +74,16 @@ let allowModelOverride = false;
 export function isModelOverrideAllowed(): boolean { return allowModelOverride; }
 export function setModelOverrideAllowed(b: boolean): void { allowModelOverride = b; }
 
+/**
+ * Marks a spawn that must run in the background whatever the agent file says.
+ * A symbol, so a model's JSON arguments can never carry it. Set only by the
+ * mention clone (mention-clone.ts), whose session is discarded right after the
+ * call: a foreground result would be returned to it and reach nobody.
+ */
+export const FORCE_BACKGROUND: unique symbol = Symbol("pi-subagents:force-background");
+
 interface AgentInvocationParams {
+  [FORCE_BACKGROUND]?: boolean;
   /**
    * Untyped like `isolation` below: the tool schemas offer these only under
    * `allowModelOverride`, which erases the inferred type, and RPC payloads
@@ -178,7 +187,8 @@ export function resolveAgentInvocationConfig(
     thinking: (agentConfig?.thinking ?? params.thinking) as ThinkingLevel | undefined,
     maxTurns: agentConfig?.maxTurns ?? params.max_turns,
     inheritContext: agentConfig?.inheritContext ?? params.inherit_context ?? false,
-    runInBackground: agentConfig?.runInBackground ?? params.run_in_background ?? opts?.defaultRunInBackground ?? false,
+    runInBackground: rawParams[FORCE_BACKGROUND] === true
+      || (agentConfig?.runInBackground ?? params.run_in_background ?? opts?.defaultRunInBackground ?? false),
     isolated: agentConfig?.isolated ?? params.isolated ?? false,
     isolation,
     // Undefined rather than an empty object when nothing was overridden: callers

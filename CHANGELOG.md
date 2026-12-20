@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`@mention` starts deliver their result headlessly and honour the agent file.** Under print and JSON mode (a prompt
+  piped to `pi -p`, or an SDK host), a mention that starts an agent now lets the main agent's turn run with a note
+  naming the agent, so the headless hold waits for it and its result is printed; before, pi exited having printed
+  nothing. A mention of an agent whose file sets `run_in_background: false` now runs it in the background, so its result
+  reaches the main session, and mention starts apply the file's `inherit_context`. A `--subagents-workflow-file` run
+  under `pi -p` now hands its result to the main agent instead of leaving it for a next turn that never comes.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

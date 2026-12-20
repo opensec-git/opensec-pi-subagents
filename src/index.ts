@@ -32,7 +32,7 @@ import { GroupJoinManager } from "./group-join.js";
 import { refusal as holdRefusal, runClock as holdRunClock, readHoldConfig } from "./headless-hold.js";
 import { isModelOverrideAllowed, isolationParam, resolveAgentInvocationConfig, resolveJoinMode, setModelOverrideAllowed } from "./invocation-config.js";
 import { DEFAULT_LIST_LIMIT, formatAgentList, LIST_FILTERS, type ListedAgent, type ListFilter, listSignature, MAX_LIST_LIMIT } from "./list-subagents.js";
-import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
+import { agentMentionReminder, describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
 import { describeModel, type ModelRegistry, resolveModel, resolveModelDetailed, unresolvedModelNote, unresolvedReason } from "./model-resolver.js";
 import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
@@ -1478,6 +1478,20 @@ export default function (pi: ExtensionAPI) {
     runWorkflowFlag(ctx);
   });
 
+  // Start a mentioned agent the direct way. runAgent resolves model, thinking,
+  // max turns and `isolated` from the agent's own config when the spawn omits
+  // them, but not `inherit_context`: an RPC caller decides that one itself. A
+  // mention is the user starting the agent from this session, so the file does,
+  // reloaded first as the spawn reloads it, so a mid-session edit is not missed.
+  const startMentioned = (ctx: ExtensionContext, type: string, message: string) => {
+    reloadCustomAgents();
+    return spawnTopLevel(pi, ctx, type, message, {
+      description: describeMention(message),
+      isBackground: true,
+      inheritContext: getAgentConfig(type)?.inheritContext,
+    });
+  };
+
   /** Agent types `@` can start, in the shape the roster wants. */
   const mentionTypes = (): TypeInfo[] =>
     getAvailableTypes().map(name => ({ name, description: getAgentConfig(name)?.description ?? name }));
@@ -1507,10 +1521,12 @@ export default function (pi: ExtensionAPI) {
     // different path). The agent would detach, `ctx.ui.notify` is a no-op
     // outside the TUI, and print mode would exit having printed nothing.
     //
-    // `model` mode has none of that problem: it queues a reminder and lets the
-    // turn run, so the answer is the model's own, printed as usual. It is the
-    // only branch allowed to act headlessly; everything else falls through to
-    // the main model exactly as it did before mentions existed.
+    // `model` mode has none of that problem: off the TUI it does not run the
+    // clone, it appends the reminder to the prompt and lets the turn run, so the
+    // main model starts the agent, the hold waits for it, and the answer is
+    // printed as usual. It is the only branch allowed to act headlessly;
+    // everything else falls through to the main model exactly as it did before
+    // mentions existed.
     const canDispatchDirectly = ctx.mode === "tui";
     if (!canDispatchDirectly && getAgentMentionMode() !== "model") return { action: "continue" };
 
@@ -1639,6 +1655,15 @@ export default function (pi: ExtensionAPI) {
     // conversation instead (mention-clone.ts): same messages, same system
     // prompt, off-screen, holding only the `Agent` tool. Nothing reaches the
     // chat, and what it starts is an ordinary top-level agent.
+    if (getAgentMentionMode() === "model" && !canDispatchDirectly) {
+      // Off the TUI the main model takes the turn itself, Claude Code's way
+      // (see the guard above). User text first, reminder after.
+      return {
+        action: "transform",
+        text: `${mention.message}\n\n${agentMentionReminder(type)}`,
+        ...(event.images && { images: event.images }),
+      };
+    }
     if (getAgentMentionMode() === "model") {
       const label = `@${handleBase(type)}`;
       // "Prompting", not "Starting": in this mode nothing starts until the
@@ -1676,10 +1701,7 @@ export default function (pi: ExtensionAPI) {
           // agent the direct way rather than leaving the user with a toast and
           // nothing running.
           try {
-            const id = spawnTopLevel(pi, ctx, type, mention.message, {
-              description: describeMention(mention.message),
-              isBackground: true,
-            });
+            const id = startMentioned(ctx, type, mention.message);
             // Same reason as the direct path below: the agent may still be
             // starting, and a failure there must reach this catch.
             await manager.awaitStartup(id);
@@ -1699,15 +1721,10 @@ export default function (pi: ExtensionAPI) {
     }
 
     try {
-      // Nothing else to pass: runAgent resolves model, thinking and max turns
-      // from the agent's own config when the spawn omits them, and the
-      // manager's onStart/onComplete callbacks own the widget, the fleet list
-      // and the completion notification — the same contract the scheduler and
-      // cross-extension RPC spawns run under.
-      const id = spawnTopLevel(pi, ctx, type, mention.message, {
-        description: describeMention(mention.message),
-        isBackground: true,
-      });
+      // The manager's onStart/onComplete callbacks own the widget, the fleet
+      // list and the completion notification — the same contract the scheduler
+      // and cross-extension RPC spawns run under.
+      const id = startMentioned(ctx, type, mention.message);
       // The agent may still be starting (a worktree copy is an awaited git
       // call) — report a failure that lands there as a failed start, not as a
       // "Started" toast for an agent that never ran.
@@ -4248,6 +4265,12 @@ Terse command-style prompts produce shallow, generic work.
       // entry (same layout), and the outcome is handed to the model as context
       // for its next turn rather than forcing one.
       pi.appendEntry<WorkflowEntryData>(WORKFLOW_ENTRY_TYPE, workflowEntryData(task));
+      // Headless there is no next turn: the hold waits for this run and then
+      // settles, so the outcome goes through the outbox it delivers from.
+      if (holdIsPrint(ctx)) {
+        notifyWorkflowFinished(task);
+        return;
+      }
       pi.sendMessage({
         customType: "workflow-result",
         content: formatWorkflowNotification(task),

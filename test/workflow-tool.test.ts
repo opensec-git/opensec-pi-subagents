@@ -1339,6 +1339,32 @@ describe("--subagents-workflow-file", () => {
     expect(String(sent![0].content)).toContain("<result>all clear</result>");
   });
 
+  it("under print mode, hands the result to the held run instead of a next turn that never comes", async () => {
+    // A `nextTurn` message is not a pending message, so the headless hold saw
+    // no running work and nothing queued, settled, and pi exited with the
+    // result only in the session entry.
+    const path = join(hermetic.dir, "flow.js");
+    writeFileSync(path, `${fileScript}return "all clear";\n`);
+    const booted = makePi({ [WORKFLOW_FILE_FLAG]: path });
+    subagentsExtension(booted.pi);
+    const printCtx = ctx({ mode: "print", cwd: hermetic.dir });
+
+    await booted.lifecycle.get("session_start")?.({}, printCtx);
+    // The main agent's turn ends while the run is still going.
+    const settled = await booted.lifecycle.get("agent_before_settle")?.(
+      { outcome: "completed", entries: [], context: { pendingMessages: [] } },
+      printCtx,
+    );
+
+    expect(settled?.continue, "the hold has to continue the run with the result").toBe(true);
+    const notice = settled.entries.find((e: any) => e.customType === "subagent-notification");
+    expect(String(notice?.content)).toContain("<result>all clear</result>");
+    expect(booted.pi.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ customType: "workflow-result" }),
+      expect.anything(),
+    );
+  });
+
   it("renders the persisted entry through the shared workflow card layout", async () => {
     const booted = makePi();
     subagentsExtension(booted.pi);
