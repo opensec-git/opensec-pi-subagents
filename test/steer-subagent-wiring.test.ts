@@ -174,3 +174,36 @@ describe("steer_subagent once the session exists", () => {
     await lifecycle.get("session_shutdown")?.();
   });
 });
+
+// Every steer that goes through `AgentManager.steer` (an `@handle` mention, the
+// conversation viewer, the fleet list) announces itself from the manager's
+// `onSteer` observer, once.
+describe("steering through the manager", () => {
+  it("emits subagents:steered once for an @handle steer", async () => {
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+    const run = heldRun();
+
+    const r = await tools.get("Agent").execute(
+      "tc-spawn",
+      { prompt: "go", description: "mention steer agent", subagent_type: "Explore", run_in_background: true },
+      undefined,
+      undefined,
+      ctx(),
+    );
+    const id = /Agent ID: (\S+)/.exec(textOf(r))![1];
+    await flush();
+    const sessionSteer = vi.fn().mockResolvedValue(undefined);
+    run.create(fakeSession({ steer: sessionSteer }));
+    await flush();
+
+    const result = await lifecycle.get("input")({ type: "input", text: "@explore look at the RPC path", source: "interactive" }, ctx());
+
+    expect(result).toEqual({ action: "handled" });
+    expect(sessionSteer).toHaveBeenCalledWith("look at the RPC path");
+    const steered = pi.events.emit.mock.calls.filter((c: any[]) => c[0] === "subagents:steered");
+    expect(steered).toEqual([["subagents:steered", { id, message: "look at the RPC path" }]]);
+
+    await lifecycle.get("session_shutdown")?.();
+  });
+});

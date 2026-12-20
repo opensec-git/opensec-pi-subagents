@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`subagents:rpc:*` channels.** `stop` now replies once the stopped agent and the agents it owns have settled, at
+  most 5 s, as `{ settled }`, so a tool call still in flight cannot land after it (upstream #443). `spawn` now strips
+  `reuseId`, so a caller cannot choose the agent's id. A request answers at most once, and a spawn whose session is
+  replaced during startup no longer throws. Steering from the conversation viewer or the fleet list now emits
+  `subagents:steered`.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

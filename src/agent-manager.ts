@@ -45,6 +45,8 @@ export type OnAgentCompact = (record: AgentRecord, info: CompactionInfo) => void
  */
 export type OnAgentUsage = (record: AgentRecord, usage: LifetimeUsage) => void;
 export type CompactionInfo = { reason: "manual" | "threshold" | "overflow"; tokensBefore: number };
+/** A message was accepted by `steer()`: delivered now, or queued until the session exists. */
+export type OnAgentSteer = (record: AgentRecord, message: string) => void;
 
 /** What the extension instance observes of the manager's agents. */
 export interface ManagerObservers {
@@ -54,6 +56,7 @@ export interface ManagerObservers {
   onSession?: OnAgentStart;
   onCompact?: OnAgentCompact;
   onUsage?: OnAgentUsage;
+  onSteer?: OnAgentSteer;
 }
 
 /**
@@ -769,6 +772,7 @@ export class AgentManager {
   private onSession?: OnAgentStart;
   private onCompact?: OnAgentCompact;
   private onUsage?: OnAgentUsage;
+  private onSteer?: OnAgentSteer;
   private maxConcurrent: number;
   private maxConcurrentForeground = DEFAULT_MAX_CONCURRENT_FOREGROUND;
   /** Base repos worktrees were created from — so dispose() can prune them all,
@@ -877,6 +881,7 @@ export class AgentManager {
     this.onSession = observers.onSession;
     this.onCompact = observers.onCompact;
     this.onUsage = observers.onUsage;
+    this.onSteer = observers.onSteer;
   }
 
   /** Run new work with these module functions; see {@link ManagerServices}. */
@@ -2479,7 +2484,7 @@ export class AgentManager {
    * current tool execution and appears as a user message. If the session isn't
    * ready yet, the message is queued on `pendingSteers` and flushed when the
    * session is created. Returns false if the agent can't accept steering
-   * (unknown id, or no longer running/queued).
+   * (unknown id, or no longer running/queued). Fires `onSteer` when it accepts.
    */
   steer(id: string, message: string): boolean {
     const record = this.agents.get(id);
@@ -2491,6 +2496,7 @@ export class AgentManager {
       if (!record.pendingSteers) record.pendingSteers = [];
       record.pendingSteers.push(message);
     }
+    try { this.onSteer?.(record, message); } catch { /* an observer must not fail the steer */ }
     return true;
   }
 
@@ -2835,6 +2841,48 @@ export class AgentManager {
       if (pending.length === 0) break;
       await Promise.allSettled(pending);
     }
+  }
+
+  /**
+   * Resolve once `id`'s run and the runs of every agent it owns, directly or
+   * transitively, have settled: true then, or false if `timeoutMs` passes
+   * first. Reads promises, not status: `abort()` marks a record "stopped" at
+   * once, while a tool call that ignores the signal can still be running.
+   *
+   * Loops to a fixed point, as `waitForAll` does: a parent stops its children
+   * only when it settles, and a descendant can be spawned while the tree unwinds.
+   */
+  async waitForSettled(id: string, timeoutMs: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); });
+    const settled = (async () => {
+      let seen = new Set<Promise<unknown>>();
+      while (true) {
+        const pending = new Set<Promise<unknown>>();
+        for (const record of this.agents.values()) {
+          if (!this.isInTree(record, id)) continue;
+          const startup = this.startups.get(record.id);
+          if (startup) pending.add(startup);
+          if (record.promise) pending.add(record.promise);
+        }
+        if ([...pending].every(p => seen.has(p))) return true;
+        seen = pending;
+        await Promise.allSettled(pending);
+      }
+    })();
+    try {
+      return await Promise.race([settled, expired]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Whether `record` is `rootId` itself or one of the agents it owns. */
+  private isInTree(record: AgentRecord, rootId: string): boolean {
+    for (let r: AgentRecord | undefined = record; r; r = r.parentAgentId ? this.agents.get(r.parentAgentId) : undefined) {
+      if (r.id === rootId) return true;
+    }
+    return false;
   }
 
   /**

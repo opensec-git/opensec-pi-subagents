@@ -1179,12 +1179,21 @@ export default function (pi: ExtensionAPI) {
     if (reportUsage && ownedHere(record)) pendingUsage.add(usage);
   }
 
+  function onAgentSteer(record: AgentRecord, message: string): void {
+    if (disposed || !isTopLevelAgent(record) || !ownedHere(record)) return;
+    // Every steer through `manager.steer`: an `@handle` mention, the
+    // conversation viewer and the fleet list. The steer tool delivers to the
+    // session itself and emits on its own.
+    pi.events.emit("subagents:steered", { id: record.id, message });
+  }
+
   const managerObservers: ManagerObservers = {
     onComplete: onAgentComplete,
     onStart: onAgentStart,
     onSession: appendRunningEntry,
     onCompact: onAgentCompact,
     onUsage: onAgentUsage,
+    onSteer: onAgentSteer,
   };
 
   /**
@@ -1265,6 +1274,9 @@ export default function (pi: ExtensionAPI) {
     delete safeOptions.reclaim;
     // Internal to a reopen, like `reclaim`: it seeds an agent's lifetime figures.
     delete safeOptions.carry;
+    // Internal to a reopen too: it picks the agent's id. A forged one could
+    // shadow a resumable agent's id and lands in temp-directory and branch names.
+    delete safeOptions.reuseId;
     // A caller's model and thinking level are per-call overrides, which
     // `allowModelOverride` (off by default) refuses on every spawn path: the
     // agent then runs on the parent's current model and level, or its agent
@@ -1433,6 +1445,7 @@ export default function (pi: ExtensionAPI) {
           // itself off `getRecord`, and reports the refusal instead of the
           // "Agent not found" a false from here used to be read as.
           abort: (id) => manager.abort(id),
+          waitForSettled: (id, timeoutMs) => manager.waitForSettled(id, timeoutMs),
           consumeResult: (id) => {
             const record = resolveAgentRef(id);
             // Same guard as get_subagent_result: a running agent has no result
@@ -1547,7 +1560,6 @@ export default function (pi: ExtensionAPI) {
         // this message is still relayed even if the LLM read its last answer.
         record.resultConsumed = false;
         manager.steer(record.id, mention.message);
-        pi.events.emit("subagents:steered", { id: record.id, message: mention.message });
         ctx.ui.notify(`Sent to ${target}`, "info");
         return { action: "handled" };
       }
