@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A failed, aborted or cut-off subagent run is no longer reported as completed, or with an earlier run's answer.**
+  A child whose own extension aborted it, or that died right after a tool call, now ends as an error naming the reason,
+  with no structured-output retry after it. A run whose last turn fails after compaction is an error too. A resumed
+  agent no longer returns the first run's structured payload, and `get_subagent_result` for a released agent reads
+  only its last run. A StructuredOutput payload that fails the schema is reported as a mismatch, not as no call.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

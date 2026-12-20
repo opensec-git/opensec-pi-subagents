@@ -2113,6 +2113,8 @@ export class AgentManager {
       record.isBackground = true;
       record.resultConsumed = false;
       record.result = undefined;
+      record.structuredJson = undefined;
+      record.structuredRetried = undefined;
       record.error = undefined;
       record.stopCause = undefined;
       record.completedAt = undefined;
@@ -2154,6 +2156,8 @@ export class AgentManager {
     record.startedAt = Date.now();
     record.completedAt = undefined;
     record.result = undefined;
+    record.structuredJson = undefined;
+    record.structuredRetried = undefined;
     record.error = undefined;
     record.stopCause = undefined;
 
