@@ -56,7 +56,9 @@ interface ParsedAgentFile {
 }
 
 const readAgentDirectory = createDiscoveryCache(
-  (path) => readdirSync(path).filter(f => f.endsWith(".md")),
+  // Sorted: Bun returns raw directory order where Node sorts, and the order
+  // decides which file wins a name clash and how agents are listed.
+  (path) => readdirSync(path).filter(f => f.endsWith(".md")).sort(),
   64,
 );
 const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
@@ -73,7 +75,12 @@ const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
       description: str(fm.description),
       builtinToolNames,
       extSelectors,
-      disallowedTools: csvListOptional(fm.disallowed_tools),
+      // `disallowedTools` is Claude Code's spelling of the key. Each entry denies
+      // the tool with exactly that name and the pi built-in it maps to, so an
+      // extension tool named `glob` stays denied rather than becoming `find`.
+      disallowedTools: csvListOptional(fm.disallowed_tools ?? fm.disallowedTools)?.flatMap(n => [
+        ...new Set([n, normalizeToolName(n)]),
+      ]),
       extensions: inheritField(fm.extensions ?? fm.inherit_extensions),
       excludeExtensions: csvListOptional(fm.exclude_extensions),
       skills: inheritField(fm.skills ?? fm.inherit_skills),
@@ -324,7 +331,9 @@ function tryFastParseFrontmatter<T extends Record<string, unknown>>(
     const colon = line.indexOf(":");
     if (colon <= 0) return undefined;
     const key = line.slice(0, colon);
-    if (!SIMPLE_KEY_RE.test(key)) return undefined;
+    // A duplicate key goes to the full parser, which refuses it as pi does,
+    // rather than keeping the last value.
+    if (!SIMPLE_KEY_RE.test(key) || Object.hasOwn(frontmatter, key)) return undefined;
     const rest = line.slice(colon + 1);
     if (rest.length > 0 && rest[0] !== " " && rest[0] !== "\t") return undefined;
     const val = rest.trim();
@@ -450,18 +459,32 @@ function csvList(val: unknown, defaults: string[]): string[] {
   return parseCsvField(val) ?? [];
 }
 
+/** Claude Code tool names whose pi built-in is named differently. Keys are lowercase. */
+const CLAUDE_CODE_TOOL_ALIASES: Record<string, string> = { glob: "find", multiedit: "edit" };
+
+/**
+ * A tool name as pi spells it. Built-ins match case-insensitively, so Claude Code's
+ * `Read` and `LS` work, and a Claude Code name with a differently named pi built-in
+ * maps to it. Anything else comes back unchanged, so runAgent still warns about it.
+ */
+function normalizeToolName(name: string): string {
+  const lower = name.toLowerCase();
+  return BUILTIN_TOOL_NAMES.find(b => b === lower) ?? CLAUDE_CODE_TOOL_ALIASES[lower] ?? name;
+}
+
 /**
  * Partition the `tools:` CSV into the built-in tool allowlist and raw `ext:` selectors.
  * `*` (and the case-insensitive alias `all`, for `tools: all`) expands to all
- * built-ins; plain entries are built-in names; `ext:` entries are extension-tool
- * selectors parsed later by the runner. omitted → all built-ins, no selectors.
+ * built-ins; plain entries are built-in names, in pi's or Claude Code's spelling;
+ * `ext:` entries are extension-tool selectors parsed later by the runner.
+ * omitted → all built-ins, no selectors.
  * `tools:` present with only `ext:` entries → zero built-ins (use `*`).
  */
 function parseToolsField(val: unknown): { builtinToolNames: string[]; extSelectors: string[] | undefined } {
   const entries = csvList(val, BUILTIN_TOOL_NAMES);
   const isWildcard = (e: string) => e === "*" || e.toLowerCase() === "all";
   const hasWildcard = entries.some(isWildcard);
-  const plain = entries.filter(e => !isWildcard(e) && !e.startsWith("ext:"));
+  const plain = [...new Set(entries.filter(e => !isWildcard(e) && !e.startsWith("ext:")).map(normalizeToolName))];
   const extEntries = entries.filter(e => e.startsWith("ext:"));
   return {
     builtinToolNames: hasWildcard ? [...new Set([...BUILTIN_TOOL_NAMES, ...plain])] : plain,

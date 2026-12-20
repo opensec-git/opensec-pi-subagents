@@ -55,11 +55,15 @@ export function safeReadFile(filePath: string): string | undefined {
 
 /**
  * Resolve the memory directory path for a given agent + scope + cwd.
- * Throws if agentName contains path traversal characters.
+ * An agent name may contain spaces and punctuation (`Code Reviewer`): each run
+ * of them between two parts becomes `-`, and a name without any is used as is.
+ * Path separators and NUL are kept, so a name with one, or one that would start
+ * with a dot, still throws.
  */
-export function resolveMemoryDir(agentName: string, scope: MemoryScope, cwd: string): string {
+export function resolveMemoryDir(name: string, scope: MemoryScope, cwd: string): string {
+  const agentName = name.split(/[^A-Za-z0-9._\-/\\\0]+/).filter(Boolean).join("-");
   if (isUnsafeName(agentName)) {
-    throw new Error(`Unsafe agent name for memory directory: "${agentName}"`);
+    throw new Error(`Unsafe agent name for memory directory: "${name}"`);
   }
   switch (scope) {
     case "user": {

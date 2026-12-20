@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agent files: Claude Code tool names, Disable, the create wizard, load order and memory names.** `tools:` and
+  `disallowed_tools:` take Claude Code's names (`Read`, `Glob`, `MultiEdit`), and `disallowedTools:` is read. `/agents
+  → Disable` rewrites an existing `enabled: true` instead of adding a second key, which left the agent enabled or let a
+  same-name agent take over. The create wizard quotes custom tools, refuses a name that is not a plain filename, and
+  reports Generate's result only when the file changed. Agent files load in filename order under Bun too, an agent
+  name with spaces gets a memory directory, and `ext:<package>` matches a package whose `pi.extensions` names a folder
+  (upstream [#396](https://github.com/tintinweb/pi-subagents/issues/396),
+  [#426](https://github.com/tintinweb/pi-subagents/pull/426)).
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed
