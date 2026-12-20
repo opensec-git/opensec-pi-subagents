@@ -17,7 +17,7 @@ import { Container, isKeyRelease, Key, type KeyId, matchesKey, type ScrollViewSc
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
-import { buildNewAgentFile, disableInContent, enableInContent, isEmptyStub, locateAgentFile, personalAgentsDir, projectAgentsDir, serializeAgentFile } from "./agent-file-toggle.js";
+import { buildNewAgentFile, disableInContent, enableInContent, isEmptyStub, locateAgentFile, newAgentFileName, personalAgentsDir, projectAgentsDir, serializeAgentFile } from "./agent-file-toggle.js";
 import { AgentManager, type CompactionInfo, isTopLevelAgent, type ManagerObservers, managerServices, RECORD_ENTRY_TYPE, RESUME_ENTRY_TYPE, resumeStateOf, resumeStatesFromEntries } from "./agent-manager.js";
 import { boundBashTimeout, getAgentConversation, getDefaultMaxTurns, getGraceTurns, getRememberAgents, getToolTimeoutSeconds, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, setToolTimeoutSeconds, steerAgent } from "./agent-runner.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
@@ -4987,11 +4987,18 @@ Terse command-style prompts produce shallow, generic work.
 
     const name = await ctx.ui.input("Agent name (filename, no spaces)");
     if (!name) return;
+    const file = newAgentFileName(name);
+    if ("error" in file) {
+      ctx.ui.notify(file.error, "warning");
+      return;
+    }
 
     mkdirSync(targetDir, { recursive: true });
 
-    const targetPath = join(targetDir, `${name}.md`);
-    if (existsSync(targetPath)) {
+    const targetPath = join(targetDir, file.fileName);
+    // What was there before, so a run that wrote nothing is not reported as "Created".
+    const previous = existsSync(targetPath) ? readFileSync(targetPath, "utf-8") : undefined;
+    if (previous !== undefined) {
       const overwrite = await ctx.ui.confirm("Overwrite", `${targetPath} already exists. Overwrite?`);
       if (!overwrite) return;
     }
@@ -5064,10 +5071,14 @@ Write the file using the write tool. Only write the file, nothing else.`;
 
     reloadCustomAgents();
 
-    if (existsSync(targetPath)) {
+    const written = existsSync(targetPath) ? readFileSync(targetPath, "utf-8") : undefined;
+    if (written !== undefined && written !== previous) {
       ctx.ui.notify(`Created ${targetPath}`, "info");
     } else {
-      ctx.ui.notify("Agent generation completed but file was not created. Check the agent output.", "warning");
+      ctx.ui.notify(
+        `Agent generation completed but ${targetPath} was not ${previous === undefined ? "created" : "changed"}. Check the agent output.`,
+        "warning",
+      );
     }
   }
 
@@ -5075,6 +5086,11 @@ Write the file using the write tool. Only write the file, nothing else.`;
     // 1. Name
     const name = await ctx.ui.input("Agent name (filename, no spaces)");
     if (!name) return;
+    const file = newAgentFileName(name);
+    if ("error" in file) {
+      ctx.ui.notify(file.error, "warning");
+      return;
+    }
 
     // 2. Description
     const description = await ctx.ui.input("Description (one line)");
@@ -5133,7 +5149,7 @@ Write the file using the write tool. Only write the file, nothing else.`;
     });
 
     mkdirSync(targetDir, { recursive: true });
-    const targetPath = join(targetDir, `${name}.md`);
+    const targetPath = join(targetDir, file.fileName);
 
     if (existsSync(targetPath)) {
       const overwrite = await ctx.ui.confirm("Overwrite", `${targetPath} already exists. Overwrite?`);

@@ -296,6 +296,10 @@ tools into an allowlist. The built-in `Explore` and `Plan` agents get `read`, `g
 tools, so they cannot write files or run commands; a file named `Explore.md` or `Plan.md` replaces them if you want
 them to have more.
 
+`tools:` and `disallowed_tools:` (or Claude Code's `disallowedTools:`) take Claude Code's tool names: built-in names
+match in any case (`Read`, `LS`), `Glob` is `find` and `MultiEdit` is `edit`. A denied name also denies the built-in it
+maps to. When two files in one folder declare the same `name:`, the file whose name sorts last wins.
+
 Pi's built-in codemode and tool search (`builtin:codemode`, `builtin:tool-search`) load in subagents as in the main
 session: on with `extensions: true`, kept or dropped by `extensions:` and `exclude_extensions:` like any other
 extension (address them by the full `builtin:` name), and off for everyone with `-builtin:<name>` in Pi's `extensions`

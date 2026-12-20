@@ -79,8 +79,17 @@ describe("memory", () => {
       expect(() => resolveMemoryDir(".hidden", "project", "/workspace")).toThrow("Unsafe agent name");
     });
 
-    it("throws on names with spaces", () => {
-      expect(() => resolveMemoryDir("foo bar", "project", "/workspace")).toThrow("Unsafe agent name");
+    it("maps spaces and other punctuation in an agent name to hyphens", () => {
+      // Agent names may contain anything but `:` (`name: Code Reviewer`), so a
+      // name with a space plus `memory:` used to throw at every spawn.
+      expect(resolveMemoryDir("Code Reviewer", "project", "/workspace"))
+        .toBe(join("/workspace", ".pi", "agent-memory", "Code-Reviewer"));
+      expect(resolveMemoryDir("  Reviewer (strict)  ", "local", "/workspace"))
+        .toBe(join("/workspace", ".pi", "agent-memory-local", "Reviewer-strict"));
+    });
+
+    it("still throws when a mapped name would start with a dot", () => {
+      expect(() => resolveMemoryDir(". hidden", "project", "/workspace")).toThrow("Unsafe agent name");
     });
 
     it("allows hyphens, underscores, and dots in names", () => {
