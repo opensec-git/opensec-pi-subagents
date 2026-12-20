@@ -86,8 +86,8 @@ When a background agent (or workflow) finishes, the main session is notified, as
 - A notification carries the first 10 lines of the result (at most 500 characters, 300 per agent in a group), the
   full result's size in `<result_bytes>`, the model and thinking level the run used (`<model>`, `<thinking>`), and,
   when anything was cut, how many lines and bytes were left out. `get_subagent_result` returns the rest.
-- A result that lands while another session is open, or that is still waiting for its parent's boundary when you switch
-  away, is recorded in its own session and delivered the same way when you return there (see
+- A result that lands while another session is open, or that is still waiting for its parent's boundary or its group
+  when you switch away or quit, is recorded in its own session and delivered the same way when you return there (see
   [Switching sessions](#switching-sessions)).
 
 The join mode (`/agents → Settings → Join mode`, `defaultJoinMode`) decides whether a result waits for its siblings:
@@ -95,7 +95,7 @@ The join mode (`/agents → Settings → Join mode`, `defaultJoinMode`) decides 
 | Mode | Behaviour |
 |---|---|
 | `smart` (default) | No waiting: each result is delivered at the parent's next boundary. `async` is accepted as an older name for it. |
-| `group` | The background agents spawned in one parent turn report together, in one notification once all of them have finished (a lone spawn reports alone). A 30 s timeout after the first completion sends a partial notification; stragglers follow within 15 s. |
+| `group` | The background agents spawned in one parent turn report together, in one notification once all of them have finished (a lone spawn reports alone). A 30 s timeout after the first completion sends a partial notification; stragglers follow within 15 s. A held result is the last one the agent finished with: a resume started before the group reports does not clear it, and a resumed run that finishes first takes its place. |
 
 ### Headless runs (`pi -p`)
 
@@ -203,18 +203,20 @@ the same conversation instead of starting a fresh agent:
 Agent({ resume: "<id>", prompt: "Now check the tests too", description: "Continue audit", subagent_type: "Explore" })
 ```
 
-- `resume` accepts the id or the agent's handle (`explore`, `explore-2`, or its `name`). It runs detached unless
-  `run_in_background: false`; `subagent_type` is ignored. A running agent cannot be resumed: steer it instead.
+- `resume` accepts the id or the agent's handle (`explore`, `explore-2`, or its `name`); an id always names its own
+  agent, whatever another agent is named. It runs detached unless `run_in_background: false`; `subagent_type` is
+  ignored, and `description` replaces the agent's. A running or queued agent cannot be resumed: steer it instead.
 - The resumed run keeps what the agent ran with: its model, the thinking level saved in its session, its working
   directory, `isolated`, and its turn limit (`max_turns` on the resume call replaces it), with the same grace turns and
   tool timeout as a first run.
 - A worktree agent resumes in its worktree: it is restored at the same path from the agent's branch, and the new work
   is committed to that branch afterwards. If the branch is gone the resume is refused and nothing runs.
-- How long: a finished agent stays in memory for about ten minutes; after that it is reopened from its saved session
-  file, under the same id, for as long as that file exists, and `get_subagent_result` reads its status, model and
-  final result from that file (marked as read from the saved session). Sessions are saved by default (`rememberAgents`;
-  turn it off and agents are resumable only for those ten minutes). The last 2000 such agents of a session stay
-  addressable, and 4000 nested and workflow children, at a few hundred bytes each.
+- How long: a finished agent stays in memory for about ten minutes, and a nested agent also for as long as the agent
+  that started it does; after that it is reopened from its saved session file, under the same id, for as long as that
+  file exists, and `get_subagent_result` reads its status, model and final result from that file (marked as read from
+  the saved session). Sessions are saved by default (`rememberAgents`; turn it off and agents are resumable only for
+  those ten minutes). The last 2000 such agents of a session stay addressable, and 4000 nested and workflow children,
+  at a few hundred bytes each.
 - What survives a restart, `/resume`, `/fork` or `/reload`: finished, stopped and failed agents of that session (on its
   branch, for a fork) stay resumable by the model and by `@handle`. Agents still running when the session ended are
   named once, by id, in a notice ahead of the first prompt of the next start of that session (`pi -p --session-id`,

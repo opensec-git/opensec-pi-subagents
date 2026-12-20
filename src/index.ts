@@ -927,14 +927,37 @@ export default function (pi: ExtensionAPI) {
   }
 
   // ---- Group join manager (`group` join mode only) ----
-  const groupJoin = new GroupJoinManager(
-    (records, partial) => {
-      const members = records.filter(r => !r.resultConsumed).flatMap(r => {
-        try {
-          return [{ id: r.id, text: formatTaskNotification(r, 300, showCost), details: buildNotificationDetails(r, 300, agentActivity.get(r.id)) }];
-        } catch { return []; /* as in sendIndividualNudge */ }
-      });
-      for (const r of records) { agentActivity.delete(r.id); widget.markFinished(r.id); fleet.onAgentFinished(r.id); }
+  /**
+   * A grouped agent's notification, built when it finished (as in
+   * sendIndividualNudge), so a resume before its group reports cannot rewrite
+   * it. Without text when the record cannot be formatted: it still counts
+   * toward its group and is left out of the message. Reading the result
+   * (get_subagent_result, rpc consume) takes it out of its group. A resumed run
+   * that finishes while the group still holds the agent replaces the held one.
+   */
+  type GroupMember = { id: string; completedAt: number | undefined; text?: string; details?: NotificationDetails };
+  function groupMember(record: AgentRecord): GroupMember {
+    const { id, completedAt } = record;
+    try {
+      return { id, completedAt, text: formatTaskNotification(record, 300, showCost), details: buildNotificationDetails(record, 300, agentActivity.get(id)) };
+    } catch { return { id, completedAt }; }
+  }
+  const groupJoin = new GroupJoinManager<GroupMember>(
+    (held, partial) => {
+      // The outbox keeps one notification per agent, and this one replaces a
+      // waiting notification of the same completion (sent before its turn's
+      // group was registered) — but not a newer completion's, from a resumed run.
+      const waiting = new Set(outbox.pendingIds());
+      const newer = (m: GroupMember): boolean => waiting.has(m.id) && manager.getRecord(m.id)?.completedAt !== m.completedAt;
+      const members = held.filter((m): m is Required<GroupMember> => m.text !== undefined && !newer(m));
+      for (const { id } of held) {
+        // Resumed since it finished: the widget rows and activity are its new run's.
+        const status = manager.getRecord(id)?.status;
+        if (status === "running" || status === "queued") continue;
+        agentActivity.delete(id);
+        widget.markFinished(id);
+        fleet.onAgentFinished(id);
+      }
       if (members.length > 0) {
         outbox.add({
           ids: members.map(m => m.id),
@@ -1129,7 +1152,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const result = groupJoin.onAgentComplete(record);
+    const result = groupJoin.isGrouped(record.id) ? groupJoin.onAgentComplete(groupMember(record)) : 'pass';
     if (result === 'pass') {
       sendIndividualNudge(record);
       return;
@@ -1927,8 +1950,9 @@ export default function (pi: ExtensionAPI) {
     // Completions still waiting for this session's next boundary (a busy or
     // interrupted parent): marked pending in the session they belong to, so
     // its next start (a switch back, a restart) delivers them like any result
-    // that landed while another session was open.
-    for (const id of outbox.pendingIds()) {
+    // that landed while another session was open. Results a `group` holds for
+    // its other members, or for its turn's end, are among them.
+    for (const id of new Set([...outbox.pendingIds(), ...groupJoin.heldIds(), ...turnGroupSpawns])) {
       const record = manager.getRecord(id);
       if (record && isTopLevelAgent(record) && !record.resultConsumed && !manager.isRunActive(id)) appendRecordEntry(record, true);
     }
@@ -2208,7 +2232,7 @@ export default function (pi: ExtensionAPI) {
       if (!record) continue;
       record.groupId = groupId;
       if (record.completedAt != null && !record.resultConsumed) {
-        groupJoin.onAgentComplete(record);
+        groupJoin.onAgentComplete(groupMember(record));
       }
     }
   }
@@ -2291,7 +2315,7 @@ export default function (pi: ExtensionAPI) {
     ctx: ExtensionContext,
     id: string,
     prompt: string,
-    opts: { outputTranscript: boolean; maxTurns?: number; toolCallId?: string },
+    opts: { outputTranscript: boolean; maxTurns?: number; toolCallId?: string; description?: string },
   ): Promise<AgentRecord | undefined> {
     const joinMode = resolveJoinMode(defaultJoinMode, true);
     const known = manager.getRecord(id) ?? manager.findTombstone(id);
@@ -2311,6 +2335,7 @@ export default function (pi: ExtensionAPI) {
       ctx,
       checkType: reopenTypeProblem,
       maxTurns: opts.maxTurns,
+      description: opts.description,
       onToolActivity: bgCallbacks.onToolActivity,
       onAssistantUsage: bgCallbacks.onAssistantUsage,
       onTurnEnd: bgCallbacks.onTurnEnd,
@@ -3330,18 +3355,19 @@ Terse command-style prompts produce shallow, generic work.
           );
         }
         const id = target.id;
-        if (live && !live.session) {
-          return errorResult(`Agent "${params.resume}" has no session to resume — it never got far enough to start one.`);
-        }
         // A detached resume hands control back while the record stays
         // "running", so nothing stops the model from resuming the same agent
         // again mid-run. manager.resume() refuses that; say why here, where the
         // model can act on it, instead of letting it read as a generic failure.
+        // Before the session check: a queued or starting agent has none yet.
         if (live && (live.status === "running" || live.status === "queued")) {
           return errorResult(
             `Agent "${params.resume}" is still ${live.status} — it can only be resumed once its current run finishes.\n` +
             `Use steer_subagent to send it a message mid-run. A completion notification arrives on its own when the run finishes.`,
           );
+        }
+        if (live && !live.session) {
+          return errorResult(`Agent "${params.resume}" has no session to resume — it never got far enough to start one.`);
         }
         const resumeTranscript = resumeWritesTranscript(target.type);
 
@@ -3354,6 +3380,7 @@ Terse command-style prompts produce shallow, generic work.
               outputTranscript: resumeTranscript,
               maxTurns: resumeMaxTurns,
               toolCallId,
+              description: params.description,
             });
           } catch (err) {
             return errorResult(err instanceof Error ? err.message : String(err));
@@ -3383,6 +3410,7 @@ Terse command-style prompts produce shallow, generic work.
         try {
           record = await manager.resume(id, params.prompt, signal, {
             maxTurns: resumeMaxTurns,
+            description: params.description,
             pi,
             ctx,
             checkType: reopenTypeProblem,

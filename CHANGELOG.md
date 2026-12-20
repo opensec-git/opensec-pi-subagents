@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Resume and agent-record bookkeeping.** A `group` notification carries the answer an agent finished with even if it
+  was resumed before the group reported, and a result still held for a group is recorded as pending at a session switch
+  or quit. A resume keeps its call's `description`, opens the `.output` stream when run in the foreground, and moves the
+  agent to the top of the newest-first lists; resuming a queued agent says it is queued. An exact agent id now resolves
+  to that agent ahead of another agent's name, and a finished nested agent stays in memory while its parent does.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

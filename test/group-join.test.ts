@@ -137,6 +137,27 @@ describe("GroupJoinManager", () => {
     expect(deliver).toHaveBeenCalledTimes(1);
   });
 
+  it("holds the latest completion of an agent that completes again before its group reports", () => {
+    const deliver = vi.fn();
+    const mgr = new GroupJoinManager(deliver);
+    mgr.registerGroup("g", ["a", "b"]);
+
+    mgr.onAgentComplete(makeRecord("a", { result: "A1" }));
+    // A resumed run of `a` finished too: it replaces the held one.
+    expect(mgr.onAgentComplete(makeRecord("a", { result: "A2" }))).toBe("held");
+    expect(mgr.onAgentComplete(makeRecord("b", { result: "B" }))).toBe("delivered");
+
+    const [records] = deliver.mock.calls[0];
+    expect(records.map((r: AgentRecord) => r.result).sort()).toEqual(["A2", "B"]);
+  });
+
+  it("lists the ids whose results it holds", () => {
+    const mgr = new GroupJoinManager(vi.fn());
+    mgr.registerGroup("g", ["a", "b", "c"]);
+    mgr.onAgentComplete(makeRecord("a"));
+    expect(mgr.heldIds()).toEqual(["a"]);
+  });
+
   it("dispose() clears pending timers so a partial delivery never fires post-dispose", () => {
     const deliver = vi.fn();
     const mgr = new GroupJoinManager(deliver, 30_000);
