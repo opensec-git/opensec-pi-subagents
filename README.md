@@ -71,7 +71,7 @@ Agent({ subagent_type: "Explore", prompt: "Find authentication code", descriptio
 | Command | What it does |
 |---|---|
 | `/agents` | Inspect and manage agents: live conversations, settings, workflows, and scheduled jobs (`/agents → Scheduled jobs`). |
-| `@<agent> <message>` | With agent mentions enabled, sends a message to that agent, e.g. `@explore check the RPC path`. A finished agent is resumed (see [Resuming agents](#resuming-agents)). |
+| `@<agent> <message>` | With agent mentions enabled, sends a message to that agent, e.g. `@explore check the RPC path`. A finished agent is resumed (see [Resuming agents](#resuming-agents)). An agent type that has not run yet is started in the background, with its agent file's `inherit_context`. Outside the TUI (print, JSON and RPC mode) a mention can only start an agent, and only in the default `model` mode: the message goes to the main agent with a note naming the agent, and the main agent starts it. |
 
 ### Background completions
 

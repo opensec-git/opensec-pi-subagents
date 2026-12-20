@@ -33,6 +33,7 @@ vi.mock("@earendil-works/pi-coding-agent", async () => {
   };
 });
 
+import { FORCE_BACKGROUND } from "../src/invocation-config.js";
 import { agentMentionReminder } from "../src/mention.js";
 import { runMentionClone } from "../src/mention-clone.js";
 
@@ -294,6 +295,7 @@ describe("attributing the spawn to the real session", () => {
       subagent_type: "Plan",
       prompt: "sketch the migration",
       run_in_background: true,
+      [FORCE_BACKGROUND]: true,
     });
   });
 
@@ -311,6 +313,8 @@ describe("attributing the spawn to the real session", () => {
     await runMentionClone(opts({ agentTool: tool }));
 
     expect(tool.execute.mock.calls[0][1]).toMatchObject({ run_in_background: true });
+    // `run_in_background` alone loses to an agent file's `false`; this does not.
+    expect((tool.execute.mock.calls[0][1] as any)[FORCE_BACKGROUND]).toBe(true);
   });
 
   it("overrides a clone that explicitly asked for a foreground run", async () => {

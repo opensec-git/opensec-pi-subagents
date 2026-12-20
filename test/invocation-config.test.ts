@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { resolveAgentInvocationConfig, resolveJoinMode, setModelOverrideAllowed } from "../src/invocation-config.js";
+import { FORCE_BACKGROUND, resolveAgentInvocationConfig, resolveJoinMode, setModelOverrideAllowed } from "../src/invocation-config.js";
 import type { AgentConfig } from "../src/types.js";
 
 function makeConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
@@ -52,6 +52,14 @@ describe("resolveAgentInvocationConfig", () => {
     expect(resolved.runInBackground).toBe(false);
     expect(resolved.isolated).toBe(false);
     expect(resolved.isolation).toBe("worktree");
+  });
+
+  it("runs a FORCE_BACKGROUND spawn in the background over an agent file's false", () => {
+    const resolved = resolveAgentInvocationConfig(
+      makeConfig({ runInBackground: false }),
+      { run_in_background: true, [FORCE_BACKGROUND]: true },
+    );
+    expect(resolved.runInBackground).toBe(true);
   });
 
   it("uses tool-call params when no agent config is available", () => {
