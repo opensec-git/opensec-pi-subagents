@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Subagent sessions are saved in a folder per parent session, and a `/fork` or `/clone` copy resumes its own copy of
+  an agent.** A subagent's session file went beside the parent's, so `/resume` listed every subagent and, after a
+  crash, `pi --continue` could open a background agent's conversation. It now goes to
+  `<sessions dir>/<parent-session-id>/`; existing files stay where they are and still resume. After `/fork` or
+  `/clone`, resuming an agent from both parents appended two histories to one file; the copy now forks the agent's
+  session on its first resume (port of upstream
+  [#498](https://github.com/tintinweb/pi-subagents/pull/498) and part of
+  [#420](https://github.com/tintinweb/pi-subagents/pull/420)).
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed
