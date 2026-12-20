@@ -121,7 +121,7 @@ vi.mock("../src/memory.js", () => ({
 
 // Real by default; memory tests override it to model a project the user trusted.
 vi.mock("../src/project-trust.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/project-trust.js")>();
+  const actual = await importOriginal<typeof ProjectTrust>();
   return { ...actual, isProjectCodeTrusted: vi.fn(actual.isProjectCodeTrusted) };
 });
 
@@ -156,6 +156,9 @@ import {
   setGraceTurns,
   setRememberAgents,
 } from "../src/agent-runner.js";
+import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "../src/memory.js";
+import type * as ProjectTrust from "../src/project-trust.js";
+import { isProjectCodeTrusted } from "../src/project-trust.js";
 import type { AgentConfig } from "../src/types.js";
 import { compileJsonSchema } from "../src/workflow/json-schema.js";
 
@@ -298,42 +301,32 @@ describe("agent-runner final output capture", () => {
 
   describe("project and local memory", () => {
     let base: AgentConfig;
-    beforeEach(async () => {
-      const { getAgentConfig } = await import("../src/agent-types.js");
+    beforeEach(() => {
       base = vi.mocked(getAgentConfig).getMockImplementation()!("Explore")!;
-      const { buildMemoryBlock, buildReadOnlyMemoryBlock } = await import("../src/memory.js");
       vi.mocked(buildMemoryBlock).mockClear();
       vi.mocked(buildReadOnlyMemoryBlock).mockClear();
-      const { isProjectCodeTrusted } = await import("../src/project-trust.js");
       vi.mocked(isProjectCodeTrusted).mockClear();
     });
-    afterEach(async () => {
-      const { getAgentConfig } = await import("../src/agent-types.js");
+    afterEach(() => {
       vi.mocked(getAgentConfig).mockImplementation(() => base);
-      const { isProjectCodeTrusted } = await import("../src/project-trust.js");
       vi.mocked(isProjectCodeTrusted).mockReset();
     });
-    async function withMemory(memory: "user" | "project" | "local", codeTrusted: boolean) {
-      const { getAgentConfig } = await import("../src/agent-types.js");
+    function withMemory(memory: "user" | "project" | "local", codeTrusted: boolean) {
       vi.mocked(getAgentConfig).mockImplementation(() => ({ ...base, memory }));
-      const { isProjectCodeTrusted } = await import("../src/project-trust.js");
       vi.mocked(isProjectCodeTrusted).mockImplementation((trusted) => trusted && codeTrusted);
       const { session } = createSession("MEMORY");
       createAgentSession.mockResolvedValue({ session });
     }
 
     it("resolves project memory against the real project, not the worktree copy", async () => {
-      await withMemory("project", true);
-      const { buildReadOnlyMemoryBlock } = await import("../src/memory.js");
+      withMemory("project", true);
       await runAgent(ctx, "Explore", "Say MEMORY", { pi, cwd: "/wt/copy", worktreeBase: "/repo" });
       expect(vi.mocked(buildReadOnlyMemoryBlock).mock.lastCall?.[2]).toBe("/repo");
-      const { isProjectCodeTrusted } = await import("../src/project-trust.js");
       expect(vi.mocked(isProjectCodeTrusted).mock.calls[0]).toEqual([true, "/repo"]);
     });
 
     it.each(["project", "local"] as const)("skips %s memory in a project the user has not trusted, and says so", async (memory) => {
-      await withMemory(memory, false);
-      const { buildMemoryBlock, buildReadOnlyMemoryBlock } = await import("../src/memory.js");
+      withMemory(memory, false);
       const onToolActivity = vi.fn();
       await runAgent(ctx, "Explore", "Say MEMORY", { pi, onToolActivity });
       expect(buildMemoryBlock).not.toHaveBeenCalled();
@@ -345,15 +338,13 @@ describe("agent-runner final output capture", () => {
     });
 
     it("skips project memory when Pi does not trust the project", async () => {
-      await withMemory("project", true);
-      const { buildReadOnlyMemoryBlock } = await import("../src/memory.js");
+      withMemory("project", true);
       await runAgent({ ...ctx, isProjectTrusted: () => false }, "Explore", "Say MEMORY", { pi });
       expect(buildReadOnlyMemoryBlock).not.toHaveBeenCalled();
     });
 
     it("keeps user memory in an untrusted project", async () => {
-      await withMemory("user", false);
-      const { buildReadOnlyMemoryBlock } = await import("../src/memory.js");
+      withMemory("user", false);
       await runAgent({ ...ctx, isProjectTrusted: () => false }, "Explore", "Say MEMORY", { pi });
       expect(buildReadOnlyMemoryBlock).toHaveBeenCalledTimes(1);
     });
