@@ -3,13 +3,15 @@
 // grouped result survives.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type * as AgentRunnerModule from "../src/agent-runner.js";
+import type * as OutputFileModule from "../src/output-file.js";
 
 vi.mock("../src/agent-runner.js", async () => {
-  const actual = await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js");
+  const actual = await vi.importActual<typeof AgentRunnerModule>("../src/agent-runner.js");
   return { ...actual, runAgent: vi.fn(), resumeAgent: vi.fn() };
 });
 vi.mock("../src/output-file.js", async () => {
-  const actual = await vi.importActual<typeof import("../src/output-file.js")>("../src/output-file.js");
+  const actual = await vi.importActual<typeof OutputFileModule>("../src/output-file.js");
   return {
     ...actual,
     createOutputFilePath: vi.fn(() => "/tmp/fake-subagent.output"),
@@ -116,6 +118,70 @@ describe("group join: a resume before the group reports", () => {
     expect(sent).toContain("A FIRST ANSWER");
     expect(sent).toContain("B ANSWER");
     expect(sent).toContain("<tool-use-id>tc-a</tool-use-id>");
+  });
+});
+
+describe("group join: a resumed run that finishes before the group reports", () => {
+  /** Boot in `group` mode with a parent turn that can be ended (`setTurn(false)`). */
+  async function bootGroup() {
+    const turn = new AbortController();
+    let active = true;
+    const b = await boot({ defaultJoinMode: "group" });
+    Object.defineProperty(b.c, "signal", { get: () => (active ? turn.signal : undefined), configurable: true });
+    return { ...b, setTurn: (on: boolean) => { active = on; } };
+  }
+  const notificationWindow = () => new Promise((resolve) => setTimeout(resolve, 400));
+
+  it("reports the resumed run's result with the group", async () => {
+    const runner = controlledRunner();
+    let finishResume!: (r: unknown) => void;
+    vi.mocked(resumeAgent).mockImplementation(() => new Promise((resolve) => { finishResume = resolve; }));
+    const b = await bootGroup();
+    const a = idOf(await b.call("Agent", { prompt: "A", description: "agent A", subagent_type: "general-purpose", run_in_background: true }, "tc-a"));
+    await b.call("Agent", { prompt: "B", description: "agent B", subagent_type: "general-purpose", run_in_background: true }, "tc-b");
+    await b.lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "toolUse" } });
+    runner.release("A", "A FIRST ANSWER");
+    await flush();
+
+    await b.call("Agent", { prompt: "follow-up", description: "agent A again", subagent_type: "general-purpose", resume: a, run_in_background: true }, "tc-resume");
+    await b.lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "stop" } });
+    b.setTurn(false);
+    finishResume({ text: "A SECOND ANSWER" });
+    await flush();
+    runner.release("B", "B ANSWER");
+    await flush();
+    await notificationWindow();
+
+    const sent = sentText(b.pi);
+    expect(sent).toContain("A SECOND ANSWER");
+    expect(sent).toContain("B ANSWER");
+    expect(sent).toContain("2 agent(s) finished"); // in the group, not on its own
+  });
+
+  it("does not let the held result replace a newer completion still waiting to be sent", async () => {
+    const runner = controlledRunner();
+    vi.mocked(resumeAgent).mockResolvedValue({ text: "A SECOND ANSWER" } as any);
+    const b = await bootGroup();
+    const a = idOf(await b.call("Agent", { prompt: "A", description: "agent A", subagent_type: "general-purpose", run_in_background: true }, "tc-a"));
+    await b.call("Agent", { prompt: "B", description: "agent B", subagent_type: "general-purpose", run_in_background: true }, "tc-b");
+    await b.lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "toolUse" } });
+    runner.release("A", "A FIRST ANSWER");
+    await flush();
+
+    // Resumed and finished (a later completion) inside a turn that is then
+    // aborted: its notification waits.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await b.call("Agent", { prompt: "follow-up", description: "agent A again", subagent_type: "general-purpose", resume: a, run_in_background: true }, "tc-resume");
+    await flush();
+    await b.lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "aborted" } });
+    b.setTurn(false);
+    runner.release("B", "B ANSWER");
+    await flush();
+    await notificationWindow();
+
+    const sent = sentText(b.pi);
+    expect(sent).toContain("A SECOND ANSWER");
+    expect(sent).toContain("B ANSWER");
   });
 });
 

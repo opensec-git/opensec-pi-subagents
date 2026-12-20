@@ -95,7 +95,7 @@ The join mode (`/agents → Settings → Join mode`, `defaultJoinMode`) decides 
 | Mode | Behaviour |
 |---|---|
 | `smart` (default) | No waiting: each result is delivered at the parent's next boundary. `async` is accepted as an older name for it. |
-| `group` | The background agents spawned in one parent turn report together, in one notification once all of them have finished (a lone spawn reports alone). A 30 s timeout after the first completion sends a partial notification; stragglers follow within 15 s. A held result is the one the agent finished with: resuming it before the group reports does not change it, and the resumed run reports on its own. |
+| `group` | The background agents spawned in one parent turn report together, in one notification once all of them have finished (a lone spawn reports alone). A 30 s timeout after the first completion sends a partial notification; stragglers follow within 15 s. A held result is the last one the agent finished with: a resume started before the group reports does not clear it, and a resumed run that finishes first takes its place. |
 
 ### Headless runs (`pi -p`)
 

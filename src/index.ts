@@ -932,17 +932,24 @@ export default function (pi: ExtensionAPI) {
    * sendIndividualNudge), so a resume before its group reports cannot rewrite
    * it. Without text when the record cannot be formatted: it still counts
    * toward its group and is left out of the message. Reading the result
-   * (get_subagent_result, rpc consume) takes it out of its group.
+   * (get_subagent_result, rpc consume) takes it out of its group. A resumed run
+   * that finishes while the group still holds the agent replaces the held one.
    */
-  type GroupMember = { id: string; text?: string; details?: NotificationDetails };
+  type GroupMember = { id: string; completedAt: number | undefined; text?: string; details?: NotificationDetails };
   function groupMember(record: AgentRecord): GroupMember {
+    const { id, completedAt } = record;
     try {
-      return { id: record.id, text: formatTaskNotification(record, 300, showCost), details: buildNotificationDetails(record, 300, agentActivity.get(record.id)) };
-    } catch { return { id: record.id }; }
+      return { id, completedAt, text: formatTaskNotification(record, 300, showCost), details: buildNotificationDetails(record, 300, agentActivity.get(id)) };
+    } catch { return { id, completedAt }; }
   }
   const groupJoin = new GroupJoinManager<GroupMember>(
     (held, partial) => {
-      const members = held.filter((m): m is Required<GroupMember> => m.text !== undefined);
+      // The outbox keeps one notification per agent, and this one replaces a
+      // waiting notification of the same completion (sent before its turn's
+      // group was registered) — but not a newer completion's, from a resumed run.
+      const waiting = new Set(outbox.pendingIds());
+      const newer = (m: GroupMember): boolean => waiting.has(m.id) && manager.getRecord(m.id)?.completedAt !== m.completedAt;
+      const members = held.filter((m): m is Required<GroupMember> => m.text !== undefined && !newer(m));
       for (const { id } of held) {
         // Resumed since it finished: the widget rows and activity are its new run's.
         const status = manager.getRecord(id)?.status;

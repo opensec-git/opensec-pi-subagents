@@ -87,9 +87,6 @@ export class GroupJoinManager<T extends { id: string } = AgentRecord> {
 
     const group = this.groups.get(groupId);
     if (!group || group.delivered) return 'pass';
-    // A resumed run of an agent whose first result is still held: that one
-    // stays for the group, this one is reported on its own.
-    if (group.completedRecords.has(record.id)) return 'pass';
 
     group.completedRecords.set(record.id, record);
 
