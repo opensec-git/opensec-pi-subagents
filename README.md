@@ -352,7 +352,11 @@ extension uses the project's agents, skills, workflows and `subagents.json`, wha
 ## Notes
 
 - Schedules: interval schedules must be at least `1m` (stored shorter intervals are raised to one minute); intervals and
-  relative delays are capped at `3650d`.
+  relative delays are capped at `3650d`. A cron schedule may fire at most once a minute, so its seconds field takes one
+  value (`0 */5 * * * *`, not `*/5 * * * * *`), and one that never matches a date (`0 0 0 30 2 *`) is refused. An
+  interval job keeps its cadence when pi restarts or the session is reloaded or resumed: its next run is one interval
+  after its last run (or its creation). If that time passed while pi was closed, the job runs once when the session
+  starts, not once per missed interval. Cron jobs do not catch up missed runs.
 - Worktree isolation is optional and commits an isolated agent's changes to its branch on completion. The worktree is
   removed afterwards unless that would delete work a branch cannot carry: files git ignores that the agent created
   (dependency, cache and build directories such as `node_modules`, `dist`, `build` and `coverage` do not count), or git
