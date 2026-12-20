@@ -5,9 +5,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as AgentRunner from "../src/agent-runner.js";
 
 vi.mock("../src/agent-runner.js", async () => {
-  const actual = await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js");
+  const actual = await vi.importActual<typeof AgentRunner>("../src/agent-runner.js");
   return { ...actual, runAgent: vi.fn(), resumeAgent: vi.fn() };
 });
 
@@ -22,14 +23,16 @@ let booted: Map<string, any> | undefined;
 beforeEach(() => {
   vi.mocked(runAgent).mockReset();
   // A generation run that finishes without writing anything.
-  vi.mocked(runAgent).mockImplementation(async (_c: any, _t: any, _p: any, opts: any) => {
-    opts.onSessionCreated?.({
+  vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, opts) => {
+    // Only the members the manager touches before the run settles.
+    const session = {
       dispose: vi.fn(),
       subscribe: vi.fn(() => () => {}),
       messages: [],
       getActiveToolNames: vi.fn(() => []),
-    });
-    return { responseText: "done", session: { dispose: vi.fn() }, aborted: false, steered: false } as any;
+    } as unknown as AgentRunner.RunResult["session"];
+    opts.onSessionCreated?.(session);
+    return { responseText: "done", session, aborted: false, steered: false };
   });
 });
 
