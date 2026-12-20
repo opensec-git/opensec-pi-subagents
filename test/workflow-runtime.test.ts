@@ -15,6 +15,7 @@ import {
   type WorkflowSpawnResult,
   workflowConcurrency,
 } from "../src/workflow/runtime.js";
+import { DETERMINISM_PRELUDE } from "../src/workflow/worker-source.js";
 
 const HEAD = 'export const meta = { name: "probe", description: "a test workflow" };\n';
 
@@ -449,7 +450,6 @@ describe("determinism prelude", () => {
     // configurable:false, so a prelude that assigns over them changes nothing,
     // without an error. Node's realms are writable, so CI only sees this by
     // hardening a context the same way.
-    const { DETERMINISM_PRELUDE } = await import("../src/workflow/worker-source.js");
     const context = vm.createContext({});
     vm.runInContext(
       [
