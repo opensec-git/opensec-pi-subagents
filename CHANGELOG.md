@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agent lifecycle races.** Two overlapping resumes of an agent released from memory start one run, not two on one
+  session file. A foreground worktree agent stopped while its worktree is being created no longer also sends a
+  completion notification; a stopped run whose worktree cleanup outlasts the 20 s stop grace is cleaned up once, without
+  a false "a tool ignored it" error; a resume that never runs releases its session again, and a session's end stops a
+  resume still restoring its worktree. A steer that reaches an agent after pi's last read of its queue is answered in
+  the same run instead of being left unread. An agent of another session stays out of `list_subagents`,
+  `get_subagent_result`, `Agent({ resume })` and `@handle` once it is evicted from memory, and a completion held for
+  the parent stays pending for the next start when you quit during a worktree cleanup.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

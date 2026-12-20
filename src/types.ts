@@ -153,6 +153,8 @@ export interface AgentResumeState {
   /** Top-level agents only. */
   handle?: string;
   alias?: string;
+  /** The session it belongs to (see `AgentRecord.ownerSession`): only that session lists or resumes it. */
+  ownerSession?: string;
   /** Owner, for nested children: only that parent may resume it. */
   parentAgentId?: string;
   /** Owning workflow run, for a workflow's children. */

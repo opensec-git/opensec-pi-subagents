@@ -1961,6 +1961,12 @@ export async function driveSession(session: AgentSession, prompt: string, option
       const followUp = options.followUp?.();
       if (followUp !== undefined) await send(followUp);
     }
+    // pi reads its steering queue for the last time before the run settles; a
+    // steer queued after that (from `agent_settled` on) would stay there unread
+    // while its sender was told it was delivered. Answer it in this run.
+    while (live && !aborted && options.signal?.aborted !== true && (session.getSteeringMessages?.().length ?? 0) > 0) {
+      live = await send(session.clearQueue().steering.join("\n\n"));
+    }
   } finally {
     toolTimeouts.dispose();
     unsubTurns();
