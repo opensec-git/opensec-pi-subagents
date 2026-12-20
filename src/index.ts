@@ -47,7 +47,7 @@ import { readSavedResult } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
-import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, RESULT_ARG_SHAPE, STEER_ARG_SHAPE } from "./tool-args.js";
+import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, RESULT_ARG_SHAPE, STEER_ARG_SHAPE, STOP_ARG_SHAPE, WORKFLOW_STOP_ARG_SHAPE } from "./tool-args.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentResumeState, type JoinMode, type NotificationDetails, type SubagentType, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
@@ -86,7 +86,7 @@ import { elapsedMs } from "./workflow/progress.js";
 import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
 import { readWorkflowScriptFile } from "./workflow/script-file.js";
-import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, pruneSettledWorkflowTasks, resolveResumeTarget, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
+import { checkWorkflowOwner, completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, isWorkflowLive, pruneSettledWorkflowTasks, resolveResumeTarget, resolveWorkflowAgent, skipWorkflowAgent, stopWorkflowTask, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId, workflowStoppedNotice } from "./workflow/task.js";
 import { workflowToolDescription } from "./workflow/tool-description.js";
 import { isWorktreeIsolationEnabled, MERGED_BRANCH_MAX_AGE_DAYS, pruneMergedAgentBranches, recoverLeftoverWorktrees, setWorktreeIsolationEnabled } from "./worktree.js";
 import { escapeXml } from "./xml.js";
@@ -3922,6 +3922,7 @@ Terse command-style prompts produce shallow, generic work.
       "Use SubagentWorkflow when the number of agents depends on something discovered at runtime, when work flows through stages, or when findings should be independently verified. Use Agent for one delegated task or a handful you can name up front.",
       "Prefer `pipeline` over `parallel` — a barrier costs wall-clock whenever the stages are unevenly sized.",
       "A workflow runs in the background and notifies you when it finishes — do not poll or sleep waiting for it.",
+      "To stop a run you started, call workflow_stop with its Task ID (add `agent` to stop one of its agents). bg_stop and other background-job tools do not know workflow runs.",
     ],
     parameters: Type.Object({
       script: Type.Optional(
@@ -4069,6 +4070,7 @@ Terse command-style prompts produce shallow, generic work.
         args: params.args,
         meta,
         toolCallId,
+        ownerSessionId: ctx.sessionManager.getSessionId(),
         ...(journalPath !== undefined ? { journalPath } : {}),
         ...(replay !== undefined && replay.length > 0 ? { replay, resumedFrom: resumeFrom!.runId } : {}),
       });
@@ -4083,7 +4085,8 @@ Terse command-style prompts produce shallow, generic work.
 
       // Background, like Claude Code: the id comes back now and the run keeps
       // going without the tool call.
-      void runWorkflowTask(ctx, task)
+      task.finished = runWorkflowTask(ctx, task);
+      void task.finished
         .then(() => { if (!disposed) notifyWorkflowFinished(task); })
         .catch(() => { /* the session went away mid-flight */ });
 
@@ -4100,6 +4103,7 @@ Terse command-style prompts produce shallow, generic work.
                 ? `Nothing to replay from ${params.resumeFromRunId} — every agent runs live.\n`
                 : "") +
             `\nYou will be notified when it finishes — do NOT poll or sleep waiting for it.\n` +
+            `Stop it with workflow_stop({task_id: "${runId}"}) — not bg_stop, which does not know workflow runs.\n` +
             `To iterate, edit the script file and call SubagentWorkflow again with scriptPath.`,
         }],
         details: { taskId: runId },
@@ -4109,6 +4113,116 @@ Terse command-style prompts produce shallow, generic work.
     : undefined;
 
   if (workflowTool) pi.registerTool(workflowTool);
+
+  /**
+   * `workflow_stop` — the model's half of the inspector's `x` (whole run) and
+   * `s` (one agent) keys, through the same `stopWorkflowTask` /
+   * `skipWorkflowAgent` the dialog calls: the run's abort reaches every child
+   * and a running gate's process group, the journal keeps what settled, and
+   * the run's completion notification still arrives. Registered with the
+   * workflow tool and withdrawn with it.
+   */
+  /**
+   * The record behind one agent of a run, for `steer_subagent` with a
+   * `workflow_id`: the run must be this session's and live, the agent one of
+   * its running ones. The conversation viewer the inspector opens on a
+   * workflow agent steers it the same way (`manager.steer`).
+   */
+  function workflowChildRecord(
+    runId: string,
+    ref: string,
+    ctx: ExtensionContext,
+  ): { ok: true; record: AgentRecord } | { ok: false; message: string } {
+    const task = workflowTasks.get(runId);
+    if (task === undefined) return { ok: false, message: `No workflow run "${runId}" in this session.` };
+    const foreign = checkWorkflowOwner(task, ctx.sessionManager.getSessionId());
+    if (foreign !== undefined) return { ok: false, message: foreign.replace("stop it", "steer its agents") };
+    if (!isWorkflowLive(task)) return { ok: false, message: `Workflow "${runId}" is not running (status: ${task.status}).` };
+    const found = resolveWorkflowAgent(task, ref);
+    if (!found.ok) return found;
+    const record = found.agent.recordId !== undefined ? manager.getRecord(found.agent.recordId) : undefined;
+    if (record === undefined || record.workflowId !== task.id || !manager.isVisible(record)) {
+      return { ok: false, message: `Agent #${found.agent.index + 1} "${found.agent.label}" of workflow "${runId}" has not started yet, or has finished.` };
+    }
+    return { ok: true, record };
+  }
+
+  const workflowStopTool = workflowTool
+    ? defineTool({
+        name: SUBAGENT_TOOL_NAMES.WORKFLOW_STOP,
+        label: "Stop Workflow",
+        description:
+          "Stop a SubagentWorkflow run this session started, by its Task ID (wf_…). Every running and queued agent " +
+          "of the run is stopped and nothing new starts; you still get the run's notification, with what finished. " +
+          "With `agent`, stop only that one agent: its agent() call returns null, as a failed call does, and the run " +
+          "goes on. Use this, not bg_stop: workflow runs are not background jobs.",
+        promptSnippet: "Stop a running SubagentWorkflow run, or one agent of it",
+        parameters: Type.Object({
+          task_id: Type.String({ description: "The run's Task ID, as SubagentWorkflow returned it (wf_…)." }),
+          agent: Type.Optional(
+            Type.String({
+              description:
+                "Stop only this agent of the run: its label, its agent ID, or #N for the run's N-th agent. " +
+                "Omit to stop the whole run.",
+            }),
+          ),
+        }),
+        prepareArguments: argumentRepair(WORKFLOW_STOP_ARG_SHAPE),
+        execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+          const id = params.task_id.trim();
+          const task = workflowTasks.get(id);
+          if (task === undefined) {
+            const live = [...workflowTasks.values()].filter(isWorkflowLive).map(t => t.id);
+            return errorResult(
+              `No workflow run "${id}" in this session` +
+                (/^wf_/.test(id) ? " (a run from before a restart, /resume or /reload is not running any more)" : "") +
+                ". " +
+                (live.length > 0 ? `Running: ${live.join(", ")}.` : "No workflow is running."),
+            );
+          }
+          const foreign = checkWorkflowOwner(task, ctx.sessionManager.getSessionId());
+          if (foreign !== undefined) return errorResult(foreign);
+          if (!isWorkflowLive(task)) {
+            return textResult(`Workflow "${id}" is not running (status: ${task.status}); nothing to stop.`);
+          }
+
+          if (params.agent !== undefined && params.agent.trim() !== "") {
+            const found = resolveWorkflowAgent(task, params.agent);
+            if (!found.ok) return errorResult(found.message);
+            const { agent } = found;
+            if (!skipWorkflowAgent(task, agent.index)) {
+              return textResult(`Agent #${agent.index + 1} "${agent.label}" of workflow "${id}" is not running; nothing to stop.`);
+            }
+            if (ctx.hasUI) ctx.ui.notify(`Stopped "${agent.label}" in workflow "${task.meta?.name ?? id}".`, "info");
+            return textResult(
+              `Stopped agent #${agent.index + 1} "${agent.label}" of workflow "${id}". Its agent() call returns null ` +
+                "and the run goes on.",
+            );
+          }
+
+          if (!stopWorkflowTask(task)) return textResult(`Workflow "${id}" is already stopping.`);
+          if (ctx.hasUI) ctx.ui.notify(workflowStoppedNotice(task), "info");
+          // The abort settles the run within a tick or two; wait briefly so the
+          // reply can say it has, without holding the turn on a stuck child.
+          if (task.finished !== undefined) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              task.finished,
+              new Promise<void>(resolve => { timer = setTimeout(resolve, 5000); }),
+            ]);
+            if (timer !== undefined) clearTimeout(timer);
+          }
+          const totals = `${task.doneCount}/${task.agentCount} agents had finished`;
+          return textResult(
+            isWorkflowLive(task)
+              ? `Stopping workflow "${id}" (${totals}); its agents are winding down. You will get its notification when it has stopped.`
+              : `Stopped workflow "${id}" (${totals}). Its notification with the partial results follows; ` +
+                  `resume it later with SubagentWorkflow({resumeFromRunId: "${id}"}).`,
+          );
+        },
+      })
+    : undefined;
+  if (workflowStopTool) registerToolReportingUsage(workflowStopTool);
 
   /**
    * Act on {@link decideWorkflowCollision} — the half that needs the host.
@@ -4165,9 +4279,11 @@ Terse command-style prompts produce shallow, generic work.
       warn(verdict.message);
 
       if (!verdict.withdraw) return;
+      // workflow_stop goes with it: it only reaches runs of this extension's tool.
+      const ours: string[] = [SUBAGENT_TOOL_NAMES.WORKFLOW, SUBAGENT_TOOL_NAMES.WORKFLOW_STOP];
       const active = pi.getActiveTools();
-      if (active.includes(SUBAGENT_TOOL_NAMES.WORKFLOW)) {
-        pi.setActiveTools(active.filter(name => name !== SUBAGENT_TOOL_NAMES.WORKFLOW));
+      if (active.some(name => ours.includes(name))) {
+        pi.setActiveTools(active.filter(name => !ours.includes(name)));
       }
     } catch {
       // getAllTools/setActiveTools are unavailable in some hosts (print mode,
@@ -4233,7 +4349,7 @@ Terse command-style prompts produce shallow, generic work.
       return;
     }
 
-    const task = createWorkflowTask({ id: workflowRunId(), script, scriptPath: path, meta });
+    const task = createWorkflowTask({ id: workflowRunId(), script, scriptPath: path, meta, ownerSessionId: ctx.sessionManager.getSessionId() });
     workflowTasks.set(task.id, task);
     pruneSettledWorkflowTasks(workflowTasks);
     widget.update();
@@ -4242,7 +4358,8 @@ Terse command-style prompts produce shallow, generic work.
 
     // Detached: session_start is awaited by the host, and a workflow can run for
     // minutes — blocking here would hold the whole session's startup.
-    void runWorkflowTask(ctx, task).then(() => {
+    task.finished = runWorkflowTask(ctx, task);
+    void task.finished.then(() => {
       if (disposed) return;
       // No tool call to attach a result card to, so the card becomes a session
       // entry (same layout), and the outcome is handed to the model as context
@@ -4430,20 +4547,29 @@ Terse command-style prompts produce shallow, generic work.
     label: "Steer Agent",
     description:
       "Send a steering message to a running agent. The message will interrupt the agent after its current tool execution " +
-      "and be injected into its conversation, allowing you to redirect its work mid-run. Only works on running agents.",
+      "and be injected into its conversation, allowing you to redirect its work mid-run. Only works on running agents. " +
+      "To steer an agent of a SubagentWorkflow run, pass the run's Task ID as `workflow_id` and the agent's label as `agent_id`.",
     promptSnippet: "Send a steering message to redirect a running background agent",
     parameters: Type.Object({
       agent_id: Type.String({
-        description: "The agent ID to steer (must be currently running). The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`).",
+        description: "The agent ID to steer (must be currently running). The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`). With `workflow_id`: the workflow agent's label, its agent ID, or #N for the run's N-th agent.",
       }),
       message: Type.String({
         description: "The steering message to send. This will appear as a user message in the agent's conversation.",
       }),
+      workflow_id: Type.Optional(
+        Type.String({
+          description: "Task ID (wf_…) of a SubagentWorkflow run of this session, to steer one of its agents. Omit for agents started with Agent.",
+        }),
+      ),
     }),
     prepareArguments: argumentRepair(STEER_ARG_SHAPE),
-    execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
-      const record = resolveAgentRef(params.agent_id);
-      if (!record || !isTopLevelAgent(record)) {
+    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+      const inWorkflow = params.workflow_id !== undefined && params.workflow_id.trim() !== "";
+      const target = inWorkflow ? workflowChildRecord(params.workflow_id!.trim(), params.agent_id, ctx) : undefined;
+      if (target !== undefined && !target.ok) return errorResult(target.message);
+      const record = target?.ok ? target.record : resolveAgentRef(params.agent_id);
+      if (!record || (!inWorkflow && !isTopLevelAgent(record))) {
         return errorResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
       }
       if (record.status !== "running") {
@@ -4453,13 +4579,14 @@ Terse command-style prompts produce shallow, generic work.
         // Session not ready yet — queue the steer for delivery once initialized
         if (!record.pendingSteers) record.pendingSteers = [];
         record.pendingSteers.push(params.message);
-        pi.events.emit("subagents:steered", { id: record.id, message: params.message });
+        // A workflow's agents emit no lifecycle events (docs/rpc.md): they report through their run.
+        if (!inWorkflow) pi.events.emit("subagents:steered", { id: record.id, message: params.message });
         return textResult(`Steering message queued for agent ${record.id}. It will be delivered once the session initializes.`);
       }
 
       try {
         await steerAgent(record.session, params.message);
-        pi.events.emit("subagents:steered", { id: record.id, message: params.message });
+        if (!inWorkflow) pi.events.emit("subagents:steered", { id: record.id, message: params.message });
         const tokens = formatLifetimeTokens(record);
         const contextPercent = getSessionContextPercent(record.session);
         const stateParts: string[] = [];
@@ -4478,6 +4605,48 @@ Terse command-style prompts produce shallow, generic work.
       } catch (err) {
         return errorResult(`Failed to steer agent: ${err instanceof Error ? err.message : String(err)}`);
       }
+    },
+  }));
+
+  // ---- stop_subagent tool ----
+
+  registerToolReportingUsage(defineTool({
+    name: SUBAGENT_TOOL_NAMES.STOP,
+    label: "Stop Agent",
+    description:
+      "Stop a running or queued agent this session started with Agent, by its ID or handle. It is stopped the way the " +
+      "/agents panel stops it: its work so far stays readable with get_subagent_result, and it can be continued later " +
+      "with Agent({resume}). For a SubagentWorkflow run or one of its agents, use workflow_stop instead.",
+    promptSnippet: "Stop a running background agent",
+    parameters: Type.Object({
+      agent_id: Type.String({
+        description: "The agent ID to stop. The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`).",
+      }),
+    }),
+    prepareArguments: argumentRepair(STOP_ARG_SHAPE),
+    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+      // The ownership rules of `subagents:rpc:stop`: this session's agents only
+      // (resolveAgentRef), and only top-level ones — a nested child or a
+      // workflow's agent is owned by something waiting on it.
+      const record = resolveAgentRef(params.agent_id);
+      if (!record) return errorResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
+      if (record.workflowId !== undefined) {
+        return errorResult(
+          `Agent "${params.agent_id}" belongs to workflow ${record.workflowId}: stop it with ` +
+            `workflow_stop({task_id: "${record.workflowId}", agent: "${record.id}"}).`,
+        );
+      }
+      if (!isTopLevelAgent(record)) return errorResult(`Agent "${params.agent_id}" is owned by another agent; only its parent can stop it.`);
+      // The panel's stop (fleet list, conversation viewer): `manager.abort` and
+      // the same notice.
+      if (!manager.abort(record.id)) {
+        return textResult(`Agent "${params.agent_id}" is not running (status: ${record.status}); nothing to stop.`);
+      }
+      if (ctx.hasUI) ctx.ui.notify(`Stopped "${record.description}".`, "info");
+      return textResult(
+        `Stopped agent ${record.id} ("${record.description}"). Read what it did with get_subagent_result, ` +
+          "or continue it later with Agent({resume}).",
+      );
     },
   }));
 

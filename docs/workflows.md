@@ -39,12 +39,13 @@ Task ID: wf_9f3ab21c04de
 Script: /var/folders/xy/…/pi-subagents-501/Users-me-project/<session>/tasks/wf_9f3ab21c04de.workflow.js
 
 You will be notified when it finishes — do NOT poll or sleep waiting for it.
+Stop it with workflow_stop({task_id: "wf_9f3ab21c04de"}) — not bg_stop, which does not know workflow runs.
 To iterate, edit the script file and call SubagentWorkflow again with scriptPath.
 ```
 
 Three things in there matter.
 
-**`Task ID`** is what `resumeFromRunId` takes, and what `/agents → Workflows` lists the run under.
+**`Task ID`** is what `resumeFromRunId` and `workflow_stop` take, and what `/agents → Workflows` lists the run under.
 
 **`Script`** is the file to edit. **It is a scratch file in your system temp directory, not in your project** — it will not survive a reboot or a temp sweep. If the workflow turns out to be worth keeping, copy it somewhere durable; see [Save it](#5-save-it). The path means something slightly different depending on how the run was started: for an inline script it is a copy the tool just wrote, and for a run started from `scriptPath` or `name` it is *your own file*, reported straight back.
 
@@ -83,6 +84,16 @@ The **inspector**, at `/agents → Workflows` — two panes, two levels: phases 
 
 `s` and `r` are not view filters. Skipping an agent puts a `null` into the data your script is assembling, exactly as a terminal failure would; the script carries on with a hole in its results.
 
+The model has the same controls as tools, for runs its own session started:
+
+| Tool call | Same as |
+|---|---|
+| `workflow_stop({task_id: "wf_…"})` | `x` — stop the run |
+| `workflow_stop({task_id: "wf_…", agent: "<label>"})` | `s` — skip that agent; `agent` also takes the agent's ID or `#N` (the run's N-th agent) |
+| `steer_subagent({workflow_id: "wf_…", agent_id: "<label>", message})` | Steering the agent from its conversation viewer (`c`) |
+
+They go through the same code as the keys: the stop aborts every running and queued child and a running gate's process group, the journal keeps every call that settled (so the run can be resumed), and the run's completion notification still arrives, with status `Stopped`. A run id from another session is refused, and so is a label shared by several running agents — name one as `#N` then. `bg_stop` from a background-jobs extension does not know workflow runs; `stop_subagent` refuses a workflow's agent and names the `workflow_stop` call to make instead.
+
 The fifth key only shows you something:
 
 | Key | |
@@ -106,7 +117,7 @@ Every run journals each settled `agent()` call beside its script as `<run id>.wo
 Four things it will not do:
 
 - **Cross sessions.** The journal is keyed to the session that wrote it; another session gets `No workflow run "<id>" in this session.` A restart, `/resume` or `/reload` of the same session keeps it: the run is found by its journal and saved script in the session's task directory.
-- **Resume a live run.** Stop it from `/agents → Workflows` first; while it is running you get `Workflow "<id>" is still running.`
+- **Resume a live run.** Stop it first (`workflow_stop`, or `x` in `/agents → Workflows`); while it is running you get `Workflow "<id>" is still running.`
 - **Replay a failure.** A journaled failure ends the prefix, so resuming a run that died at agent 5 retries exactly agent 5. That is the point.
 - **Replay a run whose `agent({ resume })` calls cannot be continued.** A replayed agent is text from a file rather than a live child. Each journal entry records the agent that produced it (`ref`), and the parent session records that agent's resume state, so a later `resume` of a replayed child reopens its conversation from its session file — also after a restart. A journal written before `ref` existed is declined whole if it used `resume`.
 
@@ -305,7 +316,7 @@ The first two are scratch: temp storage, wiped by a reboot or a temp sweep. Only
 
 These are three different things and are easy to conflate: 1000 is a budget for the whole run, the concurrency figure is how many run *simultaneously*, and 4096 is per call rather than per run. Excess items queue rather than melting the machine.
 
-Above 25 scheduled agents, or 1.5M tokens actual or projected, the card adds `⚠ Large workflow · /agents → Workflows to stop`.
+Above 25 scheduled agents, or 1.5M tokens actual or projected, the card adds `⚠ Large workflow · stop with workflow_stop or /agents → Workflows`.
 
 A run's concurrency limit is its own, independent of the session's `maxConcurrent` and `maxConcurrentForeground` pools — its agents do not enter either.
 
@@ -410,7 +421,7 @@ Concurrency is capped at `max(1, min(16, cpus - 2))`. Queued agents start as slo
 - **No UI that lists or launches saved workflows.** The inspector shows this session's runs.
 - **No scheduled workflows.** The scheduler runs agents, not workflows.
 - **Results are not persisted** beyond the journal and the transcript card.
-- **No driving one from another extension.** A workflow cannot be started or steered over the `pi.events` bus, and its agents are invisible to the RPC surface — they emit no lifecycle events, and `subagents:rpc:stop` refuses them. See [`rpc.md`](rpc.md).
+- **No driving one from another extension.** A workflow cannot be started or steered over the `pi.events` bus, and its agents are invisible to the RPC surface — they emit no lifecycle events, and `subagents:rpc:stop` refuses them. See [`rpc.md`](rpc.md). The session's own model can stop and steer them (`workflow_stop`, `steer_subagent` with `workflow_id`).
 
 **Workflow scripts are not sandboxed.** The vm context is a determinism and accident boundary only. The injected globals (`agent`, `log`, ...) are host closures, so a script can reach the host's `Function` through them (`agent.constructor(...)`) and run any code with the same filesystem, network and process access as pi itself; disabled code generation does not prevent that. Treat a workflow script exactly like any other code you let pi run: only run scripts you trust.
 

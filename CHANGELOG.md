@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-20
+
+### Added
+
+- **`workflow_stop`**: the model can stop a `SubagentWorkflow` run its session started, by task ID, or one agent of it
+  with `agent` (label, agent ID or `#N`). It is the same stop as `x` and `s` in `/agents → Workflows`
+  (`stopWorkflowTask` / `skipWorkflowAgent`): children and a running gate's process group are stopped, the journal keeps
+  what settled, and the run's notification still arrives. Before, only the inspector could stop a run, and a model that
+  tried a background-jobs tool (`bg_stop`) got "Unknown background job". Registered with `SubagentWorkflow`, and
+  withdrawn with it.
+- **`stop_subagent`**: stops an agent the session started with `Agent`, by ID or handle, the same stop as the `/agents`
+  panel and `subagents:rpc:stop`, with the same ownership rules (this session's top-level agents only).
+- **`steer_subagent` takes `workflow_id`** to steer one running agent of a workflow run, as its conversation viewer can.
+  No `subagents:steered` event is emitted for it: a workflow's agents stay off the event bus.
+
+### Changed
+
+- The `SubagentWorkflow` result, its prompt guidelines and description, the large-workflow card line and the
+  "still running" resume refusal name `workflow_stop`. The inspector's `x` no longer announces a stop for a run that
+  has already settled.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed

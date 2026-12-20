@@ -54,7 +54,9 @@ export const SUBAGENT_TOOL_NAMES = {
   WORKFLOW: "SubagentWorkflow",
   GET_RESULT: "get_subagent_result",
   STEER: "steer_subagent",
+  STOP: "stop_subagent",
   LIST: "list_subagents",
+  WORKFLOW_STOP: "workflow_stop",
 } as const;
 
 /** Names of tools registered by this extension that subagents must NOT inherit. */

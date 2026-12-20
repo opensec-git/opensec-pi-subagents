@@ -74,9 +74,19 @@ export const LIST_ARG_SHAPE: ToolArgShape = {
 };
 
 export const STEER_ARG_SHAPE: ToolArgShape = {
-  strings: ["agent_id", "message"],
+  strings: ["agent_id", "message", "workflow_id"],
   multiline: ["message"],
   required: ["agent_id", "message"],
+};
+
+export const STOP_ARG_SHAPE: ToolArgShape = {
+  strings: ["agent_id"],
+  required: ["agent_id"],
+};
+
+export const WORKFLOW_STOP_ARG_SHAPE: ToolArgShape = {
+  strings: ["task_id", "agent"],
+  required: ["task_id"],
 };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

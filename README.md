@@ -62,9 +62,11 @@ Agent({ subagent_type: "Explore", prompt: "Find authentication code", descriptio
 |---|---|
 | `Agent` | Starts an agent. A background run returns an ID and notifies the main session when it finishes; set `run_in_background: false` when the next step must wait for its result. Also accepts session-scoped cron, interval, and one-shot schedules. |
 | `get_subagent_result` | Returns the full result of a finished agent, also after its record was released from memory. For an agent still running it says to wait for the completion notification instead of checking again (`wait: true` blocks, and is off by default). |
-| `steer_subagent` | Redirects a running agent. |
+| `steer_subagent` | Redirects a running agent. With `workflow_id`, redirects one running agent of a `SubagentWorkflow` run instead, named by its label, its agent ID or `#N`. |
+| `stop_subagent` | Stops a running or queued agent the session started with `Agent`, by ID or handle — the same stop as the `/agents` panel and `subagents:rpc:stop`. Its result so far stays readable and it can be resumed. Refuses a workflow's agent (pointing to `workflow_stop`) and a nested agent (its parent owns it). |
 | `list_subagents` | Lists every agent of the session — running, finished, or released from memory — with its ID, handle, type, status, times, and whether its result reached the parent (notification delivered, read, or still pending). For finding an agent's ID again after a compaction or restart, to resume, steer or read it; not for waiting. |
 | `SubagentWorkflow` | Runs repeatable multi-agent work (`agent()`, `parallel()`, `pipeline()`). |
+| `workflow_stop` | Stops a `SubagentWorkflow` run of this session by its task ID (`wf_…`), the same stop as `x` in `/agents → Workflows`; with `agent`, stops only that agent of the run, as `s` there does (its `agent()` call returns `null`). Registered only when workflows are on. |
 
 ### Commands
 
@@ -232,8 +234,8 @@ Background agents keep running when you switch sessions with `/new`, `/resume`, 
 session that started them is saved (it has a session file).
 
 - An agent belongs to the session that started it. While another session is open it does not show in that session's
-  widget, FleetView, `/agents` lists or `@` suggestions, and `get_subagent_result`, `steer_subagent` and `resume` there
-  do not find it. It still counts toward the background concurrency limit.
+  widget, FleetView, `/agents` lists or `@` suggestions, and `get_subagent_result`, `steer_subagent`, `stop_subagent` and
+  `resume` there do not find it. It still counts toward the background concurrency limit.
 - If it finishes while another session is open, its result is written into its own session (a `subagents:record`
   entry marked `pending`) and nothing is sent to the open session. When you return to its session the result arrives as
   the usual completion notification, and the main agent takes a turn on it. The same happens after a restart if the
