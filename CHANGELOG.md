@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Compact agent listing.** Each row shows ID, type, status and latest task. Pending notifications and unavailable sessions are marked inline. Consumers parsing the old prose should switch to the four pipe-separated fields.
+- **Delegation guidance.** The parent can choose between reusing a conversation and seeking an independent result. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
+- **Workflow reference.** The tool includes a runnable example, the script API and a pointer to the installed guide for longer recipes. Workflow guidance consistently asks for explicit opt-in.
+- **Compact agent listing.** Each row shows ID, type, status and latest task. Supplied descriptions retain their full length. Pending notifications and unavailable sessions are marked inline. Consumers parsing the old prose should switch to the four pipe-separated fields.
 
 - **Explore handles read-only code reviews and research.** It follows references across files, checks tests and reports evidence with line numbers. Its tools remain limited to `read`, `grep`, `find` and `ls`.
 

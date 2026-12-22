@@ -103,8 +103,7 @@ export function stripAgentPrefix(handle: string): string | undefined {
 /**
  * A spawn needs the short description every agent surface renders. A mention
  * carries no separate label, so the message itself becomes one: first line,
- * whitespace collapsed, clipped to roughly the 3-5 words the Agent tool asks of
- * the model.
+ * whitespace collapsed and clipped for display. Explicit task labels are separate.
  */
 export function describeMention(message: string): string {
   const oneLine = message.split("\n", 1)[0].replace(/\s+/g, " ").trim();

@@ -12,6 +12,7 @@
 
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, Key, type KeyId, matchesKey, type ScrollViewScrollbar, type SettingItem, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
@@ -2802,7 +2803,7 @@ export default function (pi: ExtensionAPI) {
     schedule: Type.Optional(
       Type.String({
         description:
-          'Opt-in only — fire later instead of now. Omit to run immediately (the default, almost always correct). ' +
+          'Only for explicitly requested scheduling. Omit to run now. ' +
           'Formats: 6-field cron ("0 0 9 * * 1" = 9am Mon), interval ("5m"/"1h", at least 1m), one-shot ("+10m" or ISO). ' +
           'Forces run_in_background; incompatible with inherit_context and resume. Returns job ID.',
       }),
@@ -2812,7 +2813,7 @@ export default function (pi: ExtensionAPI) {
     isSchedulingEnabled() ? scheduleParamShape : {};
 
   const scheduleGuideline = isSchedulingEnabled()
-    ? `\n- Use \`schedule\` only when the user explicitly asked for scheduled / recurring / delayed execution (e.g. "every Monday", "in an hour"). Don't auto-schedule from vague intent like "monitor X" — run once now or ask.`
+    ? `\n- Use \`schedule\` only when the user requests a delayed or recurring run.`
     : "";
 
   // Same trade as scheduleParam/scheduleGuideline above: `isolationParam` drops
@@ -2823,7 +2824,7 @@ export default function (pi: ExtensionAPI) {
   // With no per-result note by design, the model would have every reason to go
   // on reporting a `pi-agent-*` branch that was never created.
   const isolationGuideline = isWorktreeIsolationEnabled()
-    ? `\n- Use isolation: "worktree" to give the agent its own git worktree (safe parallel file modifications); leave it unset, or pass "off", for none. The worktree is removed when the agent finishes; if it made changes, they are committed to a branch and the branch is named in the result.`
+    ? `\n- Use isolation: "worktree" for a separate git checkout. Changes are committed to a branch named in the result.`
     : "";
 
   // Same trade again, for `allowModelOverride`: with overrides off the `model`
@@ -2831,7 +2832,7 @@ export default function (pi: ExtensionAPI) {
   // them goes too — a model told it may pick a model will keep trying.
   const modelOverrideAllowed = isModelOverrideAllowed();
   const modelGuideline = modelOverrideAllowed
-    ? `- Use model to specify a different model (as "provider/modelId", or a short name such as "haiku"; the parent's provider is preferred, and a name matching models of several other providers is refused).\n- Use thinking to control extended thinking level.\n`
+    ? `- Use model to specify a different model by provider/id or short name.\n- Use thinking to control extended thinking level.\n`
     : "";
   const modelParamShape = {
     model: Type.Optional(
@@ -2855,66 +2856,37 @@ export default function (pi: ExtensionAPI) {
   // Compute typeListText at most once across Agent + SubagentWorkflow tool descriptions.
   let typeListText = buildTypeListText();
   const getTypeListText = () => typeListText;
-  const foregroundGuidance = "Agents run in the foreground by default and return their result inline. Pass run_in_background: true to work in parallel and receive a completion notification.";
+  const executionGuidance = () => getBackgroundByDefault()
+    ? "Agents run in the background by default. Set run_in_background: false for an inline result."
+    : "Agents run in the foreground by default. Set run_in_background: true for a completion notification.";
   const backgroundParamDescription = () => getBackgroundByDefault()
     ? "Defaults to true — the agent runs detached, returning its ID immediately, and you are notified on completion. Set false to wait for the result inline."
     : "Defaults to false — the agent returns its result inline. Set true to receive its ID immediately and a notification on completion.";
   const typeParamDescription = () =>
     `The type of specialized agent to use. Available types: ${getAvailableTypes().join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`;
 
-  const buildCompactAgentToolDescription = (): string => `Launch an autonomous agent for complex, multi-step tasks. Agent types:
+  const buildCompactAgentToolDescription = (): string => `Launch an autonomous agent in a separate conversation.
 ${buildCompactTypeListText()}
+Custom roles: .pi/agents/ or ${getAgentDir()}/agents/.
 
-Custom agents: .pi/agents/<name>.md (project) or ${getAgentDir()}/agents/<name>.md (global).
+Give a new agent a self-contained prompt, description and subagent_type. Independent calls can run in parallel.
+${executionGuidance()}
+resume continues a previous agent by ID or @handle with a new prompt. Prefer it when context helps. Start fresh for independent work or different capabilities. Use list_subagents to recover IDs and check availability, steer_subagent for active work.${isolationCompactGuideline}${scheduleGuideline}`;
 
-Notes:
-- For a new agent, supply a short description and a self-contained prompt. A resume needs only the ID or @handle and a new prompt.
-- Parallel work: one message, multiple Agent calls — they run concurrently.
-- ${getBackgroundByDefault() ? "Subagents run in the background by default. Pass run_in_background: false to wait for a result inline." : foregroundGuidance} Never predict a pending result. Wait for its notification.
-- The result is not shown to the user — summarize it for them. Verify an agent's claimed code changes before reporting work done.
-- resume continues a previous agent by ID; steer_subagent messages a running one; list_subagents lists every agent with its ID and status.${isolationCompactGuideline}`;
-
-  const buildFullAgentToolDescription = (): string => `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
-
-Available agent types and the tools they have access to:
+  const buildFullAgentToolDescription = (): string => `Delegate a task to an agent in a separate conversation.
 ${getTypeListText()}
 
-Custom agents can be defined in .pi/agents/<name>.md (project) or ${getAgentDir()}/agents/<name>.md (global) — they are picked up automatically. Project-level agents override global ones. Creating a .md file with the same name as a default agent overrides it.
-
-For a new agent, choose an available subagent_type. For a resume, use the existing ID or @handle and a prompt. The original type is retained.
-
-## When not to use
-
-If the target is already known, use a direct tool — \`read\` for a known path, \`grep\`/\`find\` for a specific symbol or string. Reserve this tool for open-ended questions that span the codebase, or tasks that match an available agent type.
+Custom roles come from .pi/agents/ or ${getAgentDir()}/agents/. A project role can override a built-in.
 
 ## Usage notes
-
-- Include a short description on a new task. On resume, omit it to label the task from the new prompt.
-- When you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently. If the user specifies that they want you to run agents "in parallel", you MUST send a single message with multiple Agent tool use content blocks.
-- When the agent is done, it returns a single message back to you. The result is not visible to the user — to show the user, send a text message with a concise summary.
-- Trust but verify: an agent's summary describes what it intended to do, not necessarily what it did. When an agent writes or edits code, check the actual changes before reporting the work as done.
-${getBackgroundByDefault() ? `- Agents run in the background by default. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.
-- **Foreground vs background**: Pass \`run_in_background: false\` only when your very next action depends on the agent's result and nothing else could usefully happen while it runs — e.g., a research agent whose finding gates the edit you're about to make. Otherwise let it run in the background (the default) — this includes fire-and-forget work, independent investigations, and anything where the user might hand you something else in the meantime. Wanting the result "next" is not enough on its own.` : `- ${foregroundGuidance} When running in the background, do not poll or sleep waiting for completion.`}
-- **Don't race**: after launching a background agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
-- Use resume with an agent ID or its @handle and a new prompt to continue the same conversation. For stopped or failed agents, use list_subagents to check whether a session is available to resume. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
-- Use steer_subagent to send mid-run messages to a running background agent.
-- Use list_subagents to find top-level agents by ID, latest task and status — e.g. after a compaction or a restart, when you no longer have an agent's ID, or to find a finished agent whose result you have not used yet. It is not for waiting: completion notifications arrive on their own.
-- Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, etc.), since it is not aware of the user's intent.
-- If an agent's description says it should be used proactively, try to use it without the user having to ask for it first.
-${modelGuideline}- Use inherit_context if the agent needs the parent conversation history.${isolationGuideline}${scheduleGuideline}
+- Start with subagent_type, description and prompt. Independent calls in one message can run concurrently.
+- ${executionGuidance()}
+- Use resume with an agent ID or its @handle and a new prompt to continue the same conversation. For stopped or failed agents, use list_subagents to check whether a session is available to resume.
+- Prefer resume when prior context helps. Start fresh for independent judgment or different capabilities. Use steer_subagent for a running agent.
+${modelGuideline}- Use inherit_context to share the parent conversation.${isolationGuideline}${scheduleGuideline}
 
 ## Writing the prompt
-
-Brief the agent like a smart colleague who just walked into the room — it hasn't seen this conversation, doesn't know what you've tried, doesn't understand why this task matters.
-- Explain what you're trying to accomplish and why.
-- Describe what you've already learned or ruled out.
-- Give enough context about the surrounding problem that the agent can make judgment calls rather than just following a narrow instruction.
-- If you need a short response, say so ("report in under 200 words").
-- Lookups: hand over the exact command. Investigations: hand over the question — prescribed steps become dead weight when the premise is wrong.
-
-Terse command-style prompts produce shallow, generic work.
-
-**Never delegate understanding.** Don't write "based on your findings, fix the bug" or "based on the research, implement it." Those phrases push synthesis onto the agent instead of doing it yourself. Write prompts that prove you understood: include file paths, line numbers, what specifically to change.`;
+Give a new agent a self-contained goal, relevant context and constraints. Say whether you want investigation or changes. On resume, a follow-up prompt is enough. An optional description updates the task label.`;
 
   // `toolDescriptionMode: "custom"` — user-authored description with live
   // dynamic parts. Project file wins over global; missing/empty falls back to
@@ -2965,16 +2937,12 @@ Terse command-style prompts produce shallow, generic work.
     return buildFullAgentToolDescription();
   };
 
-  const workflowsAdvertised = isWorkflowsEnabled();
   const agentGuidelines = () => [
-    "Use Agent with specialized agents when the task matches an agent type's description. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing — if you delegate research to a subagent, do not also perform the same searches yourself.",
     getAgentConfig("Explore") === DEFAULT_AGENTS.get("Explore") && getAvailableTypes().includes("Explore")
-      ? "For broad codebase exploration, read-only research or code review, use Explore. Use direct tools for a known lookup. Choose an agent with the required tools for edits or test execution."
-      : "For broad codebase exploration, choose an available type with suitable tools. Use direct tools when the target is known.",
-    ...(getAgentConfig("general-purpose") === DEFAULT_AGENTS.get("general-purpose") && getAvailableTypes().includes("general-purpose") ? ["Use general-purpose for multi-step tasks when no specialist fits."] : []),
-    ...(workflowsAdvertised && isWorkflowsEnabled() ? ["Use SubagentWorkflow for repeatable scripts with stages or dependencies. Independent tasks can use parallel Agent calls."] : []),
-    "When an agent runs in the background, you will be notified on completion — do not poll or sleep waiting for it. Continue with other work instead.",
-    "Trust but verify: an agent's summary describes intent, not outcome. When an agent writes or edits code, check the actual changes before reporting work as done.",
+      ? "For broad codebase exploration or delegated read-only work, prefer Explore. Its tools cannot edit or run commands. Direct tools suit a known lookup."
+      : "For broad codebase exploration, choose a role with suitable tools. Direct tools suit a known lookup.",
+    "Background agents notify you on completion. Continue other work or yield without polling or sleeping. Use get_subagent_result after notification if the preview is insufficient.",
+    "The user's constraints apply to both parent and child. Ask for supporting evidence even when the user wants a terse answer. Verify claimed changes within those limits.",
   ];
 
   // Held rather than registered inline: the mention clone reuses this exact
@@ -2984,14 +2952,14 @@ Terse command-style prompts produce shallow, generic work.
     name: SUBAGENT_TOOL_NAMES.AGENT,
     label: "Agent",
     description: agentToolDescription(),
-    promptSnippet: "Launch autonomous sub-agents for complex multi-step tasks",
+    promptSnippet: "Delegate a task or continue a previous agent",
     promptGuidelines: agentGuidelines(),
     parameters: Type.Object({
       prompt: Type.String({
         description: "The task for the agent to perform.",
       }),
       description: Type.String({
-        description: "A short (3-5 word) description of the task (shown in UI).",
+        description: "Task label in list_subagents. Preserve a supplied label or summarize the assignment concisely. Optional on resume.",
       }),
       name: Type.Optional(
         Type.String({
@@ -3005,7 +2973,7 @@ Terse command-style prompts produce shallow, generic work.
       ...modelParams,
       max_turns: Type.Optional(
         Type.Number({
-          description: "Maximum number of agentic turns before stopping. Omit for unlimited (default).",
+          description: "Maximum turns for this run. Omit to use the configured limit.",
           minimum: 1,
         }),
       ),
@@ -3016,7 +2984,7 @@ Terse command-style prompts produce shallow, generic work.
       ),
       resume: Type.Optional(
         Type.String({
-          description: "Use the exact Agent ID from an earlier result or list_subagents. Continues from previous context, with the agent's own model, working directory and worktree. Finished, stopped and failed agents stay resumable, with their context, while the session can be restored. Check list_subagents for exceptions. Uses the same run_in_background default as a new agent. Set it to false for inline results or true for a notification. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run.",
+          description: "Use the exact ID from Agent or list_subagents with a follow-up prompt. Finished, stopped and failed agents stay resumable, with their context, while their session is available. The role, model and working directory are retained.",
         }),
       ),
       isolated: Type.Optional(
@@ -3994,17 +3962,20 @@ Terse command-style prompts produce shallow, generic work.
     outbox.add({ ids: [task.id], build: () => message });
   }
 
+  // Both the TypeScript entry and the Bun bundle live one directory below the package root.
+  const workflowGuide = fileURLToPath(new URL("../docs/workflows.md", import.meta.url));
+  const describeWorkflow = () => renderToolDescriptionTemplate(workflowToolDescription(isModelOverrideAllowed()))
+    + (existsSync(workflowGuide) ? `\nFor advanced examples and troubleshooting, read ${workflowGuide}` : "");
+
   const workflowTool = isWorkflowsEnabled()
     ? defineTool({
         name: SUBAGENT_TOOL_NAMES.WORKFLOW,
     label: "SubagentWorkflow",
-    description: renderToolDescriptionTemplate(workflowToolDescription(isModelOverrideAllowed())),
-    promptSnippet: "Run a deterministic script that orchestrates many subagents",
+    description: describeWorkflow(),
+    promptSnippet: "Run a user-requested multi-agent workflow",
     promptGuidelines: [
-      "Use SubagentWorkflow when the number of agents depends on something discovered at runtime, when work flows through stages, or when findings should be independently verified. Use Agent for one delegated task or a handful you can name up front.",
-      "Prefer `pipeline` over `parallel` — a barrier costs wall-clock whenever the stages are unevenly sized.",
-      "A workflow runs in the background and notifies you when it finishes — do not poll or sleep waiting for it.",
-      "To stop a run you started, call workflow_stop with its Task ID (add `agent` to stop one of its agents). bg_stop and other background-job tools do not know workflow runs.",
+      "Use SubagentWorkflow only with explicit opt-in to a workflow or multi-agent orchestration. Use workflow_stop to stop a run or one of its agents.",
+      "Workflow results arrive by notification. Do not poll or sleep. Workflow IDs cannot be used with get_subagent_result.",
     ],
     parameters: Type.Object({
       script: Type.Optional(
@@ -4214,7 +4185,7 @@ Terse command-style prompts produce shallow, generic work.
     properties.run_in_background.description = backgroundParamDescription();
     pi.registerTool(registeredAgentTool);
     if (changed && workflowTool && isWorkflowsEnabled()) {
-      workflowTool.description = renderToolDescriptionTemplate(workflowToolDescription(isModelOverrideAllowed()));
+      workflowTool.description = describeWorkflow();
       pi.registerTool(workflowTool);
     }
   };

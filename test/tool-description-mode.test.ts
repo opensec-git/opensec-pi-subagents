@@ -114,8 +114,8 @@ describe("toolDescriptionMode", () => {
     const desc: string = tools.get("Agent").description;
     expect(desc).toContain("## Usage notes");
     expect(desc).toContain("## Writing the prompt");
-    // Full agent descriptions are embedded (a late Explore sentence survives).
-    expect(desc).toContain("very thorough");
+    // Full mode includes capabilities beyond the compact role summary.
+    expect(desc).toContain("without running commands or editing");
   });
 
   it("compact mode swaps in the short description with one-line type list", () => {
@@ -127,9 +127,28 @@ describe("toolDescriptionMode", () => {
     // Type list keeps every agent but only the first sentence of each description.
     expect(desc).toContain("- general-purpose:");
     expect(desc).toContain("- Explore: Read-only code search, research and code review. (Tools:");
-    expect(desc).not.toContain("very thorough");
+    expect(desc).not.toContain("without running commands or editing");
     // The point of the feature: materially smaller than the full version.
     expect(desc.length).toBeLessThan(1600);
+  });
+
+  it.each(["full", "compact"])("keeps delegation choices and workflow consent clear in %s mode", mode => {
+    const tools = setup({ toolDescriptionMode: mode });
+    const agent = tools.get("Agent");
+    expect(agent.description).toMatch(/Prefer (resume|it) when .*context helps/);
+    expect(agent.description).toContain("different capabilities");
+    expect(agent.parameters.properties.description.description).not.toContain("3-5");
+    expect(agent.promptGuidelines.join(" ")).not.toMatch(/avoid duplicating|Use SubagentWorkflow/i);
+    expect(agent.promptGuidelines.join(" ")).toContain("Verify claimed changes");
+    expect(agent.promptGuidelines.join(" ")).toContain("get_subagent_result after notification");
+    const workflow = tools.get("SubagentWorkflow");
+    expect(workflow.promptGuidelines.join(" ")).toContain("explicit opt-in");
+    expect(workflow.description).toContain("user explicitly requests");
+    expect(workflow.description).toContain("resumeFromRunId");
+    expect(workflow.description).toContain("workflow_stop");
+    expect(workflow.description).toContain("not a security sandbox");
+    const guide = workflow.description.split("troubleshooting, read ")[1];
+    expect(readFileSync(guide, "utf8")).toContain("## Recipes");
   });
 
   it("invalid mode in the settings file is dropped — full description", () => {

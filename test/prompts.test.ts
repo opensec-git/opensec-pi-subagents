@@ -181,10 +181,12 @@ describe("buildAgentPrompt", () => {
   it("append mode bridge is the worker contract", () => {
     const config = getDefaultConfig("general-purpose");
     const prompt = buildAgentPrompt(config, "/workspace", env, "Parent prompt.");
-    expect(prompt).toContain("Nobody answers questions while you run.");
-    expect(prompt).toContain("You cannot start other agents. Do the work with your own tools.");
-    expect(prompt).toContain("Stop when the task is answered.");
-    expect(prompt).toContain("status (done, partial or blocked)");
+    expect(prompt).toContain("Work autonomously");
+    expect(prompt).toContain("tools available to you");
+    expect(prompt).not.toContain("You cannot start other agents");
+    expect(prompt).toContain("assumptions or blockers");
+    expect(prompt).toContain("Your final message goes to the parent");
+    expect(prompt).toContain("Follow the requested format");
   });
 
   it("append mode child is told to save results early, not to avoid bash", () => {

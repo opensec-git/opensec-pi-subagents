@@ -19,7 +19,7 @@
  * on a global keyed to this package, and the core's imports of those ids are
  * compiled to reads of that global (see `hostModules` below).
  */
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { BunPlugin } from "bun";
@@ -70,6 +70,9 @@ const result = await Bun.build({
   naming: "core.cjs",
   target: "bun",
   format: "cjs",
+  // Bun otherwise inlines the build machine's path in the workflow guide link.
+  define: { "import.meta.url": "bundleURL" },
+  banner: 'const bundleURL = require("node:url").pathToFileURL(__filename).href;',
   plugins: [hostModules],
 });
 if (!result.success) {
@@ -81,6 +84,9 @@ if (!result.success) {
 // imported or required from it in any form (the plugin above rewrites them, so
 // a hit here means a code path slipped past it).
 const core = await Bun.file(`${outdir}core.cjs`).text();
+if (core.includes(pathToFileURL(`${root}src/index.ts`).href)) {
+  throw new Error("Bun embedded the source path in the distributable bundle");
+}
 const HOST = String.raw`(?:@earendil-works|@mariozechner|@sinclair|typebox)`;
 const hostImport = new RegExp(
   String.raw`(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)["'\x60]${HOST}`,

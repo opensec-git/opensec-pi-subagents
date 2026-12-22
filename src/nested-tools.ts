@@ -229,7 +229,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       "Only use agent types allowed by this parent agent; nesting is depth-limited. Background children report back before you return, so wait for their results before giving a final answer.",
     parameters: Type.Object({
       prompt: Type.String({ description: "Self-contained task for the nested agent." }),
-      description: Type.String({ description: "Short 3-5 word task description." }),
+      description: Type.String({ description: "A concise label that distinguishes this assignment." }),
       subagent_type: Type.String({ description: `Allowed nested agent type. Available: ${availableIn(loadRegistry()).join(", ") || "none"}.` }),
       // Offered only under `allowModelOverride`; otherwise a nested child runs
       // on its parent agent's model and thinking level, or its agent file's.
@@ -245,7 +245,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true to run it alongside your work. Unread results return to you before your run ends.",
         }),
       ),
-      resume: Type.Optional(Type.String({ description: "Resume a nested agent owned by this parent." })),
+      resume: Type.Optional(Type.String({ description: "Continue a finished child of this parent by ID when its earlier context helps." })),
       isolated: Type.Optional(Type.Boolean()),
       inherit_context: Type.Optional(Type.Boolean()),
       ...isolationParam(isWorktreeIsolationEnabled()),

@@ -12,13 +12,13 @@ Until workflows existed, the only way to run several agents at once was to name 
 
 A script can loop, branch, and fan out over a list discovered at runtime. A batch of tool calls cannot. Each `agent()` call in the script spawns a real subagent with its own context window, its own tools, and its own model — the script is only the coordinator, and it has no filesystem or network of its own.
 
-Use the `Agent` tool for one delegated task, or a handful you can name up front. Reach for a workflow when the *number* of agents depends on something discovered at runtime, when work flows through stages, or when you want findings independently verified before you believe them. It costs a subprocess per agent, so it is not the thing to dress a single task up as.
+Use `Agent` for individual delegations, including independent parallel tasks. A workflow suits work with dependencies or a task list discovered at runtime. The plugin asks the model to use workflows only when the user explicitly requests a workflow or multi-agent orchestration, including through a user-invoked skill or command. This guidance applies to the model. The runtime does not check consent.
 
 ## The lifecycle
 
 ### 1. Ask for one
 
-There is no `/workflows` command. The tool is model-invoked, so you get a workflow by asking for one in the prompt — the same way you ask for anything else. What you say shapes what you get:
+Ask the model to run a workflow, then describe the goal. For example, start with “Use a workflow to…” and add one of the requests below.
 
 | What you say | What you get |
 |---|---|
@@ -280,7 +280,7 @@ await parallel(thunks)             // barrier: waits for all of them
 
 **`parallel` is a barrier.** It waits for everything before anything moves on, so if five agents run and the slowest takes three times the fastest, four sit finished doing nothing. A thunk that throws becomes `null` without taking its siblings down.
 
-Prefer `pipeline` unless a stage genuinely needs every prior result *together* — deduplicating across the whole set, deciding whether to continue at all, or a prompt that compares one result against all the others. Needing to flatten, map or filter is not such a case; do that inside a pipeline stage.
+Use `pipeline` when each item can move through its own sequence of stages. Use `parallel` when the next step needs all the results together, for example to deduplicate findings before verification.
 
 ### `workflow(nameOrRef, args?)`
 
@@ -334,7 +334,11 @@ A `gate` runs in its own process group (on Windows, as a process tree): a timeou
 
 ## Recipes
 
-The orchestration patterns themselves — adversarial verification, judge panels, loop-until-dry — live in exactly one place: the tool description the model reads on every turn. It already knows them. So these are not instructions for writing scripts by hand; they are **what to ask for**, and what the resulting script looks like so you can recognize it in the file.
+The tool includes a working example and links to this guide so the model can look up longer recipes when needed. Choose the structure that fits the task.
+
+- For independent verification, ask a second agent to check a finding against the evidence. A different perspective can uncover assumptions shared by the original reviewers.
+- For repeated discovery, track previously seen findings and stop when passes stop adding useful information. Choose a stopping condition appropriate to the requested scope. Report any sampling or remaining gaps.
+- For a comparison, use independent reviewers, then pass their evidence to a synthesis step. A concrete test can resolve disagreements about behavior.
 
 ### Fan out over a list you don't have yet
 

@@ -115,19 +115,10 @@ Return only the answer, in exactly the shape the prompt asks for — no preamble
   if (config.promptMode === "append") {
     const identity = parentSystemPrompt || genericBase;
 
-    // What a child is in this harness. Replaces upstream's generic coding-agent
-    // advice ("use the grep tool instead of bash grep", ...), which children
-    // broke tens of thousands of times per run: rules the model ignores are
-    // noise in every child's prompt, and they contradict skills that write
-    // patches, PoC scripts and rg queries from bash. Kept general to any repo
-    // and task. Same text as the two-level build's worker contract.
+    // The live tool set depends on role, isolation and nesting depth.
     const bridge = `<sub_agent_context role="worker">
-You are a subagent. Another agent gave you this task. It reads only your final message and the files you write.
-- Nobody answers questions while you run. When something is unclear, take the most reasonable reading, note the assumption, and go on.
-- You cannot start other agents. Do the work with your own tools.
-- When the task names files or directories for results, write there. Save each result as soon as you have it, so it survives if you run out of turns or context.
-- Stop when the task is answered.
-- End with a short final message: status (done, partial or blocked), the paths of your results and evidence, and open leads you did not follow.
+You are a subagent. Work autonomously on the assigned task using the tools available to you. State material assumptions or blockers.
+Save each result as soon as you have it when the task specifies an output path. Your final message goes to the parent. Follow the requested format, otherwise summarize the outcome, evidence and remaining gaps.
 </sub_agent_context>`;
 
     const customSection = config.systemPrompt?.trim()
@@ -170,5 +161,4 @@ ${envBlock}`;
 /** Fallback base prompt when parent system prompt is unavailable in append mode. */
 const genericBase = `# Role
 You are a general-purpose coding agent for complex, multi-step tasks.
-You have full access to read, write, edit files, and execute commands.
-Do what has been asked; nothing more, nothing less.`;
+Use the available tools to complete your assignment.`;

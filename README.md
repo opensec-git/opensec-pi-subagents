@@ -391,10 +391,10 @@ extension uses the project's agents, skills, workflows and `subagents.json`, wha
 
 ## Choosing a tool
 
-Use direct tools for a known lookup. The built-in `Explore` handles read-only searches, cross-file investigations, code reviews and design checks. It can inspect tests and report coverage gaps. Use `general-purpose` to run tests or implement changes and `Plan` to design an approach. Check the available tools if an agent file overrides a built-in. Use parallel `Agent` calls for independent tasks and `SubagentWorkflow` for a repeatable sequence of dependent stages.
+Use direct tools for a known lookup. The built-in `Explore` handles read-only searches, cross-file investigations, code reviews and design checks. It can inspect tests and report coverage gaps. Use `general-purpose` to run tests or implement changes and `Plan` to design an approach. Check the available tools if an agent file overrides a built-in. Independent `Agent` calls can run in parallel. `SubagentWorkflow` supports repeatable stages and dynamic task lists when the user requests a workflow or multi-agent orchestration.
 
 Keep the returned ID. After compaction, use `list_subagents` to recover it by task. Steer running work with
-`steer_subagent` and continue finished work with `Agent({ resume, prompt })`.
+`steer_subagent`. Prefer `Agent({ resume, prompt })` for a follow-up that benefits from the same context. Start fresh for an independent assessment or a role with different tools.
 
 ## Tool reference
 
@@ -450,7 +450,7 @@ auth1 | Explore | completed | Trace login
 tests4 | general-purpose | stopped by parent (no resume) | Run tests
 ```
 
-Each row has four fields. The task is a single line capped at 160 characters. A vertical bar inside a field
+Each row has four fields. Supplied task descriptions keep their full length on one line. A resume without a description uses a short preview of the new prompt. A vertical bar inside a field
 becomes `｜`. The optional `notice pending` marker concerns delivery only. Listing never reads a result.
 Wait for queued or stopping work. A settled run can normally resume unless marked `no resume`. A saved
 conversation is checked for a readable header and an available agent type. For removed worktrees, the tool
@@ -467,7 +467,7 @@ The list puts active jobs and pending results first. When there are more results
 
 ### `SubagentWorkflow`
 
-Registered only while `workflowsEnabled` is on. The full guide is [`docs/workflows.md`](docs/workflows.md).
+Registered only while `workflowsEnabled` is on. The model gets the script API and a runnable example. If the installed package includes [`docs/workflows.md`](docs/workflows.md), the tool points to that guide for recipes and troubleshooting.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

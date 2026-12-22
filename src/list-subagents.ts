@@ -109,9 +109,7 @@ function row(a: ListedAgent): string {
     if (a.resumable === false) status += " (no resume)";
     if (a.result === "pending") status += " (notice pending)";
   }
-  const task = cell(a.description);
-  const label = task.length > 160 ? task.slice(0, 159).replace(/[\uD800-\uDBFF]$/, "") + "…" : task;
-  return [cell(a.id), cell(a.type), cell(status), label].join(" | ");
+  return [a.id, a.type, status, a.description].map(cell).join(" | ");
 }
 
 /** Order: running (oldest first), then undelivered results, then the rest (most recent first). */
