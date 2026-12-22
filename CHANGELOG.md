@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Delegation guidance.** The parent can choose between reusing a conversation and seeking an independent result. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
+- **Delegation guidance.** The parent can choose between reusing a conversation and seeking an independent result. The prompt directs it to rely on completion notifications and fetch full results only when needed. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
 - **Workflow reference.** The tool includes a runnable example, the script API and a pointer to the installed guide for longer recipes. Workflow guidance consistently asks for explicit opt-in.
 - **Compact agent listing.** Each row shows ID, type, status and latest task. Supplied descriptions retain their full length. Pending notifications and unavailable sessions are marked inline. Consumers parsing the old prose should switch to the four pipe-separated fields.
 
@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Top-level resumes.** The tool schema accepts just `resume` and `prompt`. Starting a new agent still requires a description.
+- **Read-only preset.** The manual wizard excludes Bash and disables extensions for new read-only agents. The generation prompt recommends the same settings.
+- **Orchestration guidance.** Clarify when to wait for notifications, how to launch parallel calls, which jobs count as running and where workflow replay stops after a failure.
 - **Resume labels and queue timing.** An omitted description picks up the new assignment. A queued resume counts time from the new request.
 - **Stop and resume guidance.** Parent stops are attributed correctly and jobs stopped before initialization no longer promise a session. The list checks saved types and missing worktree targets.
 

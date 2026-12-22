@@ -245,7 +245,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true to run it alongside your work. Unread results return to you before your run ends.",
         }),
       ),
-      resume: Type.Optional(Type.String({ description: "Continue a finished child of this parent by ID when its earlier context helps." })),
+      resume: Type.Optional(Type.String({ description: "Continue this parent’s finished child by ID. Nested calls still require description and subagent_type." })),
       isolated: Type.Optional(Type.Boolean()),
       inherit_context: Type.Optional(Type.Boolean()),
       ...isolationParam(isWorktreeIsolationEnabled()),

@@ -203,6 +203,8 @@ export interface NewAgentInput {
   description: string;
   /** Already-resolved `tools:` value ("none", "all", or a CSV of tool names). */
   tools: string;
+  /** The read-only preset also excludes tools supplied by extensions. */
+  extensions?: false;
   /** `provider/modelId`, or undefined to inherit the parent's model. */
   model?: string;
   /** A pi thinking level, or undefined to inherit. */
@@ -230,7 +232,7 @@ export function buildNewAgentFile(input: NewAgentInput): string {
   const thinkingLine = input.thinking ? `\nthinking: ${input.thinking}` : "";
   return `---
 description: ${JSON.stringify(input.description)}
-tools: ${JSON.stringify(input.tools)}${modelLine}${thinkingLine}
+tools: ${JSON.stringify(input.tools)}${input.extensions === false ? "\nextensions: false" : ""}${modelLine}${thinkingLine}
 prompt_mode: replace
 ---
 

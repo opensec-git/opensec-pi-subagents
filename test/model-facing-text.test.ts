@@ -87,6 +87,12 @@ function controllableRuns() {
 const idOf = (text: string) => /Agent ID: (\S+)/.exec(text)![1];
 const rowOf = (list: string, id: string) => list.split("\n").find(l => l.startsWith(`${id} | `)) ?? "";
 
+it("still requires a description when starting a new agent", async () => {
+  const b = await boot();
+  expect(await b.call("Agent", { prompt: "scan", subagent_type: "Explore" })).toContain("requires a description");
+  expect(runAgent).not.toHaveBeenCalled();
+});
+
 describe("a short ID from list_subagents", () => {
   it("resolves in get_subagent_result, steer_subagent and resume", async () => {
     const runs = controllableRuns();

@@ -10,9 +10,9 @@ function describe(allowModelOverride: boolean): string {
 
   return `Run a trusted JavaScript workflow for staged or dynamically sized work. Workflows can launch many agents. Use only when the user explicitly requests a workflow or multi-agent orchestration, including a named workflow or a user-invoked skill or command that calls for one. For individual delegations use Agent.
 
-Pass script inline, scriptPath for a file, or name for a saved workflow. Pass args as JSON values. The run returns a task ID and script path immediately and notifies you on completion. Use workflow_stop with task_id to stop the run or include agent to stop one child. Use steer_subagent with workflow_id to redirect a child.
+Pass script inline, scriptPath for a file, or name for a saved workflow. Pass inputs in the tool's args field. The script reads the global args. The run returns a task ID and script path immediately and notifies you on completion. Use workflow_stop with task_id to stop the run or include agent to stop one child. Use steer_subagent with workflow_id to redirect a child.
 
-Start with a literal export const meta containing name and description. Optional phases: [{title, detail}] and whenToUse. The body is async JavaScript. Await launches, compute any requested aggregates in the script and return the requested outputs. Check the returned values before reporting what ran. Use agents for I/O. No Node APIs, eval, Function, Date.now(), new Date() without arguments or Math.random(). The VM supports deterministic replay and is not a security sandbox.
+Start with a literal export const meta containing name and description. No variables or calls in meta. Optional phases: [{title, detail}] and whenToUse. Write plain JavaScript with top-level await. Await launches, compute requested aggregates in the script and return the requested outputs. Check the returned values and report any gaps from skipped or failed items. Use agents for I/O. No Node APIs, eval, Function, Date.now(), new Date() without arguments or Math.random(). The VM supports deterministic replay and is not a security sandbox.
 
 Example with args = ["src/a.ts", "src/b.ts"]
 \`\`\`js
@@ -32,9 +32,9 @@ agent(prompt, opts?) returns final text, or a validated object with opts.schema 
 Roles
 {{typeList}}
 
-Composition
+Composition — prefer pipeline for independent item chains. Wait for all results only when a step needs them together.
 - pipeline(items, ...stages) advances each item independently. Stages receive (previousResult, originalItem, index). A null or thrown stage ends that item with null.
-- parallel([() => agent(...), ...]) waits for all tasks and returns results in order. Ordinary errors become null. Fatal run errors propagate.
+- parallel(items.map(item => () => agent(...))) takes functions, not promises. It returns results in order. Ordinary errors become null. Fatal run errors propagate.
 - workflow(name or {scriptPath}, args?) runs a child workflow inline and returns its value. One level only. Children share limits, cancellation and budget.
 - budget.spent() counts output tokens including retries. budget.total is null and budget.remaining() is Infinity. Concurrency is max(1, min(16, available CPUs - 2)). A run is capped at 1000 agent calls. Each pipeline or parallel call accepts at most 4096 items.
 

@@ -122,6 +122,12 @@ describe("the tools' prepareArguments hooks", () => {
     return tools;
   }
 
+  it("advertises a two-field resume before Pi repairs any arguments", () => {
+    const agent = Compile(registeredTools().get("Agent").parameters);
+    expect(agent.Check({ resume: "east1", prompt: "Continue." })).toBe(true);
+    expect(agent.Check({ resume: "east1" })).toBe(false);
+  });
+
   it("turn malformed arguments into ones the schema accepts", () => {
     const tools = registeredTools();
     const cases: Array<[string, unknown]> = [

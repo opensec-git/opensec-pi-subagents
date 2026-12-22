@@ -29,7 +29,7 @@ import { boundCodemodeTimeout, CODEMODE_TOOL_NAME, createCodemodeAudit, getCodem
 import { CompletionOutbox, NOTIFICATION_HOLD_MS } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents, projectAgentNames } from "./custom-agents.js";
-import { DEFAULT_AGENTS } from "./default-agents.js";
+import { DEFAULT_AGENTS, READ_ONLY_TOOLS } from "./default-agents.js";
 import { useTreeKillingExec } from "./exec-tree.js";
 import { GroupJoinManager } from "./group-join.js";
 import { refusal as holdRefusal, runClock as holdRunClock, readHoldConfig } from "./headless-hold.js";
@@ -133,8 +133,8 @@ export function renderRunningAgentStatus(
  * it, and calling it before only invites a polling loop.
  */
 const BACKGROUND_FOLLOW_UP =
-  "You will be notified when this agent completes — continue with other work meanwhile, and do not poll it.\n" +
-  "After the notification, get_subagent_result returns its full result. steer_subagent sends it a message mid-run.";
+  "Continue other work or end your turn. You will be notified when this agent finishes. Do NOT poll or wait with get_subagent_result.\n" +
+  "Fetch the full result only if the notification lacks detail. Use steer_subagent to redirect work.";
 
 /** What get_subagent_result says of an agent whose run is not over yet. */
 function stillRunningText(state: "running" | "queued" | "stopping"): string {
@@ -2857,7 +2857,7 @@ export default function (pi: ExtensionAPI) {
   let typeListText = buildTypeListText();
   const getTypeListText = () => typeListText;
   const executionGuidance = () => getBackgroundByDefault()
-    ? "Agents run in the background by default. Set run_in_background: false for an inline result."
+    ? "Agents run in the background by default. Set run_in_background: false when the next step needs the result inline."
     : "Agents run in the foreground by default. Set run_in_background: true for a completion notification.";
   const backgroundParamDescription = () => getBackgroundByDefault()
     ? "Defaults to true — the agent runs detached, returning its ID immediately, and you are notified on completion. Set false to wait for the result inline."
@@ -2869,7 +2869,7 @@ export default function (pi: ExtensionAPI) {
 ${buildCompactTypeListText()}
 Custom roles: .pi/agents/ or ${getAgentDir()}/agents/.
 
-Give a new agent a self-contained prompt, description and subagent_type. Independent calls can run in parallel.
+Give a new agent a self-contained prompt, description and subagent_type. For parallel work, issue independent Agent calls in the same message.
 ${executionGuidance()}
 resume continues a previous agent by ID or @handle with a new prompt. Prefer it when context helps. Start fresh for independent work or different capabilities. Use list_subagents to recover IDs and check availability, steer_subagent for active work.${isolationCompactGuideline}${scheduleGuideline}`;
 
@@ -2879,7 +2879,7 @@ ${getTypeListText()}
 Custom roles come from .pi/agents/ or ${getAgentDir()}/agents/. A project role can override a built-in.
 
 ## Usage notes
-- Start with subagent_type, description and prompt. Independent calls in one message can run concurrently.
+- Start with subagent_type, description and prompt. For parallel work, issue independent Agent calls in the same message.
 - ${executionGuidance()}
 - Use resume with an agent ID or its @handle and a new prompt to continue the same conversation. For stopped or failed agents, use list_subagents to check whether a session is available to resume.
 - Prefer resume when prior context helps. Start fresh for independent judgment or different capabilities. Use steer_subagent for a running agent.
@@ -2941,8 +2941,8 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     getAgentConfig("Explore") === DEFAULT_AGENTS.get("Explore") && getAvailableTypes().includes("Explore")
       ? "For broad codebase exploration or delegated read-only work, prefer Explore. Its tools cannot edit or run commands. Direct tools suit a known lookup."
       : "For broad codebase exploration, choose a role with suitable tools. Direct tools suit a known lookup.",
-    "Background agents notify you on completion. Continue other work or yield without polling or sleeping. Use get_subagent_result after notification if the preview is insufficient.",
-    "The user's constraints apply to both parent and child. Ask for supporting evidence even when the user wants a terse answer. Verify claimed changes within those limits.",
+    "A background agent notifies you when it finishes. Do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead. Do NOT predict pending results. Use get_subagent_result after notification if the preview is insufficient.",
+    "The user's constraints apply to both parent and child. Ask for supporting evidence even when the user wants a terse answer. Check derived answers against the source values. Verify claimed changes against the actual edits within those limits.",
   ];
 
   // Held rather than registered inline: the mention clone reuses this exact
@@ -2958,18 +2958,18 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       prompt: Type.String({
         description: "The task for the agent to perform.",
       }),
-      description: Type.String({
-        description: "Task label in list_subagents. Preserve a supplied label or summarize the assignment concisely. Optional on resume.",
-      }),
+      description: Type.Optional(Type.String({
+        description: "Task label in list_subagents. Required for new agents. Preserve a supplied label or summarize the task concisely.",
+      })),
       name: Type.Optional(
         Type.String({
           description:
             'Optional short topic, e.g. "auth". The plugin returns a stable ID such as auth1. Copy that ID exactly for follow-ups. The supplied name remains a compatible @alias.',
         }),
       ),
-      subagent_type: Type.String({
+      subagent_type: Type.Optional(Type.String({
         description: typeParamDescription(),
-      }),
+      })),
       ...modelParams,
       max_turns: Type.Optional(
         Type.Number({
@@ -3143,17 +3143,17 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       // Reload custom agents so new project/global .md files are picked up without restart
       reloadCustomAgents(false, true);
 
-      const rawType = params.subagent_type as SubagentType;
+      // The shared schema accepts {resume, prompt}. New runs still need a task label.
+      if (!params.resume && params.description === undefined) return errorResult("A new agent requires a description.");
+      const description = params.description ?? "";
+      const rawType = (params.subagent_type ?? "") as SubagentType;
       // Single decision point for dispatch (#183): unknown, disabled and
       // case-ambiguous types are refused here, BEFORE anything spawns, so a
       // background or scheduled call can't start running the wrong agent while
       // the caller is still unaware. `fallbackSubagent` decides whether an
       // unresolvable type falls back or fails closed.
       const dispatch = resolveSpawnType(rawType);
-      // `resume` replays a stored session and ignores `subagent_type` entirely,
-      // but the parameter is required by the schema — so gating it here would
-      // make a live agent unresumable the moment its type is deleted, disabled,
-      // or gains a case-clashing sibling. Only a real spawn is gated.
+      // Resume keeps its original type even if the definition is no longer available.
       if (!dispatch.ok && !params.resume) {
         const note = skippedProjectAgentNote(rawType);
         return errorResult(note ? `${dispatch.message} ${note}` : dispatch.message);
@@ -3275,7 +3275,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       const agentTags = modeLabel ? [modeLabel, ...invocationTags] : invocationTags;
       const detailBase = {
         displayName,
-        description: params.description,
+        description,
         subagentType,
         modelName,
         tags: agentTags.length > 0 ? agentTags : undefined,
@@ -3328,8 +3328,8 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         }
         try {
           const job = scheduler.addJob({
-            name: params.description as string,
-            description: params.description as string,
+            name: description,
+            description,
             schedule: params.schedule as string,
             // The caller's own name, not the substitute — the scheduler re-resolves
             // at fire time, and the original is what a user edits.
@@ -3357,7 +3357,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       // Resume existing agent
       if (params.resume) {
         // Keep the identity stable but show the latest assignment, bounded to a short label.
-        const nextTask = params.description?.trim() || describeMention(params.prompt.trim());
+        const nextTask = description.trim() || describeMention(params.prompt.trim());
         // Only an explicit `max_turns` overrides the limit the agent's first
         // run had; the type's config default must not replace it.
         const resumeMaxTurns = params.max_turns != null ? normalizeMaxTurns(params.max_turns) : undefined;
@@ -3496,7 +3496,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
           `${spawnNotes}Agent ${isQueued ? "queued" : "started"} in background.\n` +
           `Agent ID: ${record?.shortId ?? id}\n` +
           `Type: ${displayName}\n` +
-          `Description: ${params.description}\n` +
+          `Description: ${description}\n` +
           (record?.outputFile ? `Output file: ${record.outputFile}\n` : "") +
           (isQueued ? `Position: queued (max ${manager.getMaxConcurrent()} concurrent)\n` : "") +
           `\n${BACKGROUND_FOLLOW_UP}\n` +
@@ -3529,7 +3529,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         // tool call failed only when execute throws, and a returned message
         // reads to the model as a subagent that ran and reported this (#179).
         id = manager.spawn(pi, ctx, subagentType, params.prompt, {
-          description: params.description,
+          description,
           name: params.name as string | undefined,
           model,
           maxTurns: effectiveMaxTurns,
@@ -3572,7 +3572,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         pi.events.emit("subagents:created", {
           id,
           type: subagentType,
-          description: params.description,
+          description,
           isBackground: true,
         });
 
@@ -3721,7 +3721,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       let fgResult: { record: AgentRecord } | undefined;
       try {
         fgResult = await Promise.race([manager.spawnAndWait(pi, ctx, subagentType, params.prompt, {
-          description: params.description,
+          description,
           name: params.name as string | undefined,
           model,
           maxTurns: effectiveMaxTurns,
@@ -3974,7 +3974,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     description: describeWorkflow(),
     promptSnippet: "Run a user-requested multi-agent workflow",
     promptGuidelines: [
-      "Use SubagentWorkflow only with explicit opt-in to a workflow or multi-agent orchestration. Use workflow_stop to stop a run or one of its agents.",
+      "Use SubagentWorkflow ONLY with explicit opt-in to a workflow or multi-agent orchestration. Use workflow_stop to stop a run or one of its agents.",
       "Workflow results arrive by notification. Do not poll or sleep. Workflow IDs cannot be used with get_subagent_result.",
     ],
     parameters: Type.Object({
@@ -4005,7 +4005,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         Type.String({
           pattern: "^wf_[a-z0-9-]{6,}$",
           description:
-            "Run id of an earlier workflow in this session. Its unchanged leading agent() calls return their recorded results instantly; the first changed or failed call, and everything after it, runs live. Same script and args means nothing re-runs.",
+            "Earlier run ID in this session. Reuse unchanged successful calls up to the first changed or failed call, then rerun from there.",
         }),
       ),
       // Accepted and ignored, as in Claude Code. Models reach for them because
@@ -4155,7 +4155,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
               : params.resumeFromRunId !== undefined
                 ? `Nothing to replay from ${params.resumeFromRunId} — every agent runs live.\n`
                 : "") +
-            `\nYou will be notified when it finishes — do NOT poll or sleep waiting for it.\n` +
+            `\nThe result arrives by notification. Do NOT poll or sleep. get_subagent_result cannot read workflow IDs.\n` +
             `Stop it with workflow_stop({task_id: "${runId}"}) — not bg_stop, which does not know workflow runs.\n` +
             `To iterate, edit the script file and call SubagentWorkflow again with scriptPath.`,
         }],
@@ -4505,18 +4505,17 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     name: SUBAGENT_TOOL_NAMES.GET_RESULT,
     label: "Get Agent Result",
     description:
-      "Retrieve a background agent's full result after its completion notification, which carries only a preview. " +
-      "You are notified automatically when a background agent finishes, so do not call this to check on one that is " +
-      "still running — continue with other work instead. Use the agent ID returned by Agent.",
+      "Retrieve the full result if a completion notification lacks detail. Do NOT use this to check progress. " +
+      "Accepts agent IDs only. Workflow results arrive directly by notification.",
     promptSnippet: "Retrieve a finished background agent's full result",
     parameters: Type.Object({
       agent_id: Type.String({
-        description: "The agent ID to check. Copy the ID returned by Agent or list_subagents.",
+        description: "Copy the ID from Agent or list_subagents.",
       }),
       wait: Type.Optional(
         Type.Boolean({
           description:
-            "If true, wait for completion. Only when there is nothing else to do. A headless lead with other active agents may receive a notification instead. " +
+            "Wait for this agent to finish. For parallel background agents, end your turn when idle. Completion notifications resume the conversation automatically. " +
             "Default: false.",
         }),
       ),
@@ -4827,12 +4826,12 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       "Use Agent({resume:\"<id>\",prompt:\"...\"}) for ended runs unless marked no resume. " +
       "Steer running agents only. Stop running or queued agents. Wait for stopping agents to settle. " +
       "Notice pending means the result has not yet been delivered. get_subagent_result reads a result. Listing consumes nothing. Do not poll.",
-    promptSnippet: "List all agents of this session with their IDs and status",
+    promptSnippet: "List this session’s top-level agents with their IDs and status",
     parameters: Type.Object({
       status: Type.Optional(
         StringEnum(LIST_FILTERS, {
           description:
-            'Which agents to list: "all" (default), "running" (running or queued), "finished", "failed" ' +
+            'Which agents to list: "all" (default), "running" (running, queued or stopping), "finished", "failed" ' +
             '(stopped, aborted or errored), or "undelivered" (finished, notification not yet delivered).',
         }),
       ),
@@ -5334,7 +5333,7 @@ memory: <"user" (global), "project" (per-project), or "local" (gitignored per-pr
 \`\`\`
 
 Guidelines for choosing settings:
-- For read-only tasks (review, analysis): tools: read, bash, grep, find, ls
+- For read-only tasks use tools: ${READ_ONLY_TOOLS.join(", ")} and extensions: false. Omit allowed_subagents.
 - For code modification tasks: include edit, write
 - Use prompt_mode: append if the agent should keep the default system prompt and add specialization on top
 - Use prompt_mode: replace for fully custom agents with their own personality/instructions
@@ -5389,16 +5388,18 @@ Write the file using the write tool. Only write the file, nothing else.`;
     if (!description) return;
 
     // 3. Tools
-    const toolChoice = await ctx.ui.select("Tools", ["all", "none", "read-only (read, bash, grep, find, ls)", "custom..."]);
+    const readOnlyTools = READ_ONLY_TOOLS.join(", ");
+    const toolChoice = await ctx.ui.select("Tools", ["all", "none", `read-only (${readOnlyTools})`, "custom..."]);
     if (!toolChoice) return;
+    const readOnly = toolChoice.startsWith("read-only");
 
     let tools: string;
     if (toolChoice === "all") {
       tools = BUILTIN_TOOL_NAMES.join(", ");
     } else if (toolChoice === "none") {
       tools = "none";
-    } else if (toolChoice.startsWith("read-only")) {
-      tools = "read, bash, grep, find, ls";
+    } else if (readOnly) {
+      tools = readOnlyTools;
     } else {
       const customTools = await ctx.ui.input("Tools (comma-separated)", BUILTIN_TOOL_NAMES.join(", "));
       if (!customTools) return;
@@ -5435,6 +5436,7 @@ Write the file using the write tool. Only write the file, nothing else.`;
     const content = buildNewAgentFile({
       description,
       tools,
+      extensions: readOnly ? false : undefined,
       model,
       thinking: thinkingChoice === "inherit" ? undefined : thinkingChoice,
       systemPrompt,

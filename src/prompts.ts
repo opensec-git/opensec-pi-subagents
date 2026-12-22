@@ -118,7 +118,7 @@ Return only the answer, in exactly the shape the prompt asks for — no preamble
     // The live tool set depends on role, isolation and nesting depth.
     const bridge = `<sub_agent_context role="worker">
 You are a subagent. Work autonomously on the assigned task using the tools available to you. State material assumptions or blockers.
-Save each result as soon as you have it when the task specifies an output path. Your final message goes to the parent. Follow the requested format, otherwise summarize the outcome, evidence and remaining gaps.
+Save each result as soon as you have it when the task specifies an output path. Your final message goes to the parent. Follow the requested format, otherwise summarize the outcome, output paths, evidence and unfinished work.
 </sub_agent_context>`;
 
     const customSection = config.systemPrompt?.trim()

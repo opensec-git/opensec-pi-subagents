@@ -140,8 +140,16 @@ describe("toolDescriptionMode", () => {
     expect(agent.parameters.properties.description.description).not.toContain("3-5");
     expect(agent.promptGuidelines.join(" ")).not.toMatch(/avoid duplicating|Use SubagentWorkflow/i);
     expect(agent.promptGuidelines.join(" ")).toContain("Verify claimed changes");
+    expect(agent.promptGuidelines.join(" ")).toContain("supporting evidence even when the user wants a terse answer");
+    expect(agent.promptGuidelines.join(" ")).toContain("Do NOT sleep, poll, or proactively check on its progress.");
     expect(agent.promptGuidelines.join(" ")).toContain("get_subagent_result after notification");
+    expect(agent.promptGuidelines.join(" ")).toContain("Do NOT predict");
+    expect(agent.description).toContain("in the same message");
+    expect(tools.get("list_subagents").promptSnippet).toContain("top-level");
+    expect(tools.get("list_subagents").parameters.properties.status.description).toContain("stopping");
     const workflow = tools.get("SubagentWorkflow");
+    expect(workflow.parameters.properties.resumeFromRunId.description).not.toContain("nothing re-runs");
+    expect(workflow.parameters.properties.resumeFromRunId.description).toContain("failed");
     expect(workflow.promptGuidelines.join(" ")).toContain("explicit opt-in");
     expect(workflow.description).toContain("user explicitly requests");
     expect(workflow.description).toContain("resumeFromRunId");

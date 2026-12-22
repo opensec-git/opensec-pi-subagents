@@ -67,6 +67,17 @@ async function runWizard(answers: { select: string[]; input: string[]; editor?: 
 const agentsDir = () => join(process.cwd(), ".pi", "agents");
 
 describe("/agents create wizard", () => {
+  it("restricts the read-only preset to inspection tools without extensions", async () => {
+    await runWizard({
+      select: ["Create new agent", "Project (.pi/agents/)", "Manual configuration", "read-only (read, grep, find, ls)", "inherit (parent model)", "inherit"],
+      input: ["scout", "Review source"],
+      editor: "Report findings.",
+    });
+    const file = readFileSync(join(agentsDir(), "scout.md"), "utf-8");
+    expect(parseAgentFrontmatter<Record<string, unknown>>(file).frontmatter)
+      .toMatchObject({ tools: "read, grep, find, ls", extensions: false });
+  });
+
   it("refuses a name that is not one plain filename, and writes nothing", async () => {
     for (const name of ["../escape", "a/b", "code reviewer"]) {
       const notes = await runWizard({
@@ -106,6 +117,8 @@ describe("/agents create wizard", () => {
     });
 
     expect(runAgent).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(runAgent).mock.calls[0][2]).toContain("tools: read, grep, find, ls");
+    expect(vi.mocked(runAgent).mock.calls[0][2]).toContain("extensions: false");
     expect(notes).not.toContain(`info: Created ${path}`);
     expect(notes.join("\n")).toContain(`${path} was not changed`);
     expect(readFileSync(path, "utf-8")).toBe("---\ndescription: old\n---\nOld.\n");

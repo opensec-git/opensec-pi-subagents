@@ -69,7 +69,7 @@ Agent({ subagent_type: "Explore", prompt: "Find authentication code", descriptio
 | Tool | What it does |
 |---|---|
 | `Agent` | Starts an agent. A background run returns an ID and notifies the main session when it finishes; set `run_in_background: false` when the next step must wait for its result. Also accepts session-scoped cron, interval, and one-shot schedules. |
-| `get_subagent_result` | Returns the full result of a finished agent, also after its record was released from memory. For an agent still running it says to wait for the completion notification instead of checking again (`wait: true` blocks, and is off by default). |
+| `get_subagent_result` | Returns the full result of a finished agent, even after its record was released from memory. Wait for the completion notification before requesting details. With other jobs active, a headless parent may receive a notification even with `wait: true`. |
 | `steer_subagent` | Redirects a running agent. With `workflow_id`, redirects one running agent of a `SubagentWorkflow` run instead, named by its label, its agent ID or `#N`. |
 | `stop_subagent` | Stops a running or queued agent the session started with `Agent`, by ID or handle — the same stop as the `/agents` panel and `subagents:rpc:stop`. A stopped run can continue if it created a usable session. Refuses a workflow's agent (pointing to `workflow_stop`) and a nested agent (its parent owns it). |
 | `list_subagents` | Lists top-level agents of this session by ID, type, status and latest task. Rows flag pending notifications and unavailable conversations. |
@@ -312,6 +312,8 @@ parent is the agent that spawned it.
 Put custom definitions in `.pi/agents/<name>.md` or the global Pi agents directory. Agents inherit the current parent's
 model and thinking level unless their definition sets one (see [Model and thinking level](#model-and-thinking-level)).
 
+The manual wizard’s read-only preset gives new agents `read`, `grep`, `find` and `ls` and disables extensions. Existing agent files keep their configured tools.
+
 `isolated: true` (on a call or in an agent file) removes extension and MCP tools, skills, `ext:` selectors and nested
 delegation. It is not a sandbox: the agent still inherits Pi's environment variables (including provider keys its
 `bash` can read), the parent's model registry and auth, global and trusted project settings (shell, command prefix,
@@ -404,6 +406,8 @@ session.
 
 ### `Agent`
 
+Top-level follow-ups accept just `Agent({ resume, prompt })`. Nested calls still require `description` and `subagent_type` on resume.
+
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `prompt` | string | yes | The task for the agent. |
@@ -461,7 +465,7 @@ The list puts active jobs and pending results first. When there are more results
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `status` | string | no | `all` (default), `running` (running or queued), `finished`, `failed` (stopped, aborted or errored) or `undelivered` (finished, notification not yet delivered). |
+| `status` | string | no | `all` (default), `running` (running, queued or stopping), `finished`, `failed` (stopped, aborted or errored) or `undelivered` (finished, notification not yet delivered). |
 | `limit` | number | no | How many finished, stopped or failed agents to show, most recent first. Default `30`, at most `500`. Matching active agents and pending results are always shown. |
 | `offset` | number | no | Skip this many ordinary finished rows. Matching active and pending rows remain visible. |
 
