@@ -118,9 +118,9 @@ it("preserves a group-held result on shutdown", async () => {
   }));
   expect(sentContents(b)).toHaveLength(0);
   expect(
-    entries.some((e) => e.customType === "subagents:record" && e.data.id === a && e.data.result === "alpha done"),
+    entries.some((e) => e.customType === "subagents:record" && e.data.shortId === a && e.data.result === "alpha done"),
   ).toBe(true);
-  expect(pendingResultsFromEntries(entries).map((r) => r.id)).toContain(a);
+  expect(pendingResultsFromEntries(entries).map((r) => r.shortId)).toContain(a);
 });
 it("retains the first answer when a group member resumes", async () => {
   vi.useFakeTimers();

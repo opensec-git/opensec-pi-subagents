@@ -117,7 +117,7 @@ async function spawnBackground(instance: Awaited<ReturnType<typeof boot>>, extra
     undefined, undefined, instance.ctx,
   );
   await flush();
-  const id = /Agent ID: (\S+)/.exec(textOf(result))?.[1];
+  const id = result.details.agentId;
   if (!id) throw new Error(textOf(result));
   return id;
 }

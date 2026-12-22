@@ -12,8 +12,7 @@
  * Pure: the tool in index.ts gathers the entries; formatting, ordering and the
  * repeat-call note live here so they can be tested without booting pi.
  */
-import { agentNames, getStatusNote } from "./status-note.js";
-import type { StopCause } from "./types.js";
+import type { AgentResumeState, StopCause } from "./types.js";
 
 /** Where an agent's result stands with respect to the parent. */
 export type ResultState =
@@ -32,8 +31,10 @@ export type ResultState =
 
 export interface ListedAgent {
   id: string;
-  handle?: string;
-  alias?: string;
+  sourceType?: string;
+  worktree?: AgentResumeState["worktree"];
+  worktreeResult?: AgentResumeState["worktreeResult"];
+  baseCwd?: string;
   /** False when a run failed before creating a session. */
   resumable?: boolean;
   /** Validate saved sessions only for rows being displayed. */
@@ -93,70 +94,24 @@ function matches(a: ListedAgent, filter: ListFilter): boolean {
   }
 }
 
-/** `2026-11-24T13:02Z (47m ago)` */
-export function formatWhen(ts: number, now: number): string {
-  const iso = new Date(ts).toISOString().slice(0, 16) + "Z";
-  return `${iso} (${formatAge(now - ts)} ago)`;
+/** Every field stays on one line. A task containing a pipe cannot create a new column. */
+function cell(value: string): string {
+  return value.replace(/[|\p{Cc}\u2028\u2029]/gu, c => c === "|" ? "｜" : " ").replace(/\s+/g, " ").trim();
 }
 
-export function formatAge(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 48) return `${h}h${m % 60 ? ` ${m % 60}m` : ""}`;
-  return `${Math.floor(h / 24)}d`;
-}
-
-function resultText(a: ListedAgent): string {
-  if (a.result === "released" && a.resumable === false) return "result: saved session unavailable";
-  switch (a.result) {
-    case "pending":
-      return "result: finished, notification not yet delivered";
-    case "delivered":
-      return "result: notification delivered";
-    case "read":
-      return "result: read with get_subagent_result";
-    case "inline":
-      return "result: returned by its foreground Agent call";
-    case "released":
-      return "result: in its saved session (get_subagent_result reads it)";
-    default:
-      return "result: none yet";
+function row(a: ListedAgent): string {
+  let status = a.stopping ? "stopping" : a.status;
+  if (!isRunningEntry(a)) {
+    if (a.status === "stopped" && a.stopCause === "session-end") status = "interrupted";
+    if (a.status === "stopped" && a.stopCause === "parent") status = "stopped by parent";
+    if (a.status === "steered") status = "finished at turn limit";
+    if (a.status === "aborted") status = "aborted at turn limit";
+    if (a.resumable === false) status += " (no resume)";
+    if (a.result === "pending") status += " (notice pending)";
   }
-}
-
-function nextText(a: ListedAgent): string {
-  if (a.stopping) return "next: winding down after a stop; its partial result follows";
-  if (isRunningEntry(a)) {
-    return a.status === "queued"
-      ? "next: queued; its notification arrives when it finishes"
-      : "next: steer_subagent to redirect it; its notification arrives when it finishes";
-  }
-  if (a.resumable === false) {
-    if (a.result === "pending") return "next: notification pending; no session to resume";
-    return a.released ? "next: start a new agent" : "next: get_subagent_result for run details; no session to resume";
-  }
-  if (a.result === "pending") return "next: its notification is coming, or read it now with get_subagent_result";
-  if (isFailedEntry(a)) return "next: Agent({ resume }) continues it with its context";
-  return "next: Agent({ resume }) continues it; get_subagent_result rereads its result";
-}
-
-function line(a: ListedAgent, now: number): string {
-  const parts = [
-    a.id + agentNames(a),
-    a.type,
-    `${a.stopping ? "stopping" : a.status}${a.stopping ? "" : getStatusNote(a.status, a.stopCause)}`,
-    JSON.stringify(a.description),
-  ];
-  if (a.startedAt) parts.push(`started ${formatWhen(a.startedAt, now)}`);
-  if (a.completedAt && !isRunningEntry(a)) parts.push(`ended ${formatWhen(a.completedAt, now)}`);
-  if (a.lastWriteAt && isRunningEntry(a)) parts.push(`last session write ${formatAge(now - a.lastWriteAt)} ago`);
-  if (a.toolUses !== undefined) parts.push(`${a.toolUses} tool use${a.toolUses === 1 ? "" : "s"}`);
-  if (a.released) parts.push("released from memory");
-  parts.push(resultText(a), nextText(a));
-  return `- ${parts.join(" · ")}`;
+  const task = cell(a.description);
+  const label = task.length > 160 ? task.slice(0, 159).replace(/[\uD800-\uDBFF]$/, "") + "…" : task;
+  return [cell(a.id), cell(a.type), cell(status), label].join(" | ");
 }
 
 /** Order: running (oldest first), then undelivered results, then the rest (most recent first). */
@@ -187,34 +142,13 @@ export interface FormatOptions {
   filter?: ListFilter;
   limit?: number;
   offset?: number;
-  canReopen?: (file: string) => boolean;
-  now?: number;
   /** The previous call's signature, to say when nothing changed. */
   previousSignature?: string;
 }
 
-export function formatAgentList(all: ListedAgent[], opts: FormatOptions = {}): string {
-  const now = opts.now ?? Date.now();
+export function agentPage(all: ListedAgent[], opts: FormatOptions = {}) {
   const filter = opts.filter ?? "all";
   const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? DEFAULT_LIST_LIMIT)), MAX_LIST_LIMIT);
-
-  const running = all.filter(isRunningEntry).length;
-  const pending = all.filter(a => a.result === "pending").length;
-  const finished = all.filter(a => !isRunningEntry(a) && FINISHED.has(a.status)).length;
-  const failed = all.filter(isFailedEntry).length;
-  const header =
-    `${all.length} agent${all.length === 1 ? "" : "s"} in this session: ${running} running or queued, ` +
-    `${finished} finished, ${failed} stopped or failed; ${pending} finished with a notification not yet delivered.`;
-
-  if (all.length === 0) return "No agents have been started in this session.";
-
-  const notes: string[] = [];
-  if (opts.previousSignature !== undefined && opts.previousSignature === listSignature(all) && running > 0) {
-    notes.push(
-      "Nothing changed since your last list_subagents call. Running agents report on their own: if nothing else is " +
-        "left to do now, end your turn — the next completion notification starts your next turn.",
-    );
-  }
 
   const selected = sortListed(all.filter(a => matches(a, filter)));
   const always = selected.filter(isAlwaysShown);
@@ -224,17 +158,16 @@ export function formatAgentList(all: ListedAgent[], opts: FormatOptions = {}): s
   const shown = [...always, ...shownRest];
   const hidden = rest.length - offset - shownRest.length;
 
-  const body = shown.length
-    ? shown.map(a => line(a.savedSession && opts.canReopen ? { ...a, resumable: opts.canReopen(a.savedSession) } : a, now)).join("\n")
-    : rest.length ? "No more finished agents at this offset." : `No agent matches status "${filter}".`;
-  const more = hidden > 0 ? `\n(${hidden} older agent${hidden === 1 ? "" : "s"} not shown: pass offset: ${offset + limit} with the same status filter.)` : "";
+  return { shown, hidden, nextOffset: offset + limit };
+}
 
-  return [
-    header,
-    ...notes,
-    filter === "all" ? "" : `Showing status "${filter}".`,
-    body + more,
-    "Use the ID or @handle with get_subagent_result or steer_subagent. Continue a finished agent with " +
-      "Agent({ resume: \"<id>\", prompt: \"Check the changes.\" }). Running agents notify you on completion.",
-  ].filter(Boolean).join("\n");
+export function formatAgentList(all: ListedAgent[], opts: FormatOptions = {}, page = agentPage(all, opts)): string {
+  const { shown, hidden, nextOffset } = page;
+  if (!shown.length) return !all.length ? "No agents in this session." : "No matching agents on this page.";
+  const lines = ["id | type | status | task", ...shown.map(row)];
+  if (hidden > 0) lines.push(`${hidden} older. Continue with offset=${nextOffset} and the same filter.`);
+  if (shown.some(isRunningEntry) && opts.previousSignature === listSignature(all)) {
+    lines.push("Nothing changed. Active agents report automatically.");
+  }
+  return lines.join("\n");
 }

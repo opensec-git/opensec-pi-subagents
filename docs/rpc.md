@@ -1,5 +1,9 @@
 # Driving subagents from another extension
 
+The model sees short references such as `auth1`. Lifecycle events, spawn responses, tool details and saved record
+keys retain the internal ID. Use that ID for event correlation. Stop and consume also accept the current parent’s
+short reference. A model-initiated stop is recorded with `stopCause: "parent"`.
+
 Another pi extension can spawn a subagent, listen for subagent completion, read the result and stop the run — all over the `pi.events` bus, without importing this package directly. Four request/reply channels (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`), eleven lifecycle events, and one in-process registry at `Symbol.for("pi-subagents:manager")`.
 
 The thing worth understanding up front is that **the bus is in-process.** Every "RPC" call here is a synchronous `pi.events.emit` into the same event loop, and every reply comes back the same way. That single fact explains most of what follows: why `signal` and the `on*` callbacks work on a spawn payload at all, why a `consume` fired inside a `subagents:completed` handler lands *before* the notification decision has been made, and why none of this survives a real process boundary.

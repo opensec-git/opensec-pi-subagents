@@ -162,7 +162,8 @@ describe("issue #174: foreground agent that hits max_turns", () => {
     // `content` is the only thing serialized to the API. Without the id there,
     // a foreground agent could never be resumed, and the tool description
     // tells the model it can be — so it would invent one.
-    expect(textOf(res)).toContain(`Agent ID: ${id}`);
+    expect(textOf(res)).toContain("Agent ID: river1");
+    expect(textOf(res)).not.toContain(id);
     expect(textOf(res)).toContain("resume");
 
     // An invented id is correctly rejected — this is the reporter's error,

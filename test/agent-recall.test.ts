@@ -126,6 +126,24 @@ it("a live alias must not redirect the exact ID of a saved agent", async () => {
   expect(retrieved).toContain("Agent: " + resume.id);
 });
 
+it("does not let a later alias claim an issued short ID or guess a nearby ID", async () => {
+  const { call } = await boot();
+  for (const name of ["auth", "auth1", "auth"]) {
+    vi.mocked(runAgent).mockResolvedValueOnce({
+      responseText: "answer for " + name,
+      session: { dispose: vi.fn(), messages: [] },
+    } as never);
+    await call("Agent", { name, description: "lookup", prompt: "go", subagent_type: "Explore", run_in_background: false });
+  }
+  const listing = textOf(await call("list_subagents"));
+  for (const id of ["auth1", "auth2", "auth3"]) expect(listing).toContain(id + " | Explore");
+  const original = textOf(await call("get_subagent_result", { agent_id: "auth1" }));
+  expect(original).toContain("answer for auth");
+  expect(original).not.toContain("answer for auth1");
+  expect(textOf(await call("get_subagent_result", { agent_id: "auth2" }))).toContain("answer for auth1");
+  expect((await call("get_subagent_result", { agent_id: "auth4" })).isError).toBe(true);
+});
+
 it("an assigned short name is visible on launch, list and completion", async () => {
   const { call, b } = await boot();
   vi.mocked(runAgent).mockResolvedValueOnce({
@@ -166,7 +184,7 @@ it("steer accepts the handle as printed and the bare alias", async () => {
     run_in_background: true,
   });
   try {
-    const handle = /\((@[^)]+)\)/.exec(textOf(await call("list_subagents")))![1];
+    const handle = /^(\w+\d+) \|/m.exec(textOf(await call("list_subagents")))![1];
     const bare = await call("steer_subagent", { agent_id: "parser", message: "more" });
     const shown = await call("steer_subagent", { agent_id: handle, message: "more" });
     expect(bare.isError).toBeFalsy();
@@ -209,7 +227,7 @@ it("reports updated activity on same-status agents", () => {
     result: "none",
   };
   const text = formatAgentList([{ ...row, toolUses: 7 }], { previousSignature: listSignature([row]) });
-  expect(text).toContain("7 tool uses");
+  expect(text).toContain("x | Explore | running | check");
   expect(text).not.toContain("Nothing changed");
 });
 
@@ -218,7 +236,6 @@ it("pages through older results at the maximum list limit", () => {
     { length: 501 },
     (_, i): ListedAgent => ({
       id: "deadbeef-1234-" + String(i).padStart(3, "0"),
-      handle: "explore-" + i,
       type: "Explore",
       description: "Check module " + i,
       status: "completed",
@@ -228,12 +245,12 @@ it("pages through older results at the maximum list limit", () => {
       result: "delivered",
     }),
   );
-  const page = formatAgentList(rows, { now: 10000 });
-  const max = formatAgentList(rows, { now: 10000, limit: 500 });
-  expect(max).toContain("offset: 500");
+  const page = formatAgentList(rows);
+  const max = formatAgentList(rows, { limit: 500 });
+  expect(max).toContain("offset=500");
   expect(formatAgentList(rows, { limit: 500, offset: 500 })).toContain(rows[0].id);
-  expect(page).toContain("471 older agents");
-  expect(max).toContain("1 older agent");
+  expect(page).toContain("471 older");
+  expect(max).toContain("1 older");
   expect(max).not.toContain(rows[0].id);
 });
 
@@ -258,6 +275,12 @@ it("reports a queued agent as busy when a resume is attempted", async () => {
     const reply = await call("Agent", { ...args, resume: "second" });
     expect(reply.isError).toBe(true);
     expect(textOf(reply)).toContain("queued");
+    expect(textOf(queued)).toContain("Agent ID: second2");
+    const stopped = await call("stop_subagent", { agent_id: "second2" });
+    expect(textOf(stopped)).toContain("No session to resume");
+    expect(textOf(stopped)).not.toContain("Agent({resume})");
+    expect(textOf(await call("list_subagents"))).toContain("second2 | Explore | stopped by parent (no resume)");
+    expect(textOf(await call("get_subagent_result", { agent_id: "second2" }))).toContain("stopped by the parent agent");
   } finally {
     finish();
     await flush();

@@ -208,13 +208,13 @@ describe("a background agent across a session switch (real session runtime)", ()
     const fileB = runtime.session.sessionFile as string;
 
     // Not stopped at the switch, and not this session's to see.
-    expect(entriesOf(fileA).some((e) => e.customType === "subagents:record" && e.data?.id === id)).toBe(false);
+    expect(entriesOf(fileA).some((e) => e.customType === "subagents:record" && e.data?.shortId === id)).toBe(false);
     expect(registry()?.getRecord(id)).toBeUndefined();
 
     // Finishes while B is open: recorded in A for delivery, B hears nothing.
     release();
-    expect(await waitFor(() => entriesOf(fileA).some((e) => e.customType === "subagents:record" && e.data?.id === id))).toBe(true);
-    const recorded = entriesOf(fileA).find((e) => e.customType === "subagents:record" && e.data?.id === id);
+    expect(await waitFor(() => entriesOf(fileA).some((e) => e.customType === "subagents:record" && e.data?.shortId === id))).toBe(true);
+    const recorded = entriesOf(fileA).find((e) => e.customType === "subagents:record" && e.data?.shortId === id);
     expect(recorded?.data).toMatchObject({ status: "completed", result: "LONG-JOB-RESULT", pending: true });
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(runtime.session.messages.map((m) => textOf(m as { content?: unknown })).join("\n")).not.toContain("LONG-JOB-RESULT");
@@ -242,7 +242,7 @@ describe("a background agent across a session switch (real session runtime)", ()
     await runtime.dispose();
     runtime = undefined;
 
-    const recorded = entriesOf(fileA).filter((e) => e.customType === "subagents:record" && e.data?.id === id).at(-1);
-    expect(recorded?.data).toMatchObject({ status: "stopped", resume: expect.objectContaining({ id }) });
+    const recorded = entriesOf(fileA).filter((e) => e.customType === "subagents:record" && e.data?.shortId === id).at(-1);
+    expect(recorded?.data).toMatchObject({ status: "stopped", resume: expect.objectContaining({ shortId: id }) });
   });
 });

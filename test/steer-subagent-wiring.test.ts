@@ -68,7 +68,7 @@ async function spawnBackground(tools: Map<string, any>): Promise<string> {
     undefined,
     ctx(),
   );
-  return /Agent ID: (\S+)/.exec(textOf(r))![1];
+  return r.details.agentId;
 }
 
 const steer = (tools: Map<string, any>, agent_id: string, message: string) =>
@@ -191,7 +191,7 @@ describe("steering through the manager", () => {
       undefined,
       ctx(),
     );
-    const id = /Agent ID: (\S+)/.exec(textOf(r))![1];
+    const id = r.details.agentId;
     await flush();
     const sessionSteer = vi.fn().mockResolvedValue(undefined);
     run.create(fakeSession({ steer: sessionSteer }));

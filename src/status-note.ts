@@ -24,6 +24,7 @@ import type { AgentRecord, StopCause } from "./types.js";
 export function getStatusNote(status: string, stopCause?: StopCause): string {
   switch (status) {
     case "stopped":
+      if (stopCause === "parent") return " (stopped by the parent agent before completion)";
       return stopCause === "session-end"
         ? " (INTERRUPTED when the parent session ended, not stopped by anyone — output is partial and the task was NOT finished; the agent keeps its context and can be resumed)"
         : " (STOPPED BY THE USER before completion — the user ended this run; output is partial and the task was NOT finished)";
@@ -72,6 +73,7 @@ export function getStatusNote(status: string, stopCause?: StopCause): string {
 export function getForegroundOutcomeNote(status: string, stopCause?: StopCause): string {
   switch (status) {
     case "stopped":
+      if (stopCause === "parent") return " (stopped by the parent agent before completion)";
       return stopCause === "session-end"
         ? " (interrupted when the session ended — everything the agent produced is above; the task is unfinished)"
         : " (STOPPED BY THE USER — everything the agent produced is above; the task is unfinished)";
@@ -84,18 +86,14 @@ export function getForegroundOutcomeNote(status: string, stopCause?: StopCause):
   }
 }
 
-export function agentNames(record?: { handle?: string; alias?: string }): string {
-  return [record?.handle, record?.alias].filter(Boolean).map(name => ` (@${name})`).join("");
-}
-
 /**
  * The line that hands the model an inline (foreground) agent's id. The
  * background envelope already carries one; without it here a foreground agent
  * could never be resumed, and a model told it can resume would invent an id.
  */
-export function agentIdLine(id: string, record?: Pick<AgentRecord, "handle" | "alias" | "session" | "sessionFile">): string {
-  if (record && !record.session && !record.sessionFile) return `\n\nAgent ID: ${id}${agentNames(record)} (no session to resume)`;
-  return `\n\nAgent ID: ${id}${agentNames(record)} (pass it as \`resume\` to continue this agent)`;
+export function agentIdLine(id: string, record?: Pick<AgentRecord, "shortId" | "session" | "sessionFile">): string {
+  if (record && !record.session && !record.sessionFile) return `\n\nAgent ID: ${record?.shortId ?? id} (no session to resume)`;
+  return `\n\nAgent ID: ${record?.shortId ?? id} (pass it as \`resume\` to continue this agent)`;
 }
 
 /**
@@ -105,9 +103,9 @@ export function agentIdLine(id: string, record?: Pick<AgentRecord, "handle" | "a
  * launched a fresh agent that redid the work. Only for an agent with a saved
  * session, the only kind that can be resumed.
  */
-export function resumeHintXml(record: Pick<AgentRecord, "id" | "status" | "sessionFile">): string | null {
+export function resumeHintXml(record: Pick<AgentRecord, "id" | "shortId" | "status" | "sessionFile">): string | null {
   if (!record.sessionFile || !isFailedStatus(record.status)) return null;
-  return `<resume>It keeps its context: pass ${record.id} as \`resume\` to continue this agent instead of starting a fresh one.</resume>`;
+  return `<resume>It keeps its context: pass ${record.shortId ?? record.id} as \`resume\` to continue this agent instead of starting a fresh one.</resume>`;
 }
 
 /**

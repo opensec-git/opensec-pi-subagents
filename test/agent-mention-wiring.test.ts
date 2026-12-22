@@ -1274,9 +1274,7 @@ describe("resuming an evicted agent by name", () => {
     );
   });
 
-  it("keeps the original description rather than relabelling from the message", async () => {
-    // The row already says what this agent is; a resume is the same work
-    // continuing, not a new task.
+  it("labels a resumed agent with the latest message", async () => {
     const { lifecycle, tools } = boot();
     finishedRun(fakeSession());
     await evict(await spawnBackground(tools));
@@ -1290,7 +1288,7 @@ describe("resuming an evicted agent by name", () => {
     // has on an agent the dispatcher spawned without returning anything.
     const resumedId = (vi.mocked(runAgent).mock.calls[0][3] as any).agentId;
     const manager = (globalThis as any)[Symbol.for("pi-subagents:manager")];
-    expect(manager.getRecord(resumedId).description).toBe("find flaky tests");
+    expect(manager.getRecord(resumedId).description).toBe("anything else?");
   });
 
   it("does not let the tools steer an agent that is gone, and reads its result from its saved session", async () => {

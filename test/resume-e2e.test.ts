@@ -209,6 +209,7 @@ describe("resume of a worktree-isolated agent", () => {
   async function runWorktreeResume(repo: string, opts: { firstWrites: boolean; beforeResume?: () => void }) {
     let phase: "first" | "resume" = "first";
     let firstPwd = "";
+    let listing = "";
     const resumeToolResults: string[] = [];
     let resumeStep = 0;
     run = await runPrintMode({
@@ -222,8 +223,12 @@ describe("resume of a worktree-isolated agent", () => {
           // nudge to race the print-mode host's hold loop.
           const r = foregroundScript({ prompt: "isolated task", isolation: "worktree" }, "do more work")(ctx);
           if (typeof r !== "string" && agentResults(ctx).length === 1) {
-            phase = "resume";
-            opts.beforeResume?.();
+            if (phase === "first") {
+              phase = "resume";
+              opts.beforeResume?.();
+              return fauxToolCall("list_subagents", { status: "finished" });
+            }
+            listing = textOf(ctx.messages.at(-1) ?? {});
           }
           return r;
         }
@@ -243,13 +248,14 @@ describe("resume of a worktree-isolated agent", () => {
         return "WT-2 done";
       },
     });
-    return { firstPwd, resumeToolResults, resumeStep, last: textOf(agentResults({ messages: run.parentSession.messages } as Context).at(-1) ?? {}) };
+    return { listing, firstPwd, resumeToolResults, resumeStep, last: textOf(agentResults({ messages: run.parentSession.messages } as Context).at(-1) ?? {}) };
   }
 
   for (const firstWrites of [true, false]) {
     it(`puts the worktree back and commits the resumed work to the agent's branch (first run ${firstWrites ? "changed files" : "changed nothing"})`, async () => {
       const { repo, git } = makeRepo();
-      const { firstPwd, resumeToolResults, last } = await runWorktreeResume(repo, { firstWrites });
+      const { listing, firstPwd, resumeToolResults, last } = await runWorktreeResume(repo, { firstWrites });
+      expect(listing).toContain("| completed |");
 
       expect(firstPwd).toMatch(/pi-agent-/);
       // The resumed run worked in its worktree, at the same path.
@@ -271,7 +277,7 @@ describe("resume of a worktree-isolated agent", () => {
 
   it("refuses to resume when the agent's branch is gone, and runs nothing", async () => {
     const { repo, git } = makeRepo();
-    const { firstPwd, resumeStep, last } = await runWorktreeResume(repo, {
+    const { listing, firstPwd, resumeStep, last } = await runWorktreeResume(repo, {
       firstWrites: true,
       beforeResume: () => {
         for (const b of git("branch", "--list", "pi-agent-*", "--format=%(refname:short)").split("\n").filter(Boolean)) {
@@ -280,6 +286,7 @@ describe("resume of a worktree-isolated agent", () => {
       },
     });
 
+    expect(listing).toContain("| completed (no resume) |");
     expect(last).toMatch(/Cannot resume agent .* branch `pi-agent-[^`]+` no longer exists/);
     expect(resumeStep).toBe(0);
     expect(existsSync(firstPwd)).toBe(false);

@@ -36,6 +36,13 @@ Restart Pi or run `/reload` after installing. Update with `pi update --extension
   supplies; `@sinclair/typebox` is no longer used.
 - Install only one Subagents package at a time: the public and private packages expose the same tools.
 
+## Comparing this snapshot
+
+This private development snapshot starts with the local 0.21.2 checkout of `feat/workflow-stop-tool` at `92e7153`,
+including the unpublished fixes listed under [Unreleased](CHANGELOG.md#unreleased). Registry installs do not contain
+these changes. To test this checkout, run `npm ci` followed by `npm run check`. To try the extension locally,
+load `src/index.ts` in a Pi session without another copy of the subagent plugin.
+
 ## Features
 
 This maintained fork of `@tintinweb/pi-subagents` runs specialized Pi agents in separate sessions while the main agent
@@ -63,8 +70,8 @@ Agent({ subagent_type: "Explore", prompt: "Find authentication code", descriptio
 | `Agent` | Starts an agent. A background run returns an ID and notifies the main session when it finishes; set `run_in_background: false` when the next step must wait for its result. Also accepts session-scoped cron, interval, and one-shot schedules. |
 | `get_subagent_result` | Returns the full result of a finished agent, also after its record was released from memory. For an agent still running it says to wait for the completion notification instead of checking again (`wait: true` blocks, and is off by default). |
 | `steer_subagent` | Redirects a running agent. With `workflow_id`, redirects one running agent of a `SubagentWorkflow` run instead, named by its label, its agent ID or `#N`. |
-| `stop_subagent` | Stops a running or queued agent the session started with `Agent`, by ID or handle — the same stop as the `/agents` panel and `subagents:rpc:stop`. Its result so far stays readable and it can be resumed. Refuses a workflow's agent (pointing to `workflow_stop`) and a nested agent (its parent owns it). |
-| `list_subagents` | Lists every agent of the session — running, finished, or released from memory — with its ID, handle, assigned alias, type, status, times, and whether its result reached the parent (notification delivered, read, or still pending). For finding an agent's ID again after a compaction or restart, to resume, steer or read it; not for waiting. |
+| `stop_subagent` | Stops a running or queued agent the session started with `Agent`, by ID or handle — the same stop as the `/agents` panel and `subagents:rpc:stop`. A stopped run can continue if it created a usable session. Refuses a workflow's agent (pointing to `workflow_stop`) and a nested agent (its parent owns it). |
+| `list_subagents` | Lists top-level agents of this session by ID, type, status and latest task. Rows flag pending notifications and unavailable conversations. |
 | `SubagentWorkflow` | Runs repeatable multi-agent work (`agent()`, `parallel()`, `pipeline()`). |
 | `workflow_stop` | Stops a `SubagentWorkflow` run of this session by its task ID (`wf_…`), the same stop as `x` in `/agents → Workflows`; with `agent`, stops only that agent of the run, as `s` there does (its `agent()` call returns `null`). Registered only when workflows are on. |
 
@@ -198,25 +205,30 @@ or pauses an agent, and `Esc` returns to the previous view (while composing, the
 
 ### Resuming agents
 
-Every agent result names the agent: `Agent ID: <id>` (foreground and background results alike). Pass it back to continue
-the same conversation. The result also shows the assigned handle and any custom alias. For example, two agents named
-`audit` can be addressed as `@audit` and `@audit-2`. Use the spelling returned by the tool. Exact IDs take priority.
-
-`list_subagents` shows running agents and pending notifications plus the 30 most recent other results. Set `limit`
-(up to 500) and `offset` to page through older results. Keep the same `status` filter between pages. Missing or
-unreadable saved sessions are marked unavailable. A list call leaves all results unread.
-
-Reading a completed agent's result leaves its conversation available for follow-up. From the same parent session,
-find the finished agent and pass its ID or alias to `resume`. For example, if the list shows `@audit`, use
+The parent sees one short ID per new top-level conversation. A name such as `auth-audit` supplies the topic.
+The plugin adds a session-wide number when it allocates the ID, before the agent enters the queue. Unnamed
+agents receive a fallback word. Copy the ID returned by the tool. Never infer it from the requested name or row order.
 
 ```text
-list_subagents({ status: "finished" })
-Agent({ resume: "@audit", prompt: "Which tests cover the error path?" })
+Agent({ name: "auth", subagent_type: "Explore", description: "Trace login", prompt: "Trace the login flow" })
 ```
+
+If the call returns `Agent ID: auth1`, use `auth1` for follow-ups. Reading a result leaves its conversation available.
+
+```text
+get_subagent_result({ agent_id: "auth1" })
+Agent({ resume: "auth1", prompt: "Which tests cover the error path?" })
+```
+
+The same ID appears in the completion notice, agent results and `list_subagents`. A saved conversation retains its
+ID when reopened. Reserved IDs survive eviction, including for jobs that stopped in the queue. Reservations are
+recorded in the parent session separately from child transcripts. Resume still needs a live or saved conversation.
+Older saved conversations keep their previous IDs. Existing handles such as `@explore-2` and aliases still resolve.
+Nested agents and workflow children keep their existing owner-scoped identifiers.
 
 - `resume`, `get_subagent_result`, `stop_subagent` and `steer_subagent` accept an ID, handle or alias with or
   without `@`. Resume follows `backgroundByDefault` unless overridden by `run_in_background`. It ignores `subagent_type`.
-  A new `description` replaces the task label. A short `Agent({ resume, prompt })` keeps the previous label.
+  A new `description` replaces the task label. Without one, the first line of the new prompt supplies a short label.
   Wait for a queued agent to start before steering it. Resume is available after the run finishes.
 - When a grouped result is still waiting for siblings, a resume delivers that result before reusing the ID.
   A shutdown saves held results for delivery when the parent session reopens.
@@ -380,7 +392,8 @@ extension uses the project's agents, skills, workflows and `subagents.json`, wha
 
 Use direct tools for a known lookup. The built-in `Explore` handles read-only searches, cross-file investigations, code reviews and design checks. It can inspect tests and report coverage gaps. Use `general-purpose` to run tests or implement changes and `Plan` to design an approach. Check the available tools if an agent file overrides a built-in. Use parallel `Agent` calls for independent tasks and `SubagentWorkflow` for a repeatable sequence of dependent stages.
 
-Keep the returned ID or give each agent a distinct name. After context compaction, `list_subagents` shows IDs, handles, current tasks, delivery status and suggested actions. Steer an active run, read a completed result with `get_subagent_result`, or continue a finished conversation with `Agent({ resume: "@audit", prompt: "Check the tests." })`.
+Keep the returned ID. After compaction, use `list_subagents` to recover it by task. Steer running work with
+`steer_subagent` and continue finished work with `Agent({ resume, prompt })`.
 
 ## Tool reference
 
@@ -393,7 +406,7 @@ session.
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `prompt` | string | yes | The task for the agent. |
-| `description` | string | New agents | Short summary shown in the UI. Omit on resume to keep the existing label. |
+| `description` | string | New agents | Short summary shown in the UI. Omit on resume to derive a label from the new prompt. |
 | `subagent_type` | string | New agents | Built-in or custom agent type. An unknown, disabled or case-ambiguous type falls back to `fallbackSubagent`. |
 | `name` | string | no | Memorable handle (`auth-audit`), addressable as `@name` and by `steer_subagent` / `get_subagent_result`. The type-derived handle (`explore`, `explore-2`) still works. |
 | `max_turns` | number | no | Turn limit (at least 1). Omitted: `defaultMaxTurns`, unlimited by default. |
@@ -424,15 +437,32 @@ session.
 
 ### `stop_subagent`
 
-Use `agent_id` to stop a running or queued agent. For a workflow or its child use `workflow_stop` with `task_id` and optionally `agent`.
+Use `agent_id` to stop a running or queued agent. The result identifies a parent-requested stop. A queued first launch has no session to resume. For a workflow or its child use `workflow_stop` with `task_id` and optionally `agent`.
 
 ### `list_subagents`
+
+```text
+id | type | status | task
+parser2 | general-purpose | running | Fix parser
+query3 | Explore | error (notice pending) | Trace database failures
+auth1 | Explore | completed | Trace login
+tests4 | general-purpose | stopped by parent (no resume) | Run tests
+```
+
+Each row has four fields. The task is a single line capped at 160 characters. A vertical bar inside a field
+becomes `｜`. The optional `notice pending` marker concerns delivery only. Listing never reads a result.
+Wait for queued or stopping work. A settled run can normally resume unless marked `no resume`. A saved
+conversation is checked for a readable header and an available agent type. For removed worktrees, the tool
+checks the branch or base commit without checking it out. Resuming still revalidates the environment.
+
+The list puts active jobs and pending results first. When there are more results, repeat with the displayed
+`offset` and the same filter. A status filter also applies to active and pending rows.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `status` | string | no | `all` (default), `running` (running or queued), `finished`, `failed` (stopped, aborted or errored) or `undelivered` (finished, notification not yet delivered). |
-| `limit` | number | no | How many finished, stopped or failed agents to show, most recent first. Default `30`, at most `500`. Running agents and undelivered results are always shown. |
-| `offset` | number | no | Skip this many finished agents. Running and pending agents remain visible. |
+| `limit` | number | no | How many finished, stopped or failed agents to show, most recent first. Default `30`, at most `500`. Matching active agents and pending results are always shown. |
+| `offset` | number | no | Skip this many ordinary finished rows. Matching active and pending rows remain visible. |
 
 ### `SubagentWorkflow`
 
@@ -600,7 +630,7 @@ race and the `Symbol.for("pi-subagents:manager")` registry are in [`docs/rpc.md`
 | `src/completion-outbox.ts`, `src/group-join.ts`, `src/headless-hold.ts` | When completion notifications reach the parent; `group` join mode; holding a `pi -p` run open. |
 | `src/session-handoff.ts`, `src/session-file.ts`, `src/process-identity.ts` | Agents that outlive a session switch; reopening saved sessions; detecting a crashed Pi. |
 | `src/list-subagents.ts`, `src/status-note.ts`, `src/structured-output.ts`, `src/xml.ts` | `list_subagents` output; result status notes; the `StructuredOutput` tool; notification escaping. |
-| `src/mention.ts`, `src/mention-clone.ts` | `@handle` parsing and the `model` mention mode. |
+| `src/agent-references.ts`, `src/mention.ts`, `src/mention-clone.ts` | Short IDs, `@handle` parsing and the `model` mention mode. |
 | `src/schedule.ts`, `src/schedule-store.ts` | Scheduled agents. |
 | `src/worktree.ts`, `src/exec-tree.ts` | Git worktree isolation; process-tree-bounded commands. |
 | `src/memory.ts`, `src/skill-loader.ts`, `src/prompts.ts`, `src/context.ts`, `src/env.ts` | Agent memory, skill preloading, system prompt, inherited context, environment details. |

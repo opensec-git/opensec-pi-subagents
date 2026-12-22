@@ -189,7 +189,7 @@ describe("group join: a resumed run that finishes before the group reports", () 
 
 describe("shutdown with results held for a group", () => {
   const pendingRecords = (pi: any, id: string) =>
-    pi.appendEntry.mock.calls.filter(([type, data]: [string, any]) => type === RECORD_ENTRY_TYPE && data.id === id && data.pending === true);
+    pi.appendEntry.mock.calls.filter(([type, data]: [string, any]) => type === RECORD_ENTRY_TYPE && data.shortId === id && data.pending === true);
 
   it("writes a result the group join holds as pending", async () => {
     const runner = controlledRunner();

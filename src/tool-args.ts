@@ -151,7 +151,7 @@ export function repairToolArgs(raw: unknown, shape: ToolArgShape): unknown {
       changed = true;
     }
   }
-  // A resume without a new label keeps the conversation's last description.
+  // An empty label lets the Agent handler derive the latest task from the resume prompt.
   // Fresh calls still require a description and every call needs a prompt.
   if (shape === AGENT_ARG_SHAPE && typeof out.resume === "string" && out.resume.trim() && out.description == null) {
     out.description = "";

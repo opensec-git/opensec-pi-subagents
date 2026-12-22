@@ -54,8 +54,8 @@ it("traces exactly which conversation a parent reaches by name", async () => {
     const a = agentToolResults(run.parentSession);
     const lists = toolResultsNamed(run.parentSession, "list_subagents");
     const gets = toolResultsNamed(run.parentSession, "get_subagent_result");
-    expect(a[1]).toContain("(@audit-2)");
-    expect(lists[0]).toContain("(@audit-2)");
+    expect(a[1]).toContain("audit2");
+    expect(lists[0]).toContain("audit2");
     expect(gets[0]).toContain("BETA_RESULT");
     expect(a[2]).toContain("Agent resumed in background");
     expect(gets[1]).toContain("ALPHA_RESULT");
@@ -79,7 +79,8 @@ it("resumes a completed Explore by name after reading its result, with the same 
     }),
     fauxToolCall("get_subagent_result", { agent_id: "@review" }),
     fauxToolCall("list_subagents", { status: "finished" }),
-    fauxToolCall("Agent", { resume: "@review", prompt: "Check caller coverage", run_in_background: false }),
+    fauxToolCall("Agent", { resume: "review1", prompt: "Check caller coverage", run_in_background: false }),
+    fauxToolCall("list_subagents", { status: "finished" }),
   ];
   let i = 0;
   const childTools: string[][] = [];
@@ -101,7 +102,8 @@ it("resumes a completed Explore by name after reading its result, with the same 
     const id = /Agent ID: (\S+)/.exec(first)?.[1];
     expect(id).toBeTruthy();
     expect(toolResultsNamed(run.parentSession, "get_subagent_result")[0]).toContain("PARSER_NOTE");
-    expect(toolResultsNamed(run.parentSession, "list_subagents")[0]).toContain("@review");
+    expect(toolResultsNamed(run.parentSession, "list_subagents")[0]).toContain("review1");
+    expect(toolResultsNamed(run.parentSession, "list_subagents")[1]).toContain("review1 | Explore | completed | Check caller coverage");
     expect(continued).toContain("CALLER_VERIFIED");
     expect(continued).toContain(`Agent ID: ${id}`);
     const readOnly = ["find", "grep", "ls", "read"];

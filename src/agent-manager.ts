@@ -19,6 +19,7 @@ import { existsSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import { type AgentSession, type ExtensionAPI, type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import { AgentReferences, validShortId } from "./agent-references.js";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { extractText } from "./context.js";
@@ -52,6 +53,7 @@ export type OnAgentSteer = (record: AgentRecord, message: string) => void;
 export interface ManagerObservers {
   onComplete?: OnAgentComplete;
   onStart?: OnAgentStart;
+  onReference?: OnAgentStart;
   /** A fresh run's session exists: `record.sessionFile` is set (resumed runs already have it at `onStart`). */
   onSession?: OnAgentStart;
   onCompact?: OnAgentCompact;
@@ -258,7 +260,7 @@ interface SpawnOptions {
    * duplicate a live agent's name and make `resolveMention` ambiguous, so
    * `spawnTopLevel` strips it from anything a caller sends.
    */
-  reclaim?: { handle: string; alias?: string };
+  reclaim?: { handle: string; alias?: string; shortId?: string };
   /**
    * Reopen under this id instead of a fresh one, so an evicted agent the model
    * resumes by id keeps that id. Internal, like `reclaim`: only the manager's
@@ -717,6 +719,7 @@ export function resumeStateOf(record: AgentRecord): AgentResumeState | undefined
     stopCause: record.status === "stopped" ? record.stopCause : undefined,
     handle: record.handle,
     alias: record.alias,
+    shortId: record.shortId,
     ownerSession: record.ownerSession,
     parentAgentId: record.parentAgentId,
     workflowId: record.workflowId,
@@ -760,7 +763,7 @@ export function resumeStatesFromEntries(entries: readonly unknown[]): AgentResum
       typeof state?.id !== "string" || typeof state.type !== "string"
       || typeof state.sessionFile !== "string" || typeof state.description !== "string"
     ) continue;
-    out.push({ ...state, completedAt: typeof state.completedAt === "number" ? state.completedAt : 0 } as AgentResumeState);
+    out.push({ ...state, shortId: validShortId(state.shortId), completedAt: typeof state.completedAt === "number" ? state.completedAt : 0 } as AgentResumeState);
   }
   return out;
 }
@@ -773,6 +776,8 @@ export class AgentManager {
   private cleanupInterval: ReturnType<typeof setInterval>;
   private onComplete?: OnAgentComplete;
   private onStart?: OnAgentStart;
+  private onReference?: OnAgentStart;
+  readonly references = new AgentReferences();
   private onSession?: OnAgentStart;
   private onCompact?: OnAgentCompact;
   private onUsage?: OnAgentUsage;
@@ -888,6 +893,7 @@ export class AgentManager {
   setObservers(observers: ManagerObservers): void {
     this.onComplete = observers.onComplete;
     this.onStart = observers.onStart;
+    this.onReference = observers.onReference;
     this.onSession = observers.onSession;
     this.onCompact = observers.onCompact;
     this.onUsage = observers.onUsage;
@@ -942,6 +948,7 @@ export class AgentManager {
     this.addTakenHandle(record.id.toLowerCase());
     this.addTakenHandle(record.handle);
     this.addTakenHandle(record.alias);
+    this.addTakenHandle(record.shortId);
     if (record.parentAgentId !== undefined) {
       let set = this.childrenByParent.get(record.parentAgentId);
       if (!set) {
@@ -957,6 +964,7 @@ export class AgentManager {
     this.removeTakenHandle(record.id.toLowerCase());
     this.removeTakenHandle(record.handle);
     this.removeTakenHandle(record.alias);
+    this.removeTakenHandle(record.shortId);
     if (record.parentAgentId !== undefined) {
       const set = this.childrenByParent.get(record.parentAgentId);
       if (set) {
@@ -973,6 +981,7 @@ export class AgentManager {
       this.removeTakenHandle(prev.id.toLowerCase());
       this.removeTakenHandle(prev.handle);
       this.removeTakenHandle(prev.alias);
+      this.removeTakenHandle(prev.shortId);
       if (isTopLevelAgent(prev)) this.topLevelTombstoneCount--;
       else this.ownedTombstoneCount--;
     }
@@ -980,6 +989,7 @@ export class AgentManager {
     this.addTakenHandle(state.id.toLowerCase());
     this.addTakenHandle(state.handle);
     this.addTakenHandle(state.alias);
+    this.addTakenHandle(state.shortId);
     if (isTopLevelAgent(state)) this.topLevelTombstoneCount++;
     else this.ownedTombstoneCount++;
   }
@@ -991,6 +1001,7 @@ export class AgentManager {
     this.removeTakenHandle(prev.id.toLowerCase());
     this.removeTakenHandle(prev.handle);
     this.removeTakenHandle(prev.alias);
+    this.removeTakenHandle(prev.shortId);
     if (isTopLevelAgent(prev)) this.topLevelTombstoneCount--;
     else this.ownedTombstoneCount--;
     return true;
@@ -1331,6 +1342,10 @@ export class AgentManager {
     if (options.reuseId !== undefined && this.agents.has(options.reuseId)) {
       throw new Error(`Agent ${options.reuseId} is already loaded.`);
     }
+    const ownerSession = options.parentAgentId !== undefined
+      ? this.agents.get(options.parentAgentId)?.ownerSession
+      : sessionFileOf(ctx);
+    const issued = this.references.reserved(ownerSession);
     const id = options.reuseId ?? randomUUID().slice(0, 17);
     const abortController = new AbortController();
     const record: AgentRecord = {
@@ -1343,11 +1358,12 @@ export class AgentManager {
         ? undefined
         // A reclaimed handle is used as-is: it belongs to the conversation this
         // spawn is reopening, and re-deriving it would lose the numbering.
-        : options.reclaim?.handle ?? assignHandle(handleBase(type), this.takenHandles()),
+        : options.reclaim?.handle ?? assignHandle(handleBase(type), this.takenHandles(), issued),
       description: options.description,
       // Reclaimed here, or filled in below from `name` — in which case it must
       // see the handle this record just took, since both come out of the same
       // namespace.
+      shortId: isTopLevelAgent(options) ? options.reclaim?.shortId : undefined,
       alias: isTopLevelAgent(options) ? options.reclaim?.alias : undefined,
       // Overwritten below when the spawn is actually queued; a foreground spawn
       // that queues flips to "queued" there rather than being guessed at here,
@@ -1378,9 +1394,7 @@ export class AgentManager {
       isolated: options.isolated,
       // An owned child belongs where its root does: its ctx is its parent
       // agent's own session, not the user's.
-      ownerSession: options.parentAgentId !== undefined
-        ? this.agents.get(options.parentAgentId)?.ownerSession
-        : sessionFileOf(ctx),
+      ownerSession,
     };
     this.agents.set(id, record);
     this.trackRecordInserted(record);
@@ -1388,8 +1402,15 @@ export class AgentManager {
     // handle — a spawn named after its own type gets `explore-2`, not a
     // duplicate `explore` that would make resolution ambiguous.
     if (record.handle !== undefined && record.alias === undefined && options.name !== undefined) {
-      record.alias = assignHandle(handleBase(options.name), this.takenHandles());
+      record.alias = assignHandle(handleBase(options.name), this.takenHandles(), issued);
       this.addTakenHandle(record.alias);
+    }
+
+    // Claim synchronously before the background queue can return an id.
+    if (record.handle !== undefined && !options.reuseId) {
+      record.shortId = this.references.allocate(options.name, record.ownerSession, this.takenHandles());
+      this.addTakenHandle(record.shortId);
+      this.onReference?.(record);
     }
 
     const args: SpawnArgs = { pi, ctx, type, prompt, options };
@@ -1614,13 +1635,13 @@ export class AgentManager {
     if (options.restoreWorktree) {
       if (!svc.isWorktreeIsolationEnabled()) {
         this.discardRun(run);
-        throw new Error(`Cannot resume agent ${id}: it ran in a git worktree, and worktree isolation is turned off in this project.`);
+        throw new Error(`Cannot resume agent ${record.shortId ?? id}: it ran in a git worktree, and worktree isolation is turned off in this project.`);
       }
       const wt = { ...options.restoreWorktree.worktree };
       const error = await svc.restoreWorktree(pi, baseCwd, wt, priorWorktreeResult);
       if (error) {
         this.discardRun(run);
-        throw new Error(`Cannot resume agent ${id} in its git worktree: ${error}. Nothing was run.`);
+        throw new Error(`Cannot resume agent ${record.shortId ?? id} in its git worktree: ${error}. Nothing was run.`);
       }
       record.worktree = wt;
       record.worktreeResult = priorWorktreeResult;
@@ -2119,7 +2140,7 @@ export class AgentManager {
       const state = resumeStateOf(record);
       if (!state) {
         throw new Error(
-          `Cannot resume agent ${id}: its last run is stuck in a tool call that ignored the stop request, `
+          `Cannot resume agent ${record.shortId ?? id}: its last run is stuck in a tool call that ignored the stop request, `
           + "and it has no saved session to reopen.",
         );
       }
@@ -2183,6 +2204,8 @@ export class AgentManager {
       record.stopCause = undefined;
       record.completedAt = undefined;
       record.status = "queued";
+      record.startedAt = Date.now();
+      this.invalidateAgentCaches();
 
       const start = () => this.startResume(id, record, prompt, signal, options);
       if (occupiesPoolSlot(record) && !this.poolHasRoom("background")) {
@@ -2316,16 +2339,16 @@ export class AgentManager {
     const pi = options?.pi ?? this.pi;
     const ctx = options?.ctx;
     if (!pi || !ctx) {
-      throw new Error(`Agent ${entry.id} has finished and is no longer in memory, and it cannot be reopened from here.`);
+      throw new Error(`Agent ${entry.shortId ?? entry.id} has finished and is no longer in memory, and it cannot be reopened from here.`);
     }
     const problem = this.svc().sessionFileProblem(entry.sessionFile);
     if (problem) {
       // Gone for good: a row that can only ever fail is worse than none.
       if (!existsSync(entry.sessionFile)) this.deleteTombstoneEntry(entry.id);
-      throw new Error(`Cannot resume agent ${entry.id}: ${problem}.`);
+      throw new Error(`Cannot resume agent ${entry.shortId ?? entry.id}: ${problem}.`);
     }
     const typeProblem = options?.checkType?.(entry.type);
-    if (typeProblem) throw new Error(`Cannot resume agent ${entry.id}: ${typeProblem}`);
+    if (typeProblem) throw new Error(`Cannot resume agent ${entry.shortId ?? entry.id}: ${typeProblem}`);
 
     // The model the session ran on, when this session can still reach it;
     // otherwise the type's/parent's, as for a fresh spawn.
@@ -2341,7 +2364,7 @@ export class AgentManager {
       description: options?.description || entry.description,
       reuseId: entry.id,
       carry,
-      reclaim: entry.handle !== undefined ? { handle: entry.handle, alias: entry.alias } : undefined,
+      reclaim: entry.handle !== undefined ? { handle: entry.handle, alias: entry.alias, shortId: entry.shortId } : undefined,
       resumeSessionFile: entry.sessionFile,
       resumeLeafId: entry.sessionLeafId,
       model,
@@ -2377,7 +2400,7 @@ export class AgentManager {
       // gone) rejects here and drops the record; the tombstone stays.
       await this.awaitStartup(newId);
       const rec = this.agents.get(newId);
-      if (!rec) throw new Error(`Agent ${entry.id} could not be reopened.`);
+      if (!rec) throw new Error(`Agent ${entry.shortId ?? entry.id} could not be reopened.`);
       return rec;
     }
     const { record } = await this.spawnAndWait(pi, ctx, entry.type, prompt, { ...spawnOptions, signal });
@@ -2398,7 +2421,7 @@ export class AgentManager {
     if (worktree?.path && !existsSync(worktree.path)) {
       if (!this.svc().isWorktreeIsolationEnabled()) {
         throw new Error(
-          `Cannot resume agent ${record.id}: it ran in a git worktree, and worktree isolation is turned off in this project.`,
+          `Cannot resume agent ${record.shortId ?? record.id}: it ran in a git worktree, and worktree isolation is turned off in this project.`,
         );
       }
       const pi = options?.pi ?? this.pi;
@@ -2407,7 +2430,7 @@ export class AgentManager {
         ? await this.svc().restoreWorktree(pi, repo, worktree, record.worktreeResult)
         : "the repository it ran in is unknown";
       if (error) {
-        throw new Error(`Cannot resume agent ${record.id} in its git worktree: ${error}. Nothing was run.`);
+        throw new Error(`Cannot resume agent ${record.shortId ?? record.id} in its git worktree: ${error}. Nothing was run.`);
       }
       if (repo) this.worktreeRepos.add(repo);
     }
@@ -2598,14 +2621,14 @@ export class AgentManager {
       if (!isTopLevelAgent(record) || !this.isVisible(record)) continue;
       // Handle and alias share one namespace, so at most one agent answers a
       // name and it makes no difference which of the two matched.
-      if (record.handle?.toLowerCase() !== wanted && record.alias?.toLowerCase() !== wanted) continue;
+      if (record.shortId !== wanted && record.handle?.toLowerCase() !== wanted && record.alias?.toLowerCase() !== wanted) continue;
       if (record.status === "running" || record.status === "queued") return { kind: "live", record };
       if (!fallback || record.startedAt > fallback.startedAt) fallback = record;
     }
     if (fallback) return { kind: "live", record: fallback };
     for (const entry of this.tombstones.values()) {
       if (!isTopLevelTombstone(entry) || !this.isVisible(entry)) continue;
-      if (entry.handle.toLowerCase() === wanted || entry.alias?.toLowerCase() === wanted) {
+      if (entry.shortId === wanted || entry.handle.toLowerCase() === wanted || entry.alias?.toLowerCase() === wanted) {
         return { kind: "tombstone", entry };
       }
     }
@@ -2787,6 +2810,7 @@ export class AgentManager {
   restoreTombstones(states: readonly AgentResumeState[]): void {
     for (const state of states) {
       if (this.agents.has(state.id)) continue;
+      this.references.observe(state.shortId, this.visibleOwner === null ? state.ownerSession : this.visibleOwner);
       // In entry order, so a later entry for the same id (a later run) wins.
       const current = this.tombstones.get(state.id);
       if (current && this.isVisible(current) && current.completedAt > state.completedAt) continue;
@@ -3004,6 +3028,7 @@ export class AgentManager {
     const sessions = [...this.agents.values()].filter(record => !this.released.has(record)).map(record => record.session);
     this.agents.clear();
     this.childrenByParent.clear();
+    this.references.clear();
     this.handleCounts.clear();
     this.takenHandleSet.clear();
     this.topLevelTombstoneCount = 0;

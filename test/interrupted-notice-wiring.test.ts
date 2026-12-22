@@ -79,7 +79,7 @@ async function spawn(b: any, description: string, toolCtx = ctx()): Promise<stri
     `tc-${description}`, { prompt: "go", description, subagent_type: "Explore", run_in_background: true },
     undefined, undefined, toolCtx,
   );
-  return /Agent ID: (\S+)/.exec(textOf(r))![1];
+  return r.details.agentId;
 }
 
 /** Stop an agent as a user does (here through the cross-extension RPC stop). */
@@ -130,8 +130,8 @@ describe("an agent interrupted by its session's end", () => {
     // Order follows the shutdown's records, which do not order agents started in the same millisecond.
     expect(result.message).toMatchObject({ customType: "subagents-interrupted", display: true });
     expect([...result.message.details.ids].sort()).toEqual([a, b].sort());
-    expect(result.message.content).toContain(`- ${a} (Explore): audit`);
-    expect(result.message.content).toContain(`- ${b} (Explore): fuzz`);
+    expect(result.message.content).toContain("- river1 (Explore): audit");
+    expect(result.message.content).toContain("- tiger2 (Explore): fuzz");
     expect(second.pi.appendEntry).toHaveBeenCalledWith("subagents:interrupted-notice", { ids: result.message.details.ids });
     // Once: the next run gets nothing.
     expect(await second.lifecycle.get("before_agent_start")({ type: "before_agent_start", prompt: "again" }, ctx())).toBeUndefined();
@@ -218,7 +218,7 @@ describe("an agent the process died under (0.20.10)", () => {
       undefined, undefined, pctx(),
     );
     expect(textOf(resumed)).not.toContain("Agent not found");
-    expect(textOf(resumed)).toContain(`Agent ID: ${a}`);
+    expect(textOf(resumed)).toContain("Agent ID: river1");
     await flush();
     // The resumed run is running again, so it gets its own entry.
     expect(entriesOf(second.pi).some((e: any) => e.customType === "subagents:running" && e.data.id === a)).toBe(true);
@@ -360,6 +360,6 @@ describe("the texts the parent reads", () => {
     b.lifecycle.get("turn_end")?.({ type: "turn_end", message: { role: "assistant", stopReason: "stop" } });
     await new Promise((r) => setTimeout(r, 300)); // past the notification hold
     const sent: string[] = b.pi.sendMessage.mock.calls.map((c: any[]) => String(c[0]?.content ?? ""));
-    expect(sent.join("\n")).toContain(`<resume>It keeps its context: pass ${id} as \`resume\``);
+    expect(sent.join("\n")).toContain(`<resume>It keeps its context: pass river1 as \`resume\``);
   });
 });

@@ -54,10 +54,10 @@ export interface SpawnCapable {
   waitForSettled(id: string, timeoutMs: number): Promise<boolean>;
   /**
    * The record behind an id, for the stop handler's ownership check. Narrowed
-   * to the two fields `isTopLevelAgent` reads, so the RPC layer keeps its
+   * to the internal id and the fields `isTopLevelAgent` reads, so the RPC layer keeps its
    * deliberately shallow view of the manager.
    */
-  getRecord(id: string): Pick<AgentRecord, "parentAgentId" | "workflowId"> | undefined;
+  getRecord(id: string): Pick<AgentRecord, "parentAgentId" | "workflowId"> & { id?: string } | undefined;
   /**
    * Mark a settled agent's result as read by the caller, suppressing the
    * completion notification — what `get_subagent_result` does when it returns
@@ -206,11 +206,12 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
       // Not "not found" — the lookup above already proved it exists. `abort`
       // returns false only for a record that is neither running nor queued,
       // which is an agent that has already finished.
-      if (!manager.abort(agentId)) throw new Error("Agent is not running");
+      const id = record.id ?? agentId;
+      if (!manager.abort(id)) throw new Error("Agent is not running");
       // Stop means stopped: the reply waits until no tool call of this agent
       // or of any agent it owns can still land (upstream #443). `settled: false`
       // says the bound passed first and something may still be running.
-      return { settled: await manager.waitForSettled(agentId, STOP_SETTLE_TIMEOUT_MS) };
+      return { settled: await manager.waitForSettled(id, STOP_SETTLE_TIMEOUT_MS) };
     },
   );
 

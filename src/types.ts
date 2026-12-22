@@ -155,6 +155,8 @@ export interface AgentResumeState {
   /** Top-level agents only. */
   handle?: string;
   alias?: string;
+  /** Parent-facing reference. The internal id remains the storage and RPC key. */
+  shortId?: string;
   /** The session it belongs to (see `AgentRecord.ownerSession`): only that session lists or resumes it. */
   ownerSession?: string;
   /** Owner, for nested children: only that parent may resume it. */
@@ -197,7 +199,7 @@ export type MentionResolution =
   | { kind: "tombstone"; entry: AgentTombstone };
 
 /** Why an agent was stopped; see `AgentRecord.stopCause`. */
-export type StopCause = "user" | "session-end";
+export type StopCause = "user" | "session-end" | "parent";
 
 export interface AgentRecord {
   id: string;
@@ -216,12 +218,14 @@ export interface AgentRecord {
    * by its type and `@explore` never comes to mean "start another one".
    */
   alias?: string;
+  /** Parent-facing reference. The internal id remains the storage and RPC key. */
+  shortId?: string;
   description: string;
   status: "queued" | "running" | "completed" | "steered" | "aborted" | "stopped" | "error";
   /**
    * Why a `stopped` agent stopped: `session-end` when the parent session ended
    * under it (quit, `pi -p` exiting, SIGTERM, a session switch), so it was
-   * interrupted rather than stopped by anyone. Undefined for a user's stop.
+   * interrupted. `parent` identifies stop_subagent. Undefined for a user's stop.
    * Cleared when the agent is resumed.
    */
   stopCause?: StopCause;

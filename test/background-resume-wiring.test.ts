@@ -233,7 +233,8 @@ describe("Agent tool — background resume wiring", () => {
     const created = emitted.find(e => e.event === "subagents:created");
     expect(created).toBeDefined();
     expect(created!.payload.type).toBe("general-purpose");
-    expect(created!.payload.id).toBe(id);
+    expect(created!.payload.id).toBe(res.details.agentId);
+    expect(agentIdOf(res)).toBe(id);
     expect(resultText(res)).toContain("Type: general-purpose");
 
     await lifecycle.get("session_shutdown")?.({}, ctx);

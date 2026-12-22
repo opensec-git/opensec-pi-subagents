@@ -85,16 +85,16 @@ function controllableRuns() {
 }
 
 const idOf = (text: string) => /Agent ID: (\S+)/.exec(text)![1];
-const rowOf = (list: string, id: string) => list.split("\n").find(l => l.startsWith(`- ${id}`)) ?? "";
+const rowOf = (list: string, id: string) => list.split("\n").find(l => l.startsWith(`${id} | `)) ?? "";
 
-describe("an @handle as list_subagents prints it", () => {
+describe("a short ID from list_subagents", () => {
   it("resolves in get_subagent_result, steer_subagent and resume", async () => {
     const runs = controllableRuns();
     vi.mocked(resumeAgent).mockResolvedValue({ responseText: "resumed", aborted: false, steered: false } as any);
     const b = await boot();
     const id = idOf(await b.call("Agent", { prompt: "scan", description: "scan", subagent_type: "Explore", run_in_background: true }));
     await flush();
-    const handle = /\(@([^)]+)\)/.exec(rowOf(await b.call("list_subagents", {}), id))![1];
+    const handle = /^(\S+) \|/.exec(rowOf(await b.call("list_subagents", {}), id))![1];
 
     expect(await b.call("get_subagent_result", { agent_id: `@${handle}` })).toContain(`Agent: ${id}`);
     expect(await b.call("steer_subagent", { agent_id: `@${handle}`, message: "focus" })).toContain("Steering message sent");
@@ -129,20 +129,21 @@ describe("a spawn's name", () => {
     const receipt = await b.call("Agent", { prompt: "p", description: "named one", subagent_type: "Explore", name: "auth-audit", run_in_background: true });
     const id = idOf(receipt);
     await flush();
-    expect(receipt).toContain("@auth-audit");
-    expect(rowOf(await b.call("list_subagents", {}), id)).toContain("@auth-audit");
+    expect(idOf(receipt)).toBe("auth1");
+    expect(rowOf(await b.call("list_subagents", {}), id)).toContain("auth1 | Explore |");
 
     runs.settle("p");
     await flush();
     await b.lifecycle.get("turn_end")?.({ type: "turn_end", message: { role: "assistant", stopReason: "stop" } }, b.parentCtx);
     const notes = vi.mocked(b.pi.sendMessage).mock.calls.map((c: any) => String(c[0]?.content ?? "")).join("\n");
     expect(notes).toContain(`<task-id>${id}</task-id>`);
-    expect(notes).toContain("<alias>@auth-audit</alias>");
+    expect(notes).not.toContain("<alias>");
   });
 
-  it("appears in a released agent's list row", async () => {
+  it("remains usable for a legacy released agent", async () => {
     const b = await boot({}, [released("agent-5", "explore", sessionFile("agent-5"), { alias: "auth-audit" })]);
-    expect(rowOf(await b.call("list_subagents", {}), "agent-5")).toContain("(@explore) (@auth-audit)");
+    expect(rowOf(await b.call("list_subagents", {}), "agent-5")).toContain("agent-5 |");
+    expect(await b.call("get_subagent_result", { agent_id: "@auth-audit" })).toContain("Agent: agent-5");
   });
 
   it("appears in a background resume's receipt", async () => {
@@ -155,7 +156,7 @@ describe("a spawn's name", () => {
     await flush();
     const receipt = await b.call("Agent", { prompt: "more", description: "more", subagent_type: "Explore", resume: id, run_in_background: true });
     expect(receipt).toContain("resumed in background");
-    expect(receipt).toContain("@auth-audit");
+    expect(idOf(receipt)).toBe("auth1");
   });
 });
 
@@ -169,21 +170,27 @@ describe("resume is offered only for an agent that has something to resume", () 
     expect(result).toContain("no session to resume");
     expect(result).not.toContain("pass it as");
     const row = rowOf(await b.call("list_subagents", {}), id);
-    expect(row).toContain("no session to resume");
+    expect(row).toContain("error (no resume)");
     expect(row).not.toContain("Agent({ resume");
   });
 
   it("not for a released agent whose session file is gone", async () => {
     const b = await boot({}, [released("agent-2", "gp", "/nonexistent/agent-2.jsonl", { status: "stopped" })]);
     const row = rowOf(await b.call("list_subagents", {}), "agent-2");
-    expect(row).toContain("released from memory");
-    expect(row).not.toContain("resume");
+    expect(row).toContain("stopped (no resume)");
+    expect(row).not.toContain("Agent({ resume");
     expect(row).not.toContain("get_subagent_result reads it");
+  });
+
+  it("detects a missing type without losing access to the saved result", async () => {
+    const b = await boot({}, [released("old", "alias", sessionFile("old"), { shortId: "auth7", type: "removed-type" })]);
+    expect(await b.call("list_subagents", {})).toContain("completed (no resume)");
+    expect(await b.call("get_subagent_result", { agent_id: "auth7" })).toContain("Agent: auth7");
   });
 
   it("still for a released agent whose session file is readable", async () => {
     const b = await boot({}, [released("agent-3", "explore", sessionFile("agent-3"), { status: "stopped" })]);
-    expect(rowOf(await b.call("list_subagents", {}), "agent-3")).toContain("resume");
+    expect(rowOf(await b.call("list_subagents", {}), "agent-3")).toContain("| stopped |");
   });
 });
 

@@ -64,10 +64,10 @@ export function handleBase(type: string): string {
  * nor reserved. Callers pass one shared `taken` set covering type-derived
  * handles and model-supplied aliases alike, so the two can never collide.
  */
-export function assignHandle(base: string, taken: ReadonlySet<string>): string {
+export function assignHandle(base: string, taken: ReadonlySet<string>, issued?: ReadonlySet<string>): string {
   let candidate = base;
   let n = 1;
-  while (taken.has(candidate) || RESERVED_HANDLES.has(candidate)) {
+  while (taken.has(candidate) || issued?.has(candidate) || RESERVED_HANDLES.has(candidate)) {
     n++;
     candidate = `${base}-${n}`;
   }

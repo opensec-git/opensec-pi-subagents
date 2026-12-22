@@ -13,7 +13,7 @@ If the target is already known, use a direct tool — `read` for a known path, `
 
 ## Usage notes
 
-- Include a short description on a new task. On resume, omit it to keep the existing task label.
+- Include a short description on a new task. On resume, omit it to label the task from the new prompt.
 - When you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently. If the user specifies that they want you to run agents "in parallel", you MUST send a single message with multiple Agent tool use content blocks.
 - When the agent is done, it returns a single message back to you. The result is not visible to the user — to show the user, send a text message with a concise summary.
 - Trust but verify: an agent's summary describes what it intended to do, not necessarily what it did. When an agent writes or edits code, check the actual changes before reporting the work as done.
@@ -22,7 +22,7 @@ If the target is already known, use a direct tool — `read` for a known path, `
 - **Don't race**: after launching a background agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
 - Use resume with an agent ID or its @handle and a new prompt to continue the same conversation. For stopped or failed agents, use list_subagents to check whether a session is available to resume. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
 - Use steer_subagent to send mid-run messages to a running background agent.
-- Use list_subagents to see every agent of this session with its ID, status and whether its result reached you — e.g. after a compaction or a restart, when you no longer have an agent's ID, or to find a finished agent whose result you have not used yet. It is not for waiting: completion notifications arrive on their own.
+- Use list_subagents to find top-level agents by ID, latest task and status — e.g. after a compaction or a restart, when you no longer have an agent's ID, or to find a finished agent whose result you have not used yet. It is not for waiting: completion notifications arrive on their own.
 - Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, etc.), since it is not aware of the user's intent.
 - If an agent's description says it should be used proactively, try to use it without the user having to ask for it first.
 {{modelGuideline}}- Use inherit_context if the agent needs the parent conversation history.{{isolationGuideline}}{{scheduleGuideline}}

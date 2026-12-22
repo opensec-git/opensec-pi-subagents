@@ -660,6 +660,34 @@ async function unsavableContent(
   return reasons;
 }
 
+/** Read-only check shared by list_subagents and restore. Never create or lock a worktree when listing. */
+export async function worktreeResumeTarget(
+  pi: ExtensionAPI,
+  repo: string,
+  worktree: WorktreeInfo,
+  prior: WorktreeCleanupResult | undefined,
+): Promise<{ error: string } | { branch?: string; targetSha: string }> {
+  const branch = prior?.hasChanges ? prior.branch : undefined;
+  if (prior?.hasChanges && !branch) {
+    // Kept on disk because its changes could not be committed, and now gone.
+    return { error: `its worktree \`${worktree.path}\` was kept with uncommitted changes and no longer exists` };
+  }
+  let targetSha = worktree.baseSha;
+  try {
+    if (branch) {
+      targetSha = await git(pi, repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], 5000);
+    } else {
+      await git(pi, repo, ["cat-file", "-e", `${worktree.baseSha}^{commit}`], 5000);
+    }
+  } catch {
+    return { error: branch
+      ? `its branch \`${branch}\` no longer exists`
+      : `its base commit ${worktree.baseSha.slice(0, 12)} no longer exists in \`${repo}\`` };
+  }
+
+  return { branch, targetSha };
+}
+
 /**
  * Put back the worktree a finished isolated agent ran in, at the SAME path, so
  * it can be resumed. The path matters: a resumed session's tools are bound to
@@ -693,23 +721,9 @@ export async function restoreWorktree(
     }
   }
 
-  const branch = prior?.hasChanges ? prior.branch : undefined;
-  if (prior?.hasChanges && !branch) {
-    // Kept on disk because its changes could not be committed, and now gone.
-    return `its worktree \`${worktree.path}\` was kept with uncommitted changes and no longer exists`;
-  }
-  let targetSha = worktree.baseSha;
-  try {
-    if (branch) {
-      targetSha = await git(pi, repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], 5000);
-    } else {
-      await git(pi, repo, ["cat-file", "-e", `${worktree.baseSha}^{commit}`], 5000);
-    }
-  } catch {
-    return branch
-      ? `its branch \`${branch}\` no longer exists`
-      : `its base commit ${worktree.baseSha.slice(0, 12)} no longer exists in \`${repo}\``;
-  }
+  const target = await worktreeResumeTarget(pi, repo, worktree, prior);
+  if ("error" in target) return target.error;
+  const { branch, targetSha } = target;
 
   // The private parent createWorktree made with mkdtemp. Recreated with the
   // same mode; an existing one is used only if it is still ours and private.

@@ -85,9 +85,11 @@ describe("resume across a session switch or restart", () => {
     const id = /Agent ID: (\S+)/.exec(textOf(spawned))![1];
     await flush();
     const entries = entriesOf(first.pi);
+    const storageId = spawned.details.agentId;
+    expect(storageId).not.toBe(id);
     expect(entries.at(-1)).toMatchObject({
       customType: "subagents:record",
-      data: { id, resume: { id, sessionFile: file, handle: "explore", isolated: true, model: "anthropic/claude-haiku" } },
+      data: { id: storageId, shortId: id, resume: { id: storageId, shortId: id, sessionFile: file, handle: "explore", isolated: true, model: "anthropic/claude-haiku" } },
     });
     await first.lifecycle.get("session_shutdown")?.();
     booted.length = 0;
@@ -105,11 +107,16 @@ describe("resume across a session switch or restart", () => {
     expect(textOf(resumed)).toContain(`Agent ID: ${id}`);
     expect(runAgent).toHaveBeenCalledWith(
       expect.anything(), "Explore", "and then?",
-      expect.objectContaining({ agentId: id, resumeSessionFile: file, isolated: true }),
+      expect.objectContaining({ agentId: storageId, resumeSessionFile: file, isolated: true }),
     );
     // The handle is held too, so a new Explore does not take it.
     const registry = (globalThis as any)[Symbol.for("pi-subagents:manager")];
     expect(registry.getRecord(id)?.handle).toBe("explore");
+    const fresh = await second.tools.get("Agent").execute(
+      "tc-3", { prompt: "new", description: "new", name: "auth", subagent_type: "Explore", run_in_background: false },
+      undefined, undefined, ctx(),
+    );
+    expect(textOf(fresh)).toContain("Agent ID: auth2");
   });
 
   it("forgets the agents when the new session has no records (/new)", async () => {
@@ -139,8 +146,8 @@ describe("resume across a session switch or restart", () => {
     await first.lifecycle.get("session_shutdown")?.();
     booted.length = 0;
 
-    const last = entriesOf(first.pi).filter((e: any) => e.data?.id === id).at(-1) as any;
+    const last = entriesOf(first.pi).filter((e: any) => e.data?.shortId === id).at(-1) as any;
     expect(last.data.status).toBe("stopped");
-    expect(last.data.resume).toMatchObject({ id, sessionFile: file });
+    expect(last.data.resume).toMatchObject({ id: spawned.details.agentId, shortId: id, sessionFile: file });
   });
 });

@@ -7,11 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Short top-level agent IDs.** Launch, notifications and follow-up tools share one topic and number such as `auth1`. Parent session entries reserve IDs across reloads while RPC and storage keep the internal ID.
+
 ### Changed
+
+- **Compact agent listing.** Each row shows ID, type, status and latest task. Pending notifications and unavailable sessions are marked inline. Consumers parsing the old prose should switch to the four pipe-separated fields.
 
 - **Explore handles read-only code reviews and research.** It follows references across files, checks tests and reports evidence with line numbers. Its tools remain limited to `read`, `grep`, `find` and `ls`.
 
 ### Fixed
+
+- **Resume labels and queue timing.** An omitted description picks up the new assignment. A queued resume counts time from the new request.
+- **Stop and resume guidance.** Parent stops are attributed correctly and jobs stopped before initialization no longer promise a session. The list checks saved types and missing worktree targets.
 
 - Keep evicted agents scoped to the parent session that owns them.
 - Resolve exact IDs before names and reserve IDs during alias allocation.
@@ -27,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Serialize isolation as a plain string enum ([upstream #469](https://github.com/tintinweb/pi-subagents/pull/469), thanks to Vadim Didenko).
 - Keep registered model IDs distinct from similar variants (adapted from [upstream #510](https://github.com/tintinweb/pi-subagents/pull/510)).
 - Start the output transcript for live foreground resumes and refresh the manager's ordering on each start.
-- Show assigned aliases with IDs in results, notifications and listings. Accept printed `@` handles across tools.
+- Accept assigned aliases and `@` handles across tools alongside the canonical short ID.
 - Accept `Agent({ resume, prompt })` and update the task label when a new description is provided.
 - Report queued agents as busy and mark unavailable sessions in `list_subagents`.
 - Detect activity changes in repeat listings and support `offset` for results older than the maximum page size.

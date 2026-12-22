@@ -150,10 +150,13 @@ describe("owned agents across a restart (real sessions)", () => {
 
     // The helper's resume state is in the parent session, owned by lead.
     const entries = readFileSync(first.file, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
+    const storageId = entries.find(entry => entry.customType === "subagents:record" && entry.data.shortId === leadId)?.data.id;
+    expect(storageId).toBeTruthy();
+    expect(storageId).not.toBe(leadId);
     expect(entries).toContainEqual(expect.objectContaining({
       type: "custom",
       customType: "subagents:resume",
-      data: { resume: expect.objectContaining({ id: helperId, parentAgentId: leadId }) },
+      data: { resume: expect.objectContaining({ id: helperId, parentAgentId: storageId }) },
     }));
 
     let helperSawHistory = false;

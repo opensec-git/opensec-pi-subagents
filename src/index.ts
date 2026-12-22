@@ -20,6 +20,7 @@ import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { buildNewAgentFile, disableInContent, enableInContent, isEmptyStub, locateAgentFile, newAgentFileName, personalAgentsDir, projectAgentsDir, serializeAgentFile } from "./agent-file-toggle.js";
 import { AgentManager, type CompactionInfo, isTopLevelAgent, type ManagerObservers, managerServices, RECORD_ENTRY_TYPE, RESUME_ENTRY_TYPE, resumeStateOf, resumeStatesFromEntries } from "./agent-manager.js";
+import { REFERENCE_ENTRY, validShortId } from "./agent-references.js";
 import { boundBashTimeout, getAgentConversation, getDefaultMaxTurns, getGraceTurns, getRememberAgents, getToolTimeoutSeconds, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, setToolTimeoutSeconds, steerAgent } from "./agent-runner.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
@@ -32,7 +33,7 @@ import { useTreeKillingExec } from "./exec-tree.js";
 import { GroupJoinManager } from "./group-join.js";
 import { refusal as holdRefusal, runClock as holdRunClock, readHoldConfig } from "./headless-hold.js";
 import { isModelOverrideAllowed, isolationParam, resolveAgentInvocationConfig, resolveJoinMode, setModelOverrideAllowed } from "./invocation-config.js";
-import { DEFAULT_LIST_LIMIT, formatAgentList, LIST_FILTERS, type ListedAgent, type ListFilter, listSignature, MAX_LIST_LIMIT } from "./list-subagents.js";
+import { agentPage, DEFAULT_LIST_LIMIT, formatAgentList, isRunningEntry, LIST_FILTERS, type ListedAgent, type ListFilter, listSignature, MAX_LIST_LIMIT } from "./list-subagents.js";
 import { agentMentionReminder, describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
 import { describeModel, type ModelRegistry, resolveModel, resolveModelDetailed, unresolvedModelNote, unresolvedReason } from "./model-resolver.js";
@@ -47,7 +48,7 @@ import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { readSavedResult, sessionFileProblem } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
-import { agentIdLine, agentNames, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
+import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
 import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, RESULT_ARG_SHAPE, STEER_ARG_SHAPE, STOP_ARG_SHAPE, WORKFLOW_STOP_ARG_SHAPE } from "./tool-args.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentResumeState, type JoinMode, type NotificationDetails, type SubagentType, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
@@ -90,7 +91,7 @@ import { resolveWorkflowScript } from "./workflow/saved.js";
 import { readWorkflowScriptFile } from "./workflow/script-file.js";
 import { checkWorkflowOwner, completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, isWorkflowLive, pruneSettledWorkflowTasks, resolveResumeTarget, resolveWorkflowAgent, skipWorkflowAgent, stopWorkflowTask, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId, workflowStoppedNotice } from "./workflow/task.js";
 import { workflowToolDescription } from "./workflow/tool-description.js";
-import { isWorktreeIsolationEnabled, MERGED_BRANCH_MAX_AGE_DAYS, pruneMergedAgentBranches, recoverLeftoverWorktrees, setWorktreeIsolationEnabled } from "./worktree.js";
+import { isWorktreeIsolationEnabled, MERGED_BRANCH_MAX_AGE_DAYS, pruneMergedAgentBranches, recoverLeftoverWorktrees, setWorktreeIsolationEnabled, worktreeResumeTarget } from "./worktree.js";
 import { escapeXml } from "./xml.js";
 
 // ---- Shared helpers ----
@@ -288,9 +289,7 @@ function formatTaskNotification(
 
   return [
     `<task-notification>`,
-    `<task-id>${record.id}</task-id>`,
-    record.alias ? `<alias>@${escapeXml(record.alias)}</alias>` : null,
-    record.handle ? `<handle>@${escapeXml(record.handle)}</handle>` : null,
+    `<task-id>${escapeXml(record.shortId ?? record.id)}</task-id>`,
     record.toolCallId ? `<tool-use-id>${escapeXml(record.toolCallId)}</tool-use-id>` : null,
     record.outputFile ? `<output-file>${escapeXml(record.outputFile)}</output-file>` : null,
     // A failed run's every turn is in its saved session.
@@ -374,7 +373,7 @@ const DELIVERED_ENTRY_TYPE = "subagents:delivered";
  */
 function recordEntryData(record: AgentRecord, pending = false): Record<string, unknown> {
   return {
-    id: record.id, type: record.type, description: record.description,
+    id: record.id, shortId: record.shortId, type: record.type, description: record.description,
     status: record.status, result: record.result, error: record.error,
     ...(record.status === "stopped" && record.stopCause ? { stopCause: record.stopCause } : {}),
     startedAt: record.startedAt, completedAt: record.completedAt,
@@ -405,12 +404,13 @@ export function pendingResultsFromEntries(entries: readonly unknown[]): AgentRec
       const d = e.data;
       pending.set(d.id as string, {
         id: d.id as string,
+        shortId: validShortId(d.shortId),
         handle: typeof d.handle === "string" ? d.handle : undefined,
         alias: typeof d.alias === "string" ? d.alias : undefined,
         type: String(d.type ?? ""),
         description: String(d.description ?? ""),
         status: (d.status as AgentRecord["status"]) ?? "completed",
-        stopCause: d.stopCause === "session-end" || d.stopCause === "user" ? d.stopCause : undefined,
+        stopCause: d.stopCause === "session-end" || d.stopCause === "user" || d.stopCause === "parent" ? d.stopCause : undefined,
         sessionFile: typeof (d.resume as { sessionFile?: unknown } | undefined)?.sessionFile === "string" ? (d.resume as { sessionFile: string }).sessionFile : undefined,
         result: typeof d.result === "string" ? d.result : undefined,
         error: typeof d.error === "string" ? d.error : undefined,
@@ -435,6 +435,7 @@ const INTERRUPTED_NOTICE_ENTRY_TYPE = "subagents:interrupted-notice";
 /** An agent the parent session's end interrupted, as the restart notice names it. */
 export interface InterruptedAgent {
   id: string;
+  shortId?: string;
   type: string;
   description: string;
 }
@@ -453,11 +454,11 @@ export function interruptedAgentsFromEntries(entries: readonly unknown[]): Inter
     if (e?.type !== "custom" || !e.data) continue;
     if (e.customType === RECORD_ENTRY_TYPE && typeof e.data.id === "string") {
       const d = e.data;
-      const resume = d.resume as { sessionFile?: unknown; stopCause?: unknown } | undefined;
+      const resume = d.resume as { sessionFile?: unknown; stopCause?: unknown; shortId?: unknown } | undefined;
       const cause = d.stopCause ?? resume?.stopCause;
       interrupted.delete(d.id as string);
       if (d.status === "stopped" && cause === "session-end" && typeof resume?.sessionFile === "string") {
-        interrupted.set(d.id as string, { id: d.id as string, type: String(d.type ?? ""), description: String(d.description ?? "") });
+        interrupted.set(d.id as string, { id: d.id as string, shortId: validShortId(resume.shortId), type: String(d.type ?? ""), description: String(d.description ?? "") });
       }
     } else if (e.customType === INTERRUPTED_NOTICE_ENTRY_TYPE && Array.isArray(e.data.ids)) {
       for (const id of e.data.ids) if (typeof id === "string") interrupted.delete(id);
@@ -522,7 +523,7 @@ export function crashedAgentsFromEntries(
  * agents the session's end interrupted, and that they are resumed, not replaced.
  */
 export function formatInterruptedNotice(agents: readonly InterruptedAgent[]): string {
-  const lines = agents.map((a) => `- ${a.id} (${a.type}): ${a.description}`);
+  const lines = agents.map((a) => `- ${a.shortId ?? a.id} (${a.type}): ${a.description}`);
   return [
     `<interrupted-agents>`,
     `${agents.length === 1 ? "1 background agent" : `${agents.length} background agents`} of this session ${agents.length === 1 ? "was" : "were"} still running when the session last ended, and ${agents.length === 1 ? "was" : "were"} interrupted by that, not stopped by anyone. Each keeps its whole context: to finish its task, resume it with the Agent tool (\`resume: "<id>"\` and a prompt to continue) instead of starting a fresh agent, which would redo its work.`,
@@ -1197,6 +1198,9 @@ export default function (pi: ExtensionAPI) {
 
   const managerObservers: ManagerObservers = {
     onComplete: onAgentComplete,
+    onReference: record => {
+      writeEntry(record.ownerSession, REFERENCE_ENTRY, { shortId: record.shortId });
+    },
     onStart: onAgentStart,
     onSession: appendRunningEntry,
     onCompact: onAgentCompact,
@@ -1321,7 +1325,7 @@ export default function (pi: ExtensionAPI) {
     hasRunning: () => manager.hasRunning(),
     spawn: spawnTopLevel,
     getRecord: (id: string) => {
-      const record = manager.getRecord(id);
+      const record = resolveAgentRef(id);
       return record !== undefined && isTopLevelAgent(record) && manager.isVisible(record) ? record : undefined;
     },
   };
@@ -1424,6 +1428,7 @@ export default function (pi: ExtensionAPI) {
     for (const data of crashed) writeEntry(currentSession, RECORD_ENTRY_TYPE, data);
     const entries = crashed.length === 0 ? branch : [...branch, ...crashed.map((data) => ({ type: "custom", customType: RECORD_ENTRY_TYPE, data }))];
     // This session's, whichever file wrote them: a fork's entries name the session it was forked from.
+    manager.references.restore(entries, currentSession);
     manager.restoreTombstones(resumeStatesFromEntries(entries));
     // Results of this session's agents that finished while another session
     // was open, recorded here for delivery now.
@@ -1447,10 +1452,7 @@ export default function (pi: ExtensionAPI) {
         manager: {
           spawn: spawnTopLevel,
           awaitStartup: (id) => manager.awaitStartup(id),
-          getRecord: (id) => {
-            const record = manager.getRecord(id);
-            return record && manager.isVisible(record) ? record : undefined;
-          },
+          getRecord: resolveAgentRef,
           // Unguarded on purpose: the stop handler now runs the top-level check
           // itself off `getRecord`, and reports the refusal instead of the
           // "Agent not found" a false from here used to be read as.
@@ -2365,7 +2367,7 @@ export default function (pi: ExtensionAPI) {
     // the parent turn is interrupted (user Esc), while agents started with
     // run_in_background in that same turn keep going.
     const record = await manager.resume(id, prompt, undefined, {
-      description: opts.description,
+      description: opts.description || describeMention(prompt.trim()),
       isBackground: true,
       pi,
       ctx,
@@ -2887,7 +2889,7 @@ If the target is already known, use a direct tool — \`read\` for a known path,
 
 ## Usage notes
 
-- Include a short description on a new task. On resume, omit it to keep the existing task label.
+- Include a short description on a new task. On resume, omit it to label the task from the new prompt.
 - When you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently. If the user specifies that they want you to run agents "in parallel", you MUST send a single message with multiple Agent tool use content blocks.
 - When the agent is done, it returns a single message back to you. The result is not visible to the user — to show the user, send a text message with a concise summary.
 - Trust but verify: an agent's summary describes what it intended to do, not necessarily what it did. When an agent writes or edits code, check the actual changes before reporting the work as done.
@@ -2896,7 +2898,7 @@ ${getBackgroundByDefault() ? `- Agents run in the background by default. When an
 - **Don't race**: after launching a background agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
 - Use resume with an agent ID or its @handle and a new prompt to continue the same conversation. For stopped or failed agents, use list_subagents to check whether a session is available to resume. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
 - Use steer_subagent to send mid-run messages to a running background agent.
-- Use list_subagents to see every agent of this session with its ID, status and whether its result reached you — e.g. after a compaction or a restart, when you no longer have an agent's ID, or to find a finished agent whose result you have not used yet. It is not for waiting: completion notifications arrive on their own.
+- Use list_subagents to find top-level agents by ID, latest task and status — e.g. after a compaction or a restart, when you no longer have an agent's ID, or to find a finished agent whose result you have not used yet. It is not for waiting: completion notifications arrive on their own.
 - Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, etc.), since it is not aware of the user's intent.
 - If an agent's description says it should be used proactively, try to use it without the user having to ask for it first.
 ${modelGuideline}- Use inherit_context if the agent needs the parent conversation history.${isolationGuideline}${scheduleGuideline}
@@ -2994,7 +2996,7 @@ Terse command-style prompts produce shallow, generic work.
       name: Type.Optional(
         Type.String({
           description:
-            'Optional memorable name for this agent, e.g. "auth-audit", so it can be addressed as `@name` at the prompt and by steer_subagent / get_subagent_result. Letters, digits, `_` and `-`. Worth setting when several agents of the same type run at once; omit for one-off work. The agent stays reachable by its type either way.',
+            'Optional short topic, e.g. "auth". The plugin returns a stable ID such as auth1. Copy that ID exactly for follow-ups. The supplied name remains a compatible @alias.',
         }),
       ),
       subagent_type: Type.String({
@@ -3014,7 +3016,7 @@ Terse command-style prompts produce shallow, generic work.
       ),
       resume: Type.Optional(
         Type.String({
-          description: "Optional agent ID to resume from (the `Agent ID:` of an earlier result). Continues from previous context, with the agent's own model, working directory and worktree. Finished, stopped and failed agents stay resumable, with their context, as long as their saved session exists, also after a restart of your session. Uses the same run_in_background default as a new agent. Set it to false for inline results or true for a notification. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run.",
+          description: "Use the exact Agent ID from an earlier result or list_subagents. Continues from previous context, with the agent's own model, working directory and worktree. Finished, stopped and failed agents stay resumable, with their context, while the session can be restored. Check list_subagents for exceptions. Uses the same run_in_background default as a new agent. Set it to false for inline results or true for a notification. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run.",
         }),
       ),
       isolated: Type.Optional(
@@ -3386,6 +3388,8 @@ Terse command-style prompts produce shallow, generic work.
 
       // Resume existing agent
       if (params.resume) {
+        // Keep the identity stable but show the latest assignment, bounded to a short label.
+        const nextTask = params.description?.trim() || describeMention(params.prompt.trim());
         // Only an explicit `max_turns` overrides the limit the agent's first
         // run had; the type's config default must not replace it.
         const resumeMaxTurns = params.max_turns != null ? normalizeMaxTurns(params.max_turns) : undefined;
@@ -3400,8 +3404,7 @@ Terse command-style prompts produce shallow, generic work.
         const target = live && isTopLevelAgent(live) ? live : evicted;
         if (!target) {
           return errorResult(
-            `Agent not found: "${params.resume}". Agents stay resumable while their session file exists ` +
-            `(subagent sessions are saved unless rememberAgents is off); this one is unknown or was never saved.`,
+            `Agent not found: "${params.resume}". Use list_subagents to find the exact ID in this session.`,
           );
         }
         const id = target.id;
@@ -3427,7 +3430,7 @@ Terse command-style prompts produce shallow, generic work.
           let record: AgentRecord | undefined;
           try {
             record = await startBackgroundResume(ctx, id, params.prompt, {
-              description: params.description,
+              description: nextTask,
               outputTranscript: resumeTranscript,
               maxTurns: resumeMaxTurns,
               toolCallId,
@@ -3442,7 +3445,7 @@ Terse command-style prompts produce shallow, generic work.
           const isQueued = record.status === "queued";
           return textResult(
             `Agent ${isQueued ? "queued" : "resumed"} in background.\n` +
-            `Agent ID: ${id}${agentNames(record)}\n` +
+            `Agent ID: ${record?.shortId ?? id}\n` +
             `Type: ${record.type}\n` +
             (record.outputFile ? `Output file: ${record.outputFile}\n` : "") +
             (isQueued ? `Position: queued (max ${manager.getMaxConcurrent()} concurrent)\n` : "") +
@@ -3459,7 +3462,7 @@ Terse command-style prompts produce shallow, generic work.
         let record: AgentRecord | undefined;
         try {
           record = await manager.resume(id, params.prompt, signal, {
-            description: params.description,
+            description: nextTask,
             maxTurns: resumeMaxTurns,
             pi,
             ctx,
@@ -3523,7 +3526,7 @@ Terse command-style prompts produce shallow, generic work.
         const isQueued = record?.status === "queued";
         return textResult(
           `${spawnNotes}Agent ${isQueued ? "queued" : "started"} in background.\n` +
-          `Agent ID: ${id}${agentNames(record)}\n` +
+          `Agent ID: ${record?.shortId ?? id}\n` +
           `Type: ${displayName}\n` +
           `Description: ${params.description}\n` +
           (record?.outputFile ? `Output file: ${record.outputFile}\n` : "") +
@@ -3837,7 +3840,7 @@ Terse command-style prompts produce shallow, generic work.
       // The headline names how the run ended: a stopped or aborted run did not
       // complete, and "completed" in front of it reads as a finished task.
       const headline = record.status === "stopped"
-        ? record.stopCause === "session-end" ? "Agent was interrupted by the session's end after" : "Agent was stopped by the user after"
+        ? record.stopCause === "parent" ? "Agent was stopped by the parent after" : record.stopCause === "session-end" ? "Agent was interrupted by the session's end after" : "Agent was stopped by the user after"
         : record.status === "aborted"
           ? "Agent was aborted after"
           : "Agent completed in";
@@ -4505,13 +4508,13 @@ Terse command-style prompts produce shallow, generic work.
   function savedAgentResult(entry: AgentResumeState) {
     const saved = readSavedResult(entry.sessionFile, entry.sessionLeafId);
     if (typeof saved === "string") {
-      return errorResult(`Agent ${entry.id} finished and was released from memory, and its result cannot be read: ${saved}.`);
+      return errorResult(`Agent ${entry.shortId ?? entry.id} finished and was released from memory, and its result cannot be read: ${saved}.`);
     }
     const status = entry.status ?? "unknown";
     const model = entry.model ?? saved.model;
     const thinking = entry.thinking ?? saved.thinking;
     let output =
-      `Agent: ${entry.id}${agentNames(entry)}\n` +
+      `Agent: ${entry.shortId ?? entry.id}\n` +
       `Type: ${getDisplayName(entry.type)} | Status: ${status}${getStatusNote(status, entry.stopCause)}\n` +
       (model ? `Model: ${thinking ? `${model}, thinking: ${thinking}` : model}\n` : "") +
       `Description: ${entry.description}\n` +
@@ -4537,7 +4540,7 @@ Terse command-style prompts produce shallow, generic work.
     promptSnippet: "Retrieve a finished background agent's full result",
     parameters: Type.Object({
       agent_id: Type.String({
-        description: "The agent ID to check. The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`).",
+        description: "The agent ID to check. Copy the ID returned by Agent or list_subagents.",
       }),
       wait: Type.Optional(
         Type.Boolean({
@@ -4611,7 +4614,7 @@ Terse command-style prompts produce shallow, generic work.
 
       const modelText = runModelText(record);
       let output =
-        `Agent: ${record.id}${agentNames(record)}\n` +
+        `Agent: ${record.shortId ?? record.id}\n` +
         `Type: ${displayName} | Status: ${record.status}${getStatusNote(record.status, record.stopCause)} | ${statsParts.join(" | ")}\n` +
         (modelText ? `Model: ${modelText}\n` : "") +
         (record.modelNote ? `${record.modelNote}\n` : "") +
@@ -4664,7 +4667,7 @@ Terse command-style prompts produce shallow, generic work.
       promptSnippet: "Send a steering message to redirect a running background agent",
       parameters: Type.Object({
         agent_id: Type.String({
-          description: "The agent ID to steer (must be currently running). The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`)." +
+          description: "The agent ID to steer (must be currently running). Copy the ID returned by Agent or list_subagents." +
             (workflows ? " With `workflow_id`: the workflow agent's label, its agent ID, or #N for the run's N-th agent." : ""),
         }),
         message: Type.String({
@@ -4696,7 +4699,7 @@ Terse command-style prompts produce shallow, generic work.
           record.pendingSteers.push(params.message);
           // A workflow's agents emit no lifecycle events (docs/rpc.md): they report through their run.
           if (!inWorkflow) pi.events.emit("subagents:steered", { id: record.id, message: params.message });
-          return textResult(`Steering message queued for agent ${record.id}. It will be delivered once the session initializes.`);
+          return textResult(`Steering message queued for agent ${record.shortId ?? record.id}. It will be delivered once the session initializes.`);
         }
 
         try {
@@ -4714,7 +4717,7 @@ Terse command-style prompts produce shallow, generic work.
           if (contextPercent !== null) stateParts.push(`context ${Math.round(contextPercent)}% full`);
           if (record.compactionCount) stateParts.push(`${record.compactionCount} compaction${record.compactionCount === 1 ? "" : "s"}`);
           return textResult(
-            `Steering message sent to agent ${record.id}. The agent will process it after its current tool execution.\n` +
+            `Steering message sent to agent ${record.shortId ?? record.id}. The agent will process it after its current tool execution.\n` +
             `Current state: ${stateParts.join(" · ")}`,
           );
         } catch (err) {
@@ -4730,12 +4733,12 @@ Terse command-style prompts produce shallow, generic work.
       label: "Stop Agent",
       description:
         "Stop a running or queued agent this session started with Agent, by its ID or handle. It is stopped the way the " +
-        "/agents panel stops it: its work so far stays readable with get_subagent_result, and it can be continued later " +
+        "/agents panel stops it: its work so far stays readable with get_subagent_result, and an agent with a session can be continued later " +
         "with Agent({resume})." + (workflows ? " For a SubagentWorkflow run or one of its agents, use workflow_stop instead." : ""),
       promptSnippet: "Stop a running background agent",
       parameters: Type.Object({
         agent_id: Type.String({
-          description: "The agent ID to stop. The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`).",
+          description: "The agent ID to stop. Copy the ID returned by Agent or list_subagents.",
         }),
       }),
       prepareArguments: argumentRepair(STOP_ARG_SHAPE),
@@ -4754,13 +4757,15 @@ Terse command-style prompts produce shallow, generic work.
         if (!isTopLevelAgent(record)) return errorResult(`Agent "${params.agent_id}" is owned by another agent; only its parent can stop it.`);
         // The panel's stop (fleet list, conversation viewer): `manager.abort` and
         // the same notice.
-        if (!manager.abort(record.id)) {
+        if (!manager.abort(record.id, "parent")) {
           return textResult(`Agent "${params.agent_id}" is not running (status: ${record.status}); nothing to stop.`);
         }
         if (ctx.hasUI) ctx.ui.notify(`Stopped "${record.description}".`, "info");
         return textResult(
-          `Stopped agent ${record.id} ("${record.description}"). Read what it did with get_subagent_result, ` +
-            "or continue it later with Agent({resume}).",
+          `Stopped agent ${record.shortId ?? record.id} ("${record.description}"). ` +
+            (record.session || record.sessionFile
+              ? "Read partial output with get_subagent_result. Resume once settled with Agent({resume})."
+              : "No session to resume. Start a new agent if needed."),
         );
       },
     }));
@@ -4799,9 +4804,11 @@ Terse command-style prompts produce shallow, generic work.
               ? "pending"
               : "delivered";
       return {
-        id: record.id,
-        handle: record.handle,
-        alias: record.alias,
+        id: record.shortId ?? record.id,
+        sourceType: record.type,
+        worktree: record.worktree,
+        worktreeResult: record.worktreeResult,
+        baseCwd: record.baseCwd,
         resumable: !!record.session && (!manager.needsReopen(record) || !!record.sessionFile),
         savedSession: manager.needsReopen(record) ? record.sessionFile : undefined,
         type: getDisplayName(record.type),
@@ -4811,7 +4818,7 @@ Terse command-style prompts produce shallow, generic work.
         stopping,
         startedAt: record.startedAt,
         completedAt: record.completedAt,
-        lastWriteAt: running ? lastWrite(record.sessionFile) : undefined,
+        lastWriteAt: record.status === "running" ? lastWrite(record.sessionFile) : undefined,
         toolUses: record.toolUses,
         result,
       };
@@ -4819,9 +4826,11 @@ Terse command-style prompts produce shallow, generic work.
     for (const entry of manager.listTombstones()) {
       if (liveIds.has(entry.id)) continue;
       entries.push({
-        id: entry.id,
-        handle: entry.handle,
-        alias: entry.alias,
+        id: entry.shortId ?? entry.id,
+        sourceType: entry.type,
+        worktree: entry.worktree,
+        worktreeResult: entry.worktreeResult,
+        baseCwd: entry.baseCwd,
         savedSession: entry.sessionFile,
         type: getDisplayName(entry.type),
         description: entry.description,
@@ -4843,12 +4852,10 @@ Terse command-style prompts produce shallow, generic work.
     name: SUBAGENT_TOOL_NAMES.LIST,
     label: "List Agents",
     description:
-      "List every agent started in this session with its ID, handle, type, description, status, start and end " +
-      "times, and whether its result reached you (notification delivered, read, or still pending). Use it when you no " +
-      "longer have an agent's ID — after a compaction or a restart of your session — to find agents you can resume " +
-      "(Agent with resume) or steer (steer_subagent), or to find finished agents whose results you have not used yet " +
-      "(read them with get_subagent_result). Do not call it to wait for or check on running agents: their " +
-      "completion notifications arrive on their own.",
+      "Find this session’s top-level agents by short ID, type, status and latest task. Copy the ID exactly. " +
+      "Use Agent({resume:\"<id>\",prompt:\"...\"}) for ended runs unless marked no resume. " +
+      "Steer running agents only. Stop running or queued agents. Wait for stopping agents to settle. " +
+      "Notice pending means the result has not yet been delivered. get_subagent_result reads a result. Listing consumes nothing. Do not poll.",
     promptSnippet: "List all agents of this session with their IDs and status",
     parameters: Type.Object({
       status: Type.Optional(
@@ -4858,7 +4865,7 @@ Terse command-style prompts produce shallow, generic work.
             '(stopped, aborted or errored), or "undelivered" (finished, notification not yet delivered).',
         }),
       ),
-      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Skip this many finished results. Running and pending agents stay visible." })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Use the offset shown on the previous page with the same status filter. Matching active and pending rows stay visible." })),
       limit: Type.Optional(
         Type.Number({
           description:
@@ -4872,13 +4879,33 @@ Terse command-style prompts produce shallow, generic work.
       const raw = (params as { status?: unknown }).status;
       const filter: ListFilter = typeof raw === "string" && (LIST_FILTERS as readonly string[]).includes(raw) ? (raw as ListFilter) : "all";
       const agents = listedAgents();
-      const text = formatAgentList(agents, {
+      const options = {
         filter,
         limit: typeof params.limit === "number" && Number.isFinite(params.limit) ? params.limit : undefined,
         offset: params.offset,
-        canReopen: file => sessionFileProblem(file) === undefined,
         previousSignature: lastListSignature,
-      });
+      };
+      const page = agentPage(agents, options);
+      const ended = page.shown.filter(a => !isRunningEntry(a));
+      if (ended.some(a => a.savedSession)) reloadCustomAgents();
+      for (const a of ended) {
+        if (!a.savedSession) continue;
+        const dispatch = resolveSpawnType(a.sourceType);
+        a.resumable = dispatch.ok && dispatch.fellBackFrom === undefined && sessionFileProblem(a.savedSession) === undefined;
+      }
+      // Only inspect visible worktrees, with bounded concurrency even on a 500-row page.
+      const isolated = ended.filter(a => a.resumable !== false && a.worktree);
+      for (let i = 0; i < isolated.length; i += 4) {
+        await Promise.all(isolated.slice(i, i + 4).map(async a => {
+          if (!a.worktree) return;
+          if (a.savedSession && !isWorktreeIsolationEnabled()) a.resumable = false;
+          else if (!existsSync(a.worktree.path)) {
+            a.resumable = !!a.baseCwd && isWorktreeIsolationEnabled() &&
+              !("error" in await worktreeResumeTarget(pi, a.baseCwd, a.worktree, a.worktreeResult));
+          }
+        }));
+      }
+      const text = formatAgentList(agents, options, page);
       lastListSignature = listSignature(agents);
       return textResult(text);
     },
