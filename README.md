@@ -36,11 +36,12 @@ Restart Pi or run `/reload` after installing. Update with `pi update --extension
   supplies; `@sinclair/typebox` is no longer used.
 - Install only one Subagents package at a time: the public and private packages expose the same tools.
 
-## Comparing this snapshot
+## Comparing the orchestration branch
 
-This private development snapshot starts with the local 0.21.2 checkout of `feat/workflow-stop-tool` at `92e7153`,
-including the unpublished fixes listed under [Unreleased](CHANGELOG.md#unreleased). Registry installs do not contain
-these changes. To test this checkout, run `npm ci` followed by `npm run check`. To try the extension locally,
+The public [npm release 0.21.1](https://www.npmjs.com/package/opensec-pi-subagents/v/0.21.1) matches the Bun build
+from `990f1a3`. [Compare this branch with that release](https://github.com/opensec-git/opensec-pi-subagents/compare/990f1a3...feat/subagent-orchestration)
+to review the 0.21.2 stop and steering tools and the [unreleased fixes](CHANGELOG.md#unreleased).
+To test this checkout, run `npm ci` followed by `npm run check`. To try the extension locally,
 load `src/index.ts` in a Pi session without another copy of the subagent plugin.
 
 ## Features
@@ -104,7 +105,7 @@ The join mode (`/agents → Settings → Join mode`, `defaultJoinMode`) decides 
 | Mode | Behaviour |
 |---|---|
 | `smart` (default) | No waiting: each result is delivered at the parent's next boundary. `async` is accepted as an older name for it. |
-| `group` | The background agents spawned in one parent turn report together, in one notification once all of them have finished (a lone spawn reports alone). A 30 s timeout after the first completion sends a partial notification; stragglers follow within 15 s. A held result is the last one the agent finished with: a resume started before the group reports does not clear it, and a resumed run that finishes first takes its place. |
+| `group` | The background agents spawned in one parent turn report together once all have finished. A lone spawn reports alone. A 30 s timeout after the first completion sends a partial notification. Stragglers follow within 15 s. Resuming an agent delivers its held result before the new run starts. The new run reports with its own group. |
 
 ### Headless runs (`pi -p`)
 
