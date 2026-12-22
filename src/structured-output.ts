@@ -82,13 +82,23 @@ export function createStructuredOutputTool(
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     // Models occasionally send the whole payload as one JSON string instead of
     // an object. Recovering that costs nothing and saves a whole retry.
+    //
+    // This is also where an attempt is recorded. pi validates the prepared
+    // arguments against the same schema before `execute`, and answers a
+    // mismatch itself, so `execute` never sees it.
     prepareArguments: (args: unknown) => {
-      if (typeof args !== "string") return args as never;
-      try {
-        return JSON.parse(args) as never;
-      } catch {
-        return args as never;
+      let prepared = args;
+      if (typeof args === "string") {
+        try {
+          prepared = JSON.parse(args);
+        } catch {
+          // Left as the string, for validation to reject.
+        }
       }
+      capture.called = true;
+      const verdict = compiled.check(prepared);
+      if (verdict !== true) capture.lastError = verdict;
+      return prepared as never;
     },
     execute: async (_toolCallId, params) => {
       capture.called = true;

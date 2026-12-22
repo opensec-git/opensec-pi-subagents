@@ -17,6 +17,7 @@ import { isTopLevelAgent } from "./agent-manager.js";
 import { isModelOverrideAllowed } from "./invocation-config.js";
 import { type ModelRegistry, resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
+import { isProjectTrustedBy } from "./project-trust.js";
 import type { AgentRecord } from "./types.js";
 
 /** Minimal event bus interface needed by the RPC handlers. */
@@ -33,12 +34,24 @@ export type RpcReply<T = void> =
 /** RPC protocol version — bumped when the envelope or method contracts change. */
 export const PROTOCOL_VERSION = 2;
 
+/**
+ * How long `subagents:rpc:stop` waits for the stopped agent and the agents it
+ * owns to settle before replying `{ settled: false }`. Below the 10 s pi-tasks
+ * gives the stop reply, so a slow settle never reads to it as a failed stop.
+ */
+export const STOP_SETTLE_TIMEOUT_MS = 5_000;
+
 /** Minimal AgentManager interface needed by the spawn/stop/consume RPCs. */
 export interface SpawnCapable {
   spawn(pi: unknown, ctx: unknown, type: string, prompt: string, options: any): string;
   /** Resolves once the spawned agent is running; rejects on a startup failure. */
   awaitStartup(id: string): Promise<void>;
   abort(id: string): boolean;
+  /**
+   * Resolves true once the agent's run and every owned descendant's run have
+   * settled, false if `timeoutMs` passes first.
+   */
+  waitForSettled(id: string, timeoutMs: number): Promise<boolean>;
   /**
    * The record behind an id, for the stop handler's ownership check. Narrowed
    * to the two fields `isTopLevelAgent` reads, so the RPC layer keeps its
@@ -78,16 +91,21 @@ function handleRpc<P extends { requestId: string }>(
 ): () => void {
   return events.on(channel, async (raw: unknown) => {
     const params = raw as P;
+    let reply: RpcReply<unknown>;
     try {
       const data = await fn(params);
-      const reply: { success: true; data?: unknown } = { success: true };
-      if (data !== undefined) reply.data = data;
-      events.emit(`${channel}:reply:${params.requestId}`, reply);
+      reply = data === undefined ? { success: true } : { success: true, data };
     } catch (err: any) {
-      events.emit(`${channel}:reply:${params.requestId}`, {
-        success: false, error: err?.message ?? String(err),
-      });
+      reply = { success: false, error: err?.message ?? String(err) };
     }
+    // One emit, outside the try: a failing emit must not turn into a second,
+    // contradicting reply. pi's bus catches listener errors, so the emit fails
+    // only on pi's stale-API check after the session was replaced mid-request
+    // (a spawn awaiting its worktree). pi drops every listener of the replaced
+    // session at that moment, so no caller is left to receive a reply.
+    try {
+      events.emit(`${channel}:reply:${params.requestId}`, reply);
+    } catch { /* stale API: see above */ }
   });
 }
 
@@ -155,6 +173,7 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
         const verdict = checkModelScope({
           model,
           cwd: cwd ?? process.cwd(),
+          projectTrusted: isProjectTrustedBy(ctx as { isProjectTrusted?: () => boolean }),
           modelRegistry,
           callerSupplied: true,
           agentLabel: type,
@@ -173,7 +192,7 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
   );
 
   const unsubStop = handleRpc<{ requestId: string; agentId: string }>(
-    events, "subagents:rpc:stop", ({ agentId }) => {
+    events, "subagents:rpc:stop", async ({ agentId }) => {
       const record = manager.getRecord(agentId);
       if (!record) throw new Error("Agent not found");
       // Only the session's own agents are this RPC's to stop. A nested child or
@@ -188,6 +207,10 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
       // returns false only for a record that is neither running nor queued,
       // which is an agent that has already finished.
       if (!manager.abort(agentId)) throw new Error("Agent is not running");
+      // Stop means stopped: the reply waits until no tool call of this agent
+      // or of any agent it owns can still land (upstream #443). `settled: false`
+      // says the bound passed first and something may still be running.
+      return { settled: await manager.waitForSettled(agentId, STOP_SETTLE_TIMEOUT_MS) };
     },
   );
 

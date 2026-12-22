@@ -259,6 +259,6 @@ describe("list_subagents through the extension", () => {
     const line = lineOf(await list(b, b.parentCtx), "agent-9");
     expect(line).toContain("(@explore)");
     expect(line).toContain("released from memory");
-    expect(line).toContain("get_subagent_result reads it");
+    expect(line).toContain("saved session unavailable");
   });
 });

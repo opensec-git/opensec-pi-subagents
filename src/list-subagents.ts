@@ -12,7 +12,7 @@
  * Pure: the tool in index.ts gathers the entries; formatting, ordering and the
  * repeat-call note live here so they can be tested without booting pi.
  */
-import { getStatusNote } from "./status-note.js";
+import { agentNames, getStatusNote } from "./status-note.js";
 import type { StopCause } from "./types.js";
 
 /** Where an agent's result stands with respect to the parent. */
@@ -33,6 +33,11 @@ export type ResultState =
 export interface ListedAgent {
   id: string;
   handle?: string;
+  alias?: string;
+  /** False when a run failed before creating a session. */
+  resumable?: boolean;
+  /** Validate saved sessions only for rows being displayed. */
+  savedSession?: string;
   type: string;
   description: string;
   status: string;
@@ -105,6 +110,7 @@ export function formatAge(ms: number): string {
 }
 
 function resultText(a: ListedAgent): string {
+  if (a.result === "released" && a.resumable === false) return "result: saved session unavailable";
   switch (a.result) {
     case "pending":
       return "result: finished, notification not yet delivered";
@@ -128,6 +134,10 @@ function nextText(a: ListedAgent): string {
       ? "next: queued; its notification arrives when it finishes"
       : "next: steer_subagent to redirect it; its notification arrives when it finishes";
   }
+  if (a.resumable === false) {
+    if (a.result === "pending") return "next: notification pending; no session to resume";
+    return a.released ? "next: start a new agent" : "next: get_subagent_result for run details; no session to resume";
+  }
   if (a.result === "pending") return "next: its notification is coming, or read it now with get_subagent_result";
   if (isFailedEntry(a)) return "next: Agent({ resume }) continues it with its context";
   return "next: Agent({ resume }) continues it; get_subagent_result rereads its result";
@@ -135,7 +145,7 @@ function nextText(a: ListedAgent): string {
 
 function line(a: ListedAgent, now: number): string {
   const parts = [
-    `${a.id}${a.handle ? ` (@${a.handle})` : ""}`,
+    a.id + agentNames(a),
     a.type,
     `${a.stopping ? "stopping" : a.status}${a.stopping ? "" : getStatusNote(a.status, a.stopCause)}`,
     JSON.stringify(a.description),
@@ -170,12 +180,14 @@ export function sortListed(agents: ListedAgent[]): ListedAgent[] {
  * A call that finds nothing new while agents run says so.
  */
 export function listSignature(agents: ListedAgent[]): string {
-  return sortListed(agents).map(a => `${a.id}:${a.stopping ? "stopping" : a.status}:${a.result}`).join("|");
+  return JSON.stringify(sortListed(agents));
 }
 
 export interface FormatOptions {
   filter?: ListFilter;
   limit?: number;
+  offset?: number;
+  canReopen?: (file: string) => boolean;
   now?: number;
   /** The previous call's signature, to say when nothing changed. */
   previousSignature?: string;
@@ -207,21 +219,22 @@ export function formatAgentList(all: ListedAgent[], opts: FormatOptions = {}): s
   const selected = sortListed(all.filter(a => matches(a, filter)));
   const always = selected.filter(isAlwaysShown);
   const rest = selected.filter(a => !isAlwaysShown(a));
-  const shownRest = rest.slice(0, limit);
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  const shownRest = rest.slice(offset, offset + limit);
   const shown = [...always, ...shownRest];
-  const hidden = rest.length - shownRest.length;
+  const hidden = rest.length - offset - shownRest.length;
 
   const body = shown.length
-    ? shown.map(a => line(a, now)).join("\n")
-    : `No agent matches status "${filter}".`;
-  const more = hidden > 0 ? `\n(${hidden} older agent${hidden === 1 ? "" : "s"} not shown: pass a larger limit, or a status filter.)` : "";
+    ? shown.map(a => line(a.savedSession && opts.canReopen ? { ...a, resumable: opts.canReopen(a.savedSession) } : a, now)).join("\n")
+    : rest.length ? "No more finished agents at this offset." : `No agent matches status "${filter}".`;
+  const more = hidden > 0 ? `\n(${hidden} older agent${hidden === 1 ? "" : "s"} not shown: pass offset: ${offset + limit} with the same status filter.)` : "";
 
   return [
     header,
     ...notes,
     filter === "all" ? "" : `Showing status "${filter}".`,
     body + more,
-    "Ids work in get_subagent_result, steer_subagent and Agent({ resume: \"<id>\", prompt }). Not for waiting: a " +
-      "running agent's completion notification arrives on its own.",
+    "Use the ID or @handle with get_subagent_result or steer_subagent. Continue a finished agent with " +
+      "Agent({ resume: \"<id>\", prompt: \"Check the changes.\" }). Running agents notify you on completion.",
   ].filter(Boolean).join("\n");
 }

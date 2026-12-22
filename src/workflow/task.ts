@@ -473,6 +473,13 @@ export function formatWorkflowNotification(task: WorkflowTask, now = Date.now())
       agent.branch !== undefined ? `branch ${agent.branch}` : undefined,
       agent.worktreePath !== undefined ? `worktree kept at ${agent.worktreePath}` : undefined,
     ].filter(Boolean).join(" "));
+  // Why each null the script got was a null, which neither the summary's count
+  // nor the script's value says. Skips are the user's doing and stay out.
+  // Capped like the result: a failed fan-out would otherwise send every error.
+  const failures = collapse(task.workflowProgress).agents
+    .filter((agent) => agent.state === "error" && agent.skipped !== true)
+    .map((agent) => `[${agent.label}] failed: ${agent.error ?? "Agent failed."}`)
+    .join("\n");
   return [
     `<task-notification>`,
     `<task-id>${task.id}</task-id>`,
@@ -484,6 +491,9 @@ export function formatWorkflowNotification(task: WorkflowTask, now = Date.now())
     }</summary>`,
     `<result>${escapeXml(result.length > 4000 ? `${result.slice(0, 4000)}\n...(truncated)` : result)}</result>`,
     worktrees.length > 0 ? `<worktrees>\n${escapeXml(worktrees.join("\n"))}\n</worktrees>` : null,
+    failures.length > 0
+      ? `<failures>\n${escapeXml(failures.length > 4000 ? `${failures.slice(0, 4000)}\n...(truncated)` : failures)}\n</failures>`
+      : null,
     `<usage><total_tokens>${task.totalTokens}</total_tokens><tool_uses>${task.totalToolCalls}</tool_uses><duration_ms>${elapsedMs(task, now)}</duration_ms></usage>`,
     `</task-notification>`,
   ].filter(Boolean).join("\n");

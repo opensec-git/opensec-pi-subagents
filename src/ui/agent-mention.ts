@@ -46,6 +46,7 @@ import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } 
 import type { AgentManager } from "../agent-manager.js";
 import { handleBase, MENTION_TRIGGER } from "../mention.js";
 import type { AgentRecord, AgentTombstone } from "../types.js";
+import { sanitizeTerminalLine } from "./terminal-text.js";
 
 /**
  * One thing `@` can address, and what sending to it will do. `typeLabel` is the
@@ -187,7 +188,7 @@ function mentionItems(getRoster: () => MentionTarget[], line: string, cursorCol:
   const items: AutocompleteItem[] = [];
   for (const target of getRoster()) {
     if (!target.handle.toLowerCase().startsWith(typed)) continue;
-    items.push({ value: `@${target.handle}`, label: `@${target.handle}`, description: describeTarget(target) });
+    items.push({ value: `@${target.handle}`, label: `@${target.handle}`, description: sanitizeTerminalLine(describeTarget(target)) });
   }
   return items.length > 0 ? { items, prefix: `@${match[2]}` } : null;
 }

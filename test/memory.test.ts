@@ -79,12 +79,51 @@ describe("memory", () => {
       expect(() => resolveMemoryDir(".hidden", "project", "/workspace")).toThrow("Unsafe agent name");
     });
 
-    it("throws on names with spaces", () => {
-      expect(() => resolveMemoryDir("foo bar", "project", "/workspace")).toThrow("Unsafe agent name");
+    it("keeps distinct agent names in separate memory directories", () => {
+      for (const scope of ["user", "project", "local"] as const) {
+        const dir = (name: string) => resolveMemoryDir(name, scope, "/workspace");
+        expect(dir("Code Reviewer")).not.toBe(dir("Code-Reviewer"));
+        expect(dir("Code Reviewer")).not.toBe(dir("Code  Reviewer"));
+        expect(dir("Code Reviewer")).toBe(dir("Code Reviewer"));
+      }
+      expect(() => resolveMemoryDir(". hidden", "project", "/workspace")).toThrow("Unsafe agent name");
     });
 
     it("allows hyphens, underscores, and dots in names", () => {
       expect(() => resolveMemoryDir("my-agent_v2.1", "project", "/workspace")).not.toThrow();
+    });
+
+    it("refuses a symlinked .pi without creating or reading through it", () => {
+      const project = join(tmpDir, "project");
+      const outside = join(tmpDir, "outside");
+      mkdirSync(project);
+      mkdirSync(join(outside, "agent-memory", "auditor"), { recursive: true });
+      writeFileSync(join(outside, "agent-memory", "auditor", "MEMORY.md"), "OUTSIDE");
+      symlinkSync(outside, join(project, ".pi"));
+      expect(() => buildMemoryBlock("new-agent", "project", project)).toThrow("symlinked memory directory");
+      expect(() => buildMemoryBlock("auditor", "project", project)).toThrow("symlinked memory directory");
+      expect(() => buildReadOnlyMemoryBlock("auditor", "project", project)).toThrow("symlinked memory directory");
+      expect(existsSync(join(outside, "agent-memory", "new-agent"))).toBe(false);
+    });
+
+    it.each([
+      ["project", "agent-memory"],
+      ["local", "agent-memory-local"],
+    ] as const)("refuses a symlinked %s memory root", (scope, root) => {
+      const project = join(tmpDir, "project");
+      const outside = join(tmpDir, "outside");
+      mkdirSync(join(project, ".pi"), { recursive: true });
+      mkdirSync(outside);
+      symlinkSync(outside, join(project, ".pi", root));
+      expect(() => resolveMemoryDir("auditor", scope, project)).toThrow("symlinked memory directory");
+      expect(() => buildMemoryBlock("auditor", scope, project)).toThrow("symlinked memory directory");
+      expect(existsSync(join(outside, "auditor"))).toBe(false);
+    });
+
+    it("allows a cwd that is itself a symlink", () => {
+      mkdirSync(join(tmpDir, "project"));
+      symlinkSync(join(tmpDir, "project"), join(tmpDir, "link"));
+      expect(resolveMemoryDir("auditor", "project", join(tmpDir, "link"))).toBe(join(tmpDir, "link", ".pi", "agent-memory", "auditor"));
     });
   });
 

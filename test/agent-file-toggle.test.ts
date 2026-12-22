@@ -21,6 +21,7 @@ import {
   isDisabledContent,
   isEmptyStub,
   locateAgentFile,
+  newAgentFileName,
 } from "../src/agent-file-toggle.js";
 import { parseAgentFrontmatter } from "../src/custom-agents.js";
 
@@ -111,6 +112,26 @@ describe("disableInContent", () => {
     }
   });
 
+  it("rewrites an existing enabled: line instead of adding a second key", () => {
+    // A second `enabled:` key is a YAML error: the file is skipped, so a
+    // same-name agent from another location takes over while /agents reports
+    // the agent as disabled.
+    for (const src of [
+      "---\ndescription: Scout\nenabled: true\n---\n\nBody.\n",
+      "---\nenabled: true\ndescription: Scout\n# note\n---\n\nBody.\n",
+      "---\r\ndescription: Scout\r\nenabled:   true  \r\n---\r\n\r\nBody.\r\n",
+    ]) {
+      const { content, outcome } = disableInContent(src);
+      expect(outcome, JSON.stringify(src)).toBe("disabled");
+      expect(content.match(/^enabled:/gm), JSON.stringify(src)).toHaveLength(1);
+      expect(() => parseFrontmatter(content), JSON.stringify(src)).not.toThrow();
+      expect(loaderSeesDisabled(content), JSON.stringify(src)).toBe(true);
+      expect(isDisabledContent(content), JSON.stringify(src)).toBe(true);
+    }
+    expect(disableInContent("---\r\nenabled: true\r\n---\r\nBody\r\n").content)
+      .toBe("---\r\nenabled: false\r\n---\r\nBody\r\n");
+  });
+
   it("reports no-frontmatter rather than claiming success on a fence-less file", () => {
     const src = "Just a body, no frontmatter at all.\n";
     const { content, outcome } = disableInContent(src);
@@ -161,6 +182,15 @@ describe("parseAgentFrontmatter", () => {
 
     expect(parseAgentFrontmatter<Record<string, unknown>>(src))
       .toEqual(parseFrontmatter<Record<string, unknown>>(src));
+  });
+
+  it("refuses a duplicate key, as pi's YAML parser does", () => {
+    // The fast path used to keep the last value, so the same file was enabled
+    // here and unparseable wherever pi's own parser read it.
+    const src = "---\ndescription: Scout\nenabled: false\nenabled: true\n---\n\nBody.\n";
+
+    expect(() => parseFrontmatter(src)).toThrow();
+    expect(() => parseAgentFrontmatter(src)).toThrow();
   });
 });
 
@@ -418,4 +448,38 @@ describe("buildNewAgentFile", () => {
     const content = buildNewAgentFile({ ...base, systemPrompt: "Line 1.\n\nLine 2." });
     expect(parseFrontmatter<Record<string, unknown>>(content).body).toBe("Line 1.\n\nLine 2.");
   });
+
+  it("keeps custom tools containing a # or a colon-space", () => {
+    // The custom-tools prompt is free text: `#` opened a comment and truncated
+    // the list, and `: ` made the file unparseable.
+    for (const tools of ["read, bash # later", "read, ext:mcp: x"]) {
+      const content = buildNewAgentFile({ ...base, tools });
+      expect(() => parse(content), tools).not.toThrow();
+      expect(parse(content).tools, tools).toBe(tools);
+      expect(parseAgentFrontmatter<Record<string, unknown>>(content).frontmatter.tools, tools).toBe(tools);
+    }
+  });
+});
+
+describe("newAgentFileName", () => {
+  it("accepts a plain name and drops a typed .md suffix", () => {
+    expect(newAgentFileName("code-reviewer")).toEqual({ fileName: "code-reviewer.md" });
+    expect(newAgentFileName("  scout_v2.1  ")).toEqual({ fileName: "scout_v2.1.md" });
+    expect(newAgentFileName("scout.md")).toEqual({ fileName: "scout.md" });
+  });
+
+  it("refuses names that are not one plain filename", () => {
+    // `a/b` threw ENOENT out of the command, `../x` wrote outside the agents
+    // folder, and a space contradicts the prompt's own "no spaces".
+    for (const name of ["a/b", "../x", "..", ".hidden", "a\\b", "code reviewer", "my:agent", ".md", "x".repeat(129)]) {
+      expect(newAgentFileName(name), JSON.stringify(name)).toHaveProperty("error");
+    }
+  });
+});
+
+it.each(['"enabled": true', "enabled : true", "'enabled' : true # note"])("round trips %s without a duplicate YAML key", line => {
+  const original = '---\nname: scanner\n' + line + '\n---\nBody';
+  const disabled = disableInContent(original);
+  expect(isDisabledContent(disabled.content)).toBe(true);
+  expect(enableInContent(disabled.content).content).toBe("---\nname: scanner\n---\nBody");
 });

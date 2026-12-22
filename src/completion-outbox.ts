@@ -71,6 +71,17 @@ export class CompletionOutbox {
   }
 
   /** The agent's result was read: it must not also be notified. */
+  /** Deliver just the previous run before its id is reused by a resume. */
+  deliverPending(id: string): void {
+    const item = this.idToItem.get(id);
+    if (!item) return;
+    const message = item.build([id]);
+    try {
+      this.send(message);
+      this.cancel(id);
+    } catch { /* leave it pending for the next flush */ }
+  }
+
   cancel(id: string): void {
     const item = this.idToItem.get(id);
     if (!item) return;

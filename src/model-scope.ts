@@ -12,7 +12,8 @@ import { isModelInScope, type ModelRegistryRef, readEnabledModels, resolveEnable
 /**
  * When enabled, subagent model choices are validated against `enabledModels`
  * from pi's settings — both global `<agentDir>/settings.json` and project-local
- * `<cwd>/.pi/settings.json` (project overrides global). Off by default; opt-in
+ * `<cwd>/.pi/settings.json` (project overrides global; read only in a project
+ * Pi trusts). Off by default; opt-in
  * via `/agents → Settings`. See the SubagentsSettings.scopeModels docstring for
  * the hard-error vs warn-and-proceed policy and its rationale.
  */
@@ -41,6 +42,8 @@ export type ModelScopeVerdict =
 export function checkModelScope(args: {
   model: { provider: string; id: string } | undefined;
   cwd: string;
+  /** Pi's trust decision for the session (`isProjectTrustedBy`): gates the project's `enabledModels`. */
+  projectTrusted: boolean;
   modelRegistry: ModelRegistryRef;
   /** True when the model came from the tool call rather than frontmatter. */
   callerSupplied: boolean;
@@ -49,10 +52,10 @@ export function checkModelScope(args: {
   /** The raw `model:` input, when there was one. */
   modelInput?: string;
 }): ModelScopeVerdict {
-  const { model, cwd, modelRegistry, callerSupplied, agentLabel, modelInput } = args;
+  const { model, cwd, projectTrusted, modelRegistry, callerSupplied, agentLabel, modelInput } = args;
   if (!scopeModelsEnabled || !model) return { kind: "ok" };
 
-  const allowed = resolveEnabledModels(readEnabledModels(cwd), modelRegistry, cwd);
+  const allowed = resolveEnabledModels(readEnabledModels(cwd, projectTrusted), modelRegistry);
   if (!allowed || isModelInScope(model, allowed)) return { kind: "ok" };
 
   if (callerSupplied) {

@@ -51,7 +51,8 @@
  *   - it is called with no tool-call id. The clone's turn produces one, but the
  *     real session never issued it, and a `<tool-use-id>` pointing at nothing
  *     is exactly the bug the mention-resume path had to fix;
- *   - and it is forced into the background. A foreground agent returns its
+ *   - and it is forced into the background, even for an agent whose file sets
+ *     `run_in_background: false`. A foreground agent returns its
  *     answer as the tool result and is marked `resultConsumed` so no completion
  *     notification is sent — correct when the caller is the real conversation,
  *     silent loss when the caller is a fork about to be discarded. Background
@@ -70,6 +71,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { runInChildSessionContext } from "./child-context.js";
+import { FORCE_BACKGROUND } from "./invocation-config.js";
 import { agentMentionReminder } from "./mention.js";
 import type { SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
@@ -126,9 +128,11 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
       // false, and a foreground agent answers through its TOOL RESULT — which
       // here is delivered into a session that is disposed moments later, so the
       // agent would run, appear in the widget and the fleet, and reach nobody.
+      // FORCE_BACKGROUND also outranks an agent file's `run_in_background: false`,
+      // which `run_in_background` alone does not.
       return agentTool.execute(
         undefined as never,
-        { ...(params as Record<string, unknown>), run_in_background: true } as typeof params,
+        { ...(params as Record<string, unknown>), run_in_background: true, [FORCE_BACKGROUND]: true } as typeof params,
         signal,
         onUpdate,
         // Pi 1.0 types tool contexts as ExtensionToolContext (adds `tools` /

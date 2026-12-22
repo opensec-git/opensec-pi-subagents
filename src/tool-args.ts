@@ -70,7 +70,7 @@ export const RESULT_ARG_SHAPE: ToolArgShape = {
 
 export const LIST_ARG_SHAPE: ToolArgShape = {
   strings: ["status"],
-  numbers: ["limit"],
+  numbers: ["limit", "offset"],
 };
 
 export const STEER_ARG_SHAPE: ToolArgShape = {
@@ -150,6 +150,12 @@ export function repairToolArgs(raw: unknown, shape: ToolArgShape): unknown {
       out[field] = String(value);
       changed = true;
     }
+  }
+  // A resume without a new label keeps the conversation's last description.
+  // Fresh calls still require a description and every call needs a prompt.
+  if (shape === AGENT_ARG_SHAPE && typeof out.resume === "string" && out.resume.trim() && out.description == null) {
+    out.description = "";
+    changed = true;
   }
   for (const field of shape.defaultBlank ?? []) {
     if (out[field] === undefined || out[field] === null) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeModel, type ModelRegistry, resolveModel, resolveModelDetailed, unresolvedModelNote, unresolvedReason } from "../src/model-resolver.js";
+import { describeModel, type ModelRegistry, resolveModel, resolveModelDetailed, splitThinkingSuffix, unresolvedModelNote, unresolvedReason } from "../src/model-resolver.js";
 
 // Mock model entries matching typical pi model registry shape
 const MODELS = [
@@ -329,13 +329,21 @@ describe("resolveModel", () => {
       expect(resolveModel("haiku", makeRegistry(ANTHROPIC))).toEqual(ANTHROPIC[1]);
     });
 
-    it("breaks a score tie by id, not by registry order", () => {
+    it("breaks a score tie by the highest version, not by registry order", () => {
       const tied = [
-        { id: "claude-haiku-b", name: "B", provider: "anthropic" },
-        { id: "claude-haiku-a", name: "A", provider: "anthropic" },
+        { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" },
+        { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", provider: "anthropic" },
       ];
       expect(resolveModel("haiku", makeRegistry(tied))).toEqual(tied[1]);
       expect(resolveModel("haiku", makeRegistry([...tied].reverse()))).toEqual(tied[1]);
+    });
+
+    it("still takes the tightest match before the highest version", () => {
+      const sonnets = [
+        { id: "claude-sonnet-5", name: "Claude Sonnet 5", provider: "anthropic" },
+        { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: "anthropic" },
+      ];
+      expect(resolveModel("sonnet", makeRegistry(sonnets))).toEqual(sonnets[0]);
     });
 
     it("'haiku' across anthropic and openrouter follows an anthropic parent", () => {
@@ -361,12 +369,87 @@ describe("resolveModel", () => {
     });
   });
 
+  describe("a registered model id resolves only to that model", () => {
+    // The catalog the audit's probe used: the pinned provider is registered but
+    // has no auth, and the available models only look like the pins.
+    const GLM = { id: "glm-5.3", name: "GLM 5.3", provider: "opencode-go" };
+    const GLM_FLASH = { id: "glm-5.3-flash:cloud", name: "GLM 5.3 Flash", provider: "ollama-cloud" };
+    const BEDROCK_OPUS_41 = { id: "us.anthropic.claude-opus-4-1-20250805-v1:0", name: "Claude Opus 4.1 (US)", provider: "amazon-bedrock" };
+    const probe = makeRegistry([GLM, GLM_FLASH, BEDROCK_OPUS_41], [GLM_FLASH, BEDROCK_OPUS_41]);
+
+    it.each([
+      "opencode-go/glm-5.3",
+      "glm-5.3",
+      "anthropic/claude-opus-4-5",
+      "claude-opus-5",
+    ])("does not run a lookalike for %s", (pin) => {
+      expect(resolveModelDetailed(pin, probe)).toMatchObject({ ok: false, reason: "not-found" });
+    });
+
+    it("says why a registered pin did not resolve", () => {
+      expect(resolveModel("opencode-go/glm-5.3", probe)).toContain(
+        'Model not found: "opencode-go/glm-5.3".\n\n"opencode-go/glm-5.3" is a registered model, but no provider with auth configured serves it '
+          + "(or auth was configured after this session started). A similarly named model is not used in its place.",
+      );
+    });
+
+    it("does not swap gpt-4o for gpt-4o-mini", () => {
+      const gpt4o = { id: "gpt-4o", name: "GPT-4o", provider: "openai" };
+      const mini = { id: "gpt-4o-mini", name: "GPT-4o mini", provider: "openai" };
+      expect(typeof resolveModel("openai/gpt-4o", makeRegistry([gpt4o, mini], [mini]))).toBe("string");
+    });
+
+    it("keeps two dated snapshots apart", () => {
+      const june = { id: "claude-3-5-sonnet-20240620", name: "Claude Sonnet 3.5", provider: "anthropic" };
+      const october = { id: "claude-3-5-sonnet-20241022", name: "Claude Sonnet 3.5", provider: "anthropic" };
+      expect(typeof resolveModel("anthropic/claude-3-5-sonnet-20240620", makeRegistry([june, october], [october]))).toBe("string");
+    });
+
+    it("keeps Bedrock ids that differ only by a revision apart", () => {
+      const v20 = { id: "anthropic.claude-v2", name: "Claude 2", provider: "amazon-bedrock" };
+      const v21 = { id: "anthropic.claude-v2:1", name: "Claude 2.1", provider: "amazon-bedrock" };
+      expect(typeof resolveModel("amazon-bedrock/anthropic.claude-v2", makeRegistry([v20, v21], [v21]))).toBe("string");
+    });
+
+    it("resolves the same model under Bedrock's spelling, preferring an id not bound to a region", () => {
+      const anthropic = { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" };
+      // "au." sorts before "global.", so only the region rule puts global first.
+      const au = { id: "au.anthropic.claude-opus-4-6-v1", name: "Claude Opus 4.6 (AU)", provider: "amazon-bedrock" };
+      const global = { id: "global.anthropic.claude-opus-4-6-v1", name: "Claude Opus 4.6 (Global)", provider: "amazon-bedrock" };
+      expect(resolveModel("anthropic/claude-opus-4-6", makeRegistry([anthropic, au, global], [au, global]))).toEqual(global);
+      const haiku = { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" };
+      const bedrockHaiku = { id: "eu.anthropic.claude-haiku-4-5-20251001-v1:0", name: "Claude Haiku 4.5 (EU)", provider: "amazon-bedrock" };
+      expect(resolveModel("anthropic/claude-haiku-4-5", makeRegistry([haiku, bedrockHaiku], [bedrockHaiku]))).toEqual(bedrockHaiku);
+    });
+
+    it("prefers the exact spelling over the same model from another provider", () => {
+      const anthropic = { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" };
+      const bedrock = { id: "global.anthropic.claude-opus-4-6-v1", name: "Claude Opus 4.6", provider: "amazon-bedrock" };
+      expect(resolveModel("claude-opus-4-6", makeRegistry([anthropic, bedrock]), "openai")).toEqual(anthropic);
+    });
+  });
+
   describe("empty registry", () => {
     it("returns error with empty available list", () => {
       const result = resolveModel("haiku", makeRegistry([]));
       expect(typeof result).toBe("string");
       expect(result).toContain("Model not found");
     });
+  });
+});
+
+describe("splitThinkingSuffix", () => {
+  it("splits a valid level off a pin", () => {
+    expect(splitThinkingSuffix("anthropic/claude-sonnet-4-6:high")).toEqual({ model: "anthropic/claude-sonnet-4-6", thinking: "high" });
+    expect(splitThinkingSuffix("claude-opus-4-6:max")).toEqual({ model: "claude-opus-4-6", thinking: "max" });
+  });
+
+  it("leaves a tag or revision that is not a level in the id", () => {
+    expect(splitThinkingSuffix("ollama-cloud/glm-5.3-flash:cloud")).toEqual({ model: "ollama-cloud/glm-5.3-flash:cloud" });
+    expect(splitThinkingSuffix("amazon-bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0")).toEqual({
+      model: "amazon-bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0",
+    });
+    expect(splitThinkingSuffix("haiku")).toEqual({ model: "haiku" });
   });
 });
 
@@ -380,4 +463,26 @@ describe("describeModel", () => {
     expect(describeModel({ provider: "openai-codex", id: "gpt-5.6-sol" }))
       .toEqual({ modelName: "gpt-5.6-sol", modelId: "openai-codex/gpt-5.6-sol" });
   });
+});
+
+// Upstream #480. The requested model exists in the catalog but is unavailable.
+it("does not replace a registered model with its flash variant on another provider", () => {
+  const pinned = { provider: "opencode-go", id: "glm-5.3", name: "GLM 5.3" };
+  const variant = { provider: "ollama-cloud", id: "glm-5.3-flash:cloud", name: "GLM 5.3 Flash" };
+  const catalog = [pinned, variant];
+  const result = resolveModel("opencode-go/glm-5.3", {
+    getAll: () => catalog,
+    getAvailable: () => [variant],
+    find: (provider, id) => catalog.find(m => m.provider === provider && m.id === id),
+  });
+  expect(typeof result === "string" ? "unresolved" : result.id).toBe("unresolved");
+});
+
+it("does not substitute another vendor's same-named gateway model", () => {
+  const a = { provider: "gateway", id: "vendorA/reviewer-7b", name: "Reviewer A" };
+  const b = { provider: "other", id: "vendorB/reviewer-7b", name: "Reviewer B" };
+  expect(resolveModelDetailed(a.id, makeRegistry([a, b], [b])).ok).toBe(false);
+  for (const catalog of [[a, b], [b]]) {
+    expect(resolveModelDetailed("gateway/vendorA/reviewer-7b", makeRegistry(catalog, [b])).ok).toBe(false);
+  }
 });

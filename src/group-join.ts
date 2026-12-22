@@ -108,7 +108,7 @@ export class GroupJoinManager {
 
     // Clean up agentToGroup for delivered agents (they won't complete again)
     for (const id of group.completedRecords.keys()) {
-      this.agentToGroup.delete(id);
+      if (this.agentToGroup.get(id) === group.groupId) this.agentToGroup.delete(id);
     }
 
     // Deliver what we have
@@ -135,7 +135,7 @@ export class GroupJoinManager {
     const group = this.groups.get(groupId);
     if (!group) return;
     for (const id of group.agentIds) {
-      this.agentToGroup.delete(id);
+      if (this.agentToGroup.get(id) === group.groupId) this.agentToGroup.delete(id);
     }
     this.groups.delete(groupId);
   }

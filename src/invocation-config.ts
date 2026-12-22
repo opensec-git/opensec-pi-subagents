@@ -1,3 +1,4 @@
+import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { AgentConfig, IsolationMode, JoinMode, ThinkingLevel } from "./types.js";
 
@@ -15,7 +16,7 @@ import type { AgentConfig, IsolationMode, JoinMode, ThinkingLevel } from "./type
  * obvious one to reach for.
  *
  * The wording tracks Claude Code's own `isolation` parameter, whose phrasing
- * models have the most exposure to: one description on the union rather than
+ * models have the most exposure to: one description on the enum rather than
  * per-value ones, opening "Isolation mode.", then a sentence per value in
  * schema order, each with its caveats in a trailing parenthetical. Two clauses
  * are ours, because our shape is not theirs — `"off"` has no counterpart there
@@ -24,10 +25,17 @@ import type { AgentConfig, IsolationMode, JoinMode, ThinkingLevel } from "./type
  * #231 fell into. Deliberately absent is any "only use a worktree when…"
  * restriction: Claude Code's `Agent` tool states the capability and stops, and
  * a second legal value is what lets a model decline one, not being told to.
+ *
+ * Serialized as a plain string enum (pi-ai's `StringEnum`), not a union of
+ * literals. `Type.Union` of `Type.Literal`s becomes an `anyOf` of `const`
+ * branches, which pi's own extension guide flags as not working with Google. In
+ * #467 a relay in front of Gemini rejected it with a 400 once a top-level `type`
+ * sat beside that `anyOf`; since the tool definition goes out with every
+ * request, every turn failed. `{ type: "string", enum }` passed.
  */
 const isolationParamShape = {
   isolation: Type.Optional(
-    Type.Union([Type.Literal("off"), Type.Literal("worktree")], {
+    StringEnum(["off", "worktree"] as const, {
       description:
         'Isolation mode. Default "off". "off" runs the agent in the current checkout, the same as omitting the field. "worktree" creates a temporary git worktree so the agent works on an isolated copy of the repo (a copy cannot see uncommitted or staged changes in the main checkout).',
     }),
@@ -74,7 +82,16 @@ let allowModelOverride = false;
 export function isModelOverrideAllowed(): boolean { return allowModelOverride; }
 export function setModelOverrideAllowed(b: boolean): void { allowModelOverride = b; }
 
+/**
+ * Marks a spawn that must run in the background whatever the agent file says.
+ * A symbol, so a model's JSON arguments can never carry it. Set only by the
+ * mention clone (mention-clone.ts), whose session is discarded right after the
+ * call: a foreground result would be returned to it and reach nobody.
+ */
+export const FORCE_BACKGROUND: unique symbol = Symbol("pi-subagents:force-background");
+
 interface AgentInvocationParams {
+  [FORCE_BACKGROUND]?: boolean;
   /**
    * Untyped like `isolation` below: the tool schemas offer these only under
    * `allowModelOverride`, which erases the inferred type, and RPC payloads
@@ -109,10 +126,9 @@ interface ResolveOptions {
    * What an unqualified spawn means — neither the call nor the agent file said.
    *
    * Top-level callers pass the `backgroundByDefault` setting (default `true`,
-   * following Claude Code). Nested callers pass `false` unconditionally: a
-   * detached child is killed by `abortOwnedChildren` when its parent settles
-   * and has no notification path of its own, so backgrounding one loses its
-   * work. Both call sites pass it explicitly; the `false` fallback only covers
+   * following Claude Code). Nested calls default to foreground. Background
+   * children report to their parent before it finishes. Both callers pass
+   * the default explicitly, so the `false` fallback only covers
    * a caller that supplies no options at all, which in-tree means tests.
    */
   defaultRunInBackground?: boolean;
@@ -178,7 +194,8 @@ export function resolveAgentInvocationConfig(
     thinking: (agentConfig?.thinking ?? params.thinking) as ThinkingLevel | undefined,
     maxTurns: agentConfig?.maxTurns ?? params.max_turns,
     inheritContext: agentConfig?.inheritContext ?? params.inherit_context ?? false,
-    runInBackground: agentConfig?.runInBackground ?? params.run_in_background ?? opts?.defaultRunInBackground ?? false,
+    runInBackground: rawParams[FORCE_BACKGROUND] === true
+      || (agentConfig?.runInBackground ?? params.run_in_background ?? opts?.defaultRunInBackground ?? false),
     isolated: agentConfig?.isolated ?? params.isolated ?? false,
     isolation,
     // Undefined rather than an empty object when nothing was overridden: callers

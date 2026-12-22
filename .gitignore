@@ -3,6 +3,8 @@ node_modules/
 
 # Build outputs
 dist/
+dist-bun/
+publish/
 build/
 *.tsbuildinfo
 plan/

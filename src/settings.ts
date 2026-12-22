@@ -61,9 +61,8 @@ export interface SubagentsSettings {
    * returned its result inline.
    *
    * Top-level only. Nested spawns (a subagent spawning its own) always default
-   * to foreground regardless of this setting — see `nested-tools.ts`, where a
-   * detached child would be killed by `abortOwnedChildren` when its parent
-   * settles, with no notification path to deliver its result.
+   * to foreground regardless of this setting. Explicit background children
+   * report to their parent before it returns.
    *
    * An explicit `run_in_background` on the call, or in the agent file's
    * frontmatter, overrides this in both directions; the setting only decides

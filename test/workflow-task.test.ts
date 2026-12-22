@@ -149,6 +149,43 @@ describe("the completion notification", () => {
   });
 });
 
+describe("the completion notification's failures", () => {
+  it("says why each agent failed, and leaves skips out", () => {
+    const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
+    task.workflowProgress.push(
+      { type: "workflow_agent", index: 0, label: "scan", state: "start" },
+      { type: "workflow_agent", index: 0, label: "scan", state: "error", error: 'Unknown or disabled agent type: "general-purpose".' },
+      { type: "workflow_agent", index: 1, label: "skipped", state: "error", skipped: true, error: "Skipped by user." },
+      { type: "workflow_agent", index: 2, label: "read", state: "done" },
+    );
+    completeWorkflowTask(task, { status: "completed", value: null, meta: { name: "w", description: "d" }, agentCount: 3, replayedCount: 0 } as never);
+
+    const text = formatWorkflowNotification(task, 2_000);
+    expect(text).toContain('<failures>\n[scan] failed: Unknown or disabled agent type: "general-purpose".\n</failures>');
+    expect(text).not.toContain("Skipped by user");
+  });
+
+  it("caps the failures block like the result", () => {
+    const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
+    for (let index = 0; index < 50; index++) {
+      task.workflowProgress.push({ type: "workflow_agent", index, label: `a${index}`, state: "error", error: "x".repeat(1_000) });
+    }
+    completeWorkflowTask(task, { status: "completed", value: null, meta: { name: "w", description: "d" }, agentCount: 50, replayedCount: 0 } as never);
+
+    const block = /<failures>\n([\s\S]*)\n<\/failures>/.exec(formatWorkflowNotification(task, 2_000))?.[1] ?? "";
+    expect(block.startsWith("[a0] failed: x")).toBe(true);
+    expect(block.endsWith("\n...(truncated)")).toBe(true);
+    expect(block.length).toBeLessThan(4_100);
+  });
+
+  it("has no failures block when nothing failed", () => {
+    const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
+    task.workflowProgress.push({ type: "workflow_agent", index: 0, label: "read", state: "done" });
+    completeWorkflowTask(task, { status: "completed", value: null, meta: { name: "w", description: "d" }, agentCount: 1, replayedCount: 0 } as never);
+    expect(formatWorkflowNotification(task, 2_000)).not.toContain("<failures>");
+  });
+});
+
 describe("resolving resumeFromRunId", () => {
   const persisted = vi.fn((id: string) => (id === "wf_0123456789ab" ? { journalPath: `/t/${id}.workflow.jsonl`, scriptPath: `/t/${id}.workflow.js` } : undefined));
 

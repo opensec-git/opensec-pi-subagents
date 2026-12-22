@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Explore handles read-only code reviews and research.** It follows references across files, checks tests and reports evidence with line numbers. Its tools remain limited to `read`, `grep`, `find` and `ls`.
+
+### Fixed
+
+- Keep evicted agents scoped to the parent session that owns them.
+- Resolve exact IDs before names and reserve IDs during alias allocation.
+- Return the latest workflow answer after resuming a structured child.
+- Bound saved results to the latest request even after an empty or failed resume, including large sessions.
+- Deliver a held completion before a resume reuses its record and preserve grouped results on shutdown.
+- Record a failed scheduled launch as an error even when worktree setup fails immediately.
+- Wait for unread nested results on launch and resume, including explicit result reads ([upstream #476](https://github.com/tintinweb/pi-subagents/pull/476)).
+- Retain finished nested records while their parent remains in memory ([upstream #475](https://github.com/tintinweb/pi-subagents/issues/475)).
+- Treat an internal child abort as a failure and skip its structured retry ([upstream #494](https://github.com/tintinweb/pi-subagents/issues/494)).
+- Count tokens spent on retried workflow attempts ([upstream #453](https://github.com/tintinweb/pi-subagents/pull/453)).
+- Refresh agent definitions at workflow start ([upstream #483](https://github.com/tintinweb/pi-subagents/issues/483)).
+- Serialize isolation as a plain string enum ([upstream #469](https://github.com/tintinweb/pi-subagents/pull/469), thanks to Vadim Didenko).
+- Keep registered model IDs distinct from similar variants (adapted from [upstream #510](https://github.com/tintinweb/pi-subagents/pull/510)).
+- Start the output transcript for live foreground resumes and refresh the manager's ordering on each start.
+- Show assigned aliases with IDs in results, notifications and listings. Accept printed `@` handles across tools.
+- Accept `Agent({ resume, prompt })` and update the task label when a new description is provided.
+- Report queued agents as busy and mark unavailable sessions in `list_subagents`.
+- Detect activity changes in repeat listings and support `offset` for results older than the maximum page size.
+- Refresh tool descriptions when agent files change and reflect enabled roles, workflow controls and foreground defaults.
+- **Bun packaging works in paths with spaces.** The local package retains the repository's scoped name and restricted access setting (#13).
+- **Tool and RPC documentation** covers headless waits, stop replies, workflow controls and listing offsets (#14).
+- **Respect project trust** when reading project memory and model settings. Reject symlinked project memory roots (#15).
+- **Keep terminal rows intact** for custom display names, agent descriptions, workflow labels and result text (#16).
+- **Report whether stopped RPC work settled**, including nested runs and watchdog-detached prompts. Steer events also cover the viewer (#17).
+- **Prevent overlapping schedule fires after reload** and enforce the minimum cron interval (#18).
+- **Keep model pins distinct** across vendor namespaces and dated snapshots. Parse thinking suffixes in agent files (#19).
+- **Include retry costs in workflow progress**, keep stage failures visible and stop pipelines on null results (#20).
+- **Keep final failures visible across compaction** and report invalid structured responses (#21).
+- **Protect run completion from lifecycle races.** Respect terminal failures when draining late steering messages and retain pending results during shutdown (#22).
+- **Save child sessions under their parent.** Forked parents resume from the saved child checkpoint when available (#23).
+- **Deliver headless mentions and workflow-file results** to the parent (#24).
+- **Keep custom agent memory separate** for names containing spaces or punctuation. Toggle quoted YAML keys without creating duplicates (#25).
+- **Keep resumed agents in their new group** when an earlier group finishes or times out (#26).
+- **Refresh model guidance** for role changes and use a plain string enum for list filters (#27).
+
 ## [0.21.2] - 2026-12-20
 
 ### Added

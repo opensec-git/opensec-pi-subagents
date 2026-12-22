@@ -20,7 +20,7 @@
  *   discarding their comments, key order, and quoting. So the edits are line-wise
  *   and preserve everything they don't touch.
  *
- * That leaves removal best-effort: it recognizes a lowercase bare `false`, and
+ * That leaves removal best-effort: it recognizes single-line boolean values, and
  * reports `changed: false` for the spellings it cannot rewrite, so the caller
  * refuses honestly rather than announcing a change it did not make.
  */
@@ -29,6 +29,7 @@ import { existsSync } from "node:fs";
 import { join, sep } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { parseAgentFrontmatter } from "./custom-agents.js";
+import { isUnsafeName } from "./memory.js";
 import type { AgentConfig } from "./types.js";
 
 export type AgentFileLocation = "project" | "workspace" | "personal";
@@ -96,7 +97,9 @@ function classifyAgentDir(path: string, cwd: string): AgentFileLocation {
 export type DisableOutcome = "disabled" | "already-disabled" | "no-frontmatter";
 
 /** A line that sets `enabled: false`, ignoring trailing whitespace / CR. */
-const ENABLED_FALSE = /^enabled:[ \t]*false[ \t]*$/;
+const ENABLED_FALSE = /^(?:enabled|"enabled"|'enabled')[ \t]*:[ \t]*(?:false|False|FALSE)[ \t]*(?:#.*)?$/;
+/** A line that sets `enabled:` to anything. */
+const ENABLED_ANY = /^(?:enabled|"enabled"|'enabled')[ \t]*:(?=\s|$)/;
 /** An opening or closing `---` fence line. */
 const FENCE = /^---[ \t]*$/;
 
@@ -146,7 +149,9 @@ export function isDisabledContent(content: string): boolean {
 }
 
 /**
- * Add `enabled: false` to a file's frontmatter.
+ * Set `enabled: false` in a file's frontmatter: rewrite an existing `enabled:`
+ * line (`enabled: true`), or add one. A second `enabled:` key is a YAML error,
+ * and an unparseable file is skipped, so a same-name agent would take over.
  *
  * `outcome` distinguishes a real edit from a no-op so the caller can report
  * honestly instead of unconditionally claiming success.
@@ -155,9 +160,18 @@ export function disableInContent(content: string): { content: string; outcome: D
   const block = splitFrontmatter(content);
   if (!block) return { content, outcome: "no-frontmatter" };
   if (isDisabledContent(content)) return { content, outcome: "already-disabled" };
-  const lines = [...block.lines];
-  lines.splice(1, 0, `enabled: false${block.eol}`);
-  return { content: lines.join(""), outcome: "disabled" };
+  let rewrote = false;
+  const lines = block.lines.map((l, i) => {
+    if (i === 0 || i >= block.closeIdx || !ENABLED_ANY.test(l)) return l;
+    rewrote = true;
+    return `enabled: false${l.endsWith("\r\n") ? "\r\n" : "\n"}`;
+  });
+  if (!rewrote) lines.splice(1, 0, `enabled: false${block.eol}`);
+  const updated = lines.join("");
+  // Unusual YAML (e.g. a flow map) may not have a key we can edit
+  // line-by-line. Never replace the file with an invalid declaration.
+  if (!isDisabledContent(updated)) return { content, outcome: "no-frontmatter" };
+  return { content: updated, outcome: "disabled" };
 }
 
 /**
@@ -171,6 +185,7 @@ export function disableInContent(content: string): { content: string; outcome: D
 export function enableInContent(content: string): { content: string; changed: boolean } {
   const block = splitFrontmatter(content);
   if (!block) return { content, changed: false };
+  if (!isDisabledContent(content)) return { content, changed: false };
   const kept = block.lines.filter(
     (l, i) => !(i > 0 && i < block.closeIdx && ENABLED_FALSE.test(l.replace(/\r?\n$/, ""))),
   );
@@ -207,20 +222,33 @@ export interface NewAgentInput {
  * ("audit #security") opens a comment and truncates the value. `model` can
  * carry a colon too — pi accepts a `provider/model:thinking` suffix.
  *
- * `tools` and `thinking` are not quoted: both are chosen from fixed menus, and
- * `tools` is a CSV that must stay a bare scalar for the loader's parser.
+ * `tools` is quoted for the same reason: "custom..." takes free text. Only
+ * `thinking` is written bare, since it comes from a fixed menu.
  */
 export function buildNewAgentFile(input: NewAgentInput): string {
   const modelLine = input.model ? `\nmodel: ${JSON.stringify(input.model)}` : "";
   const thinkingLine = input.thinking ? `\nthinking: ${input.thinking}` : "";
   return `---
 description: ${JSON.stringify(input.description)}
-tools: ${input.tools}${modelLine}${thinkingLine}
+tools: ${JSON.stringify(input.tools)}${modelLine}${thinkingLine}
 prompt_mode: replace
 ---
 
 ${input.systemPrompt}
 `;
+}
+
+/**
+ * The file the create wizard writes for a typed agent name: one plain filename
+ * (letters, digits, `.`, `_`, `-`, starting with a letter or digit), so the
+ * file lands in the chosen agents folder. A typed `.md` suffix is dropped.
+ */
+export function newAgentFileName(input: string): { fileName: string } | { error: string } {
+  const name = input.trim().replace(/\.md$/i, "");
+  if (isUnsafeName(name)) {
+    return { error: `Invalid agent name "${input}": use letters, digits, ".", "_" and "-", starting with a letter or digit.` };
+  }
+  return { fileName: `${name}.md` };
 }
 
 /** Render a built-in tool list as a `tools:` frontmatter value. */

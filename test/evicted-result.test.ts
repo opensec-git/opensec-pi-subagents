@@ -61,6 +61,17 @@ function childSession(dir: string, ...turns: unknown[]): string {
 }
 
 describe("readSavedResult", () => {
+  it("reads a fork's checkpoint even after the parent advances past the tail window", () => {
+    hermetic = hermeticDir();
+    const path = childSession(hermetic.dir, assistant("original answer"));
+    const session = SessionManager.open(path);
+    const checkpoint = session.getLeafId()!;
+    session.appendMessage({ role: "user", content: "later", timestamp: Date.now() });
+    session.appendMessage(assistant("x".repeat(100_000)));
+    expect(readSavedResult(path, checkpoint)).toMatchObject({ text: "original answer" });
+    expect(readSavedResult(path, "gone")).toContain("missing");
+  });
+
   it("reads the last assistant text and the model the session ran on", () => {
     hermetic = hermeticDir();
     const path = childSession(hermetic.dir, assistant("first look"), assistant("THE FINAL REPORT"));
@@ -79,6 +90,54 @@ describe("readSavedResult", () => {
       assistant("", { stopReason: "error", errorMessage: "overloaded" }),
     );
     expect(readSavedResult(path)).toMatchObject({ text: "got halfway", error: "overloaded" });
+  });
+
+  // A resumed agent's file holds every run. Its last run starts at the last
+  // user prompt; nothing before that is this run's answer or failure.
+  describe.each([
+    ["a small file (full parse)", ""],
+    ["a large file (tail scan)", "x".repeat(70_000)],
+  ])("stops at the last prompt in %s", (_label, padding) => {
+    /** Two runs: a completed first one, then a resume ending on `last`. */
+    function resumedSession(dir: string, last: unknown): string {
+      const manager = SessionManager.create(dir, dir);
+      if (padding) manager.appendMessage({ role: "user", content: padding, timestamp: Date.now() } as never);
+      manager.appendModelChange("anthropic", "claude-haiku-4-5");
+      manager.appendThinkingLevelChange("low");
+      manager.appendMessage({ role: "user", content: "first task", timestamp: Date.now() } as never);
+      manager.appendMessage(assistant("OLD ANSWER FROM RUN 1"));
+      manager.appendMessage({ role: "user", content: "resumed task", timestamp: Date.now() } as never);
+      if (last !== undefined) manager.appendMessage(last as never);
+      const path = manager.getSessionFile() as string;
+      expect(statSync(path).size > 65_536).toBe(padding !== "");
+      return path;
+    }
+
+    it("a resume that failed empty reports its own error and no text", () => {
+      hermetic = hermeticDir();
+      const path = resumedSession(hermetic.dir, assistant("", { stopReason: "error", errorMessage: "overloaded" }));
+      expect(readSavedResult(path)).toEqual({ text: "", error: "overloaded", model: "anthropic/claude-haiku-4-5", thinking: "low" });
+    });
+
+    it("a resume that completed empty reports no text", () => {
+      hermetic = hermeticDir();
+      const path = resumedSession(hermetic.dir, assistant(""));
+      expect(readSavedResult(path)).toEqual({ text: "", model: "anthropic/claude-haiku-4-5", thinking: "low" });
+    });
+
+    it("a resume that never answered does not inherit the first run's error", () => {
+      hermetic = hermeticDir();
+      const manager = SessionManager.create(hermetic.dir, hermetic.dir);
+      if (padding) manager.appendMessage({ role: "user", content: padding, timestamp: Date.now() } as never);
+      manager.appendModelChange("anthropic", "claude-haiku-4-5");
+      manager.appendThinkingLevelChange("low");
+      manager.appendMessage({ role: "user", content: "first task", timestamp: Date.now() } as never);
+      manager.appendMessage(assistant("", { stopReason: "error", errorMessage: "OLD FAILURE" }));
+      manager.appendMessage({ role: "user", content: "resumed task", timestamp: Date.now() } as never);
+      expect(readSavedResult(manager.getSessionFile() as string)).toEqual({
+        text: "", model: "anthropic/claude-haiku-4-5", thinking: "low",
+      });
+    });
   });
 
   it("explains a missing or foreign file, and never writes to it", () => {

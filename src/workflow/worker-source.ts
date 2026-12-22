@@ -39,10 +39,15 @@
  *
  * Because `Date` and `Math` come *from the realm*, they cannot be neutered by
  * injection — there is nothing to inject over. So the compiled source is
- * prefixed with a prelude that runs inside the realm and reassigns `Date.now`
- * and `Math.random` in place, then lexically shadows `Date` with a subclass
- * whose zero-argument constructor throws. Lexical shadowing rather than a global
- * assignment because a `const` in the IIFE scope cannot be reached around.
+ * prefixed with a prelude that runs inside the realm and lexically shadows both
+ * names: `Date` with a subclass whose `now()` and zero-argument constructor
+ * throw, `Math` with an object that inherits the realm's and overrides
+ * `random`. Lexical shadowing because it is the one thing every runtime allows:
+ * standalone Pi-Bolt makes built-ins read-only in every realm, so assigning
+ * over `Date.now` or `Math.random` there changes nothing, without an error. The
+ * prelude still makes those assignments, and points `globalThis.Date` and
+ * `globalThis.Math` at its own, as a best effort that covers
+ * `new globalThis.Date()` and the like where the realm allows it.
  *
  * Determinism is enforced because a workflow's journal is replayed by prefix on
  * resume: a script that reads the clock produces a different prefix on the
@@ -50,7 +55,10 @@
  */
 
 /**
- * Runs inside the realm, ahead of the script body, on a single line.
+ * Runs inside the realm, ahead of the script body, on a single line. The body
+ * then runs in an inner function, so its own declarations — a `const Math`, or
+ * in a nested script a `const args` — shadow the prelude's and the wrapper's
+ * names instead of colliding with them.
  *
  * One line matters: the body starts on the same line as the wrapper and this
  * prelude, so the script's line N is the compiled source's line N and reported
@@ -61,18 +69,26 @@
  * positive `lineOffset` but ignores a negative one, which put every frame one
  * line below the line the author wrote.
  */
-const DETERMINISM_PRELUDE =
-  "const Date = (function () {" +
+export const DETERMINISM_PRELUDE =
+  "const { Date, Math } = (function () {" +
   " const RealDate = globalThis.Date;" +
+  " const RealMath = globalThis.Math;" +
   " const die = function (what) {" +
   " throw new Error(what + \" is unavailable in workflow scripts (breaks resume)." +
   " Stamp results after the workflow returns, or pass timestamps via `args`.\");" +
   " };" +
-  " RealDate.now = function () { return die(\"Date.now()\"); };" +
-  " Math.random = function () { return die(\"Math.random()\"); };" +
-  " return class WorkflowDate extends RealDate {" +
+  " const now = function () { return die(\"Date.now()\"); };" +
+  " const random = function () { return die(\"Math.random()\"); };" +
+  " const WorkflowDate = class WorkflowDate extends RealDate {" +
+  " static now() { return now(); }" +
   " constructor() { if (arguments.length === 0) die(\"new Date()\"); super(...arguments); }" +
   " };" +
+  " const WorkflowMath = Object.create(RealMath, { random: { value: random } });" +
+  " try { RealDate.now = now; } catch (error) {}" +
+  " try { RealMath.random = random; } catch (error) {}" +
+  " try { globalThis.Date = WorkflowDate; } catch (error) {}" +
+  " try { globalThis.Math = WorkflowMath; } catch (error) {}" +
+  " return { Date: WorkflowDate, Math: WorkflowMath };" +
   "})();";
 
 export const WORKER_SOURCE = `"use strict";
@@ -639,7 +655,10 @@ async function parallel(thunks) {
  * the stages that latency is measured in minutes.
  *
  * A stage that throws drops that item to null and skips its remaining stages.
- * Every stage sees (previousResult, originalItem, index).
+ * A stage that returns null ends the item's chain too, as does a null item: the
+ * next stage would otherwise spend an agent on "verify null", and a failed
+ * agent() is exactly what hands a stage that null. Every stage sees
+ * (previousResult, originalItem, index).
  */
 async function pipeline(items, ...stages) {
   const list = toList(items, "pipeline(items, ...stages)");
@@ -651,7 +670,7 @@ async function pipeline(items, ...stages) {
   const settled = await Promise.all(
     list.map(async function (item, index) {
       let value = item;
-      for (let s = 0; s < stages.length; s++) {
+      for (let s = 0; s < stages.length && value !== null; s++) {
         try {
           value = await stages[s](value, item, index);
         } catch (error) {
@@ -738,9 +757,11 @@ async function workflowIn(scope, nameOrRef, args) {
     try {
       const compiled = new vm.Script(
         // \`meta\` is deliberately not a parameter: the body still opens with its
-        // own \`const meta = { ... }\` (extractMeta strips only the \`export\`), so a
-        // parameter of that name would collide with it.
-        "(async (agent, phase, log, workflow, console, args) => {" + PRELUDE + loaded.body + "\\n})",
+        // own \`const meta = { ... }\` (extractMeta strips only the \`export\`).
+        // The body's inner function lets its own declarations shadow these
+        // parameters (see PRELUDE).
+        "(async (agent, phase, log, workflow, console, args) => {" + PRELUDE +
+          " return (async () => {" + loaded.body + "\\n})(); })",
         { filename: "workflow:" + loaded.name + ".js" }
       );
       run = compiled.runInContext(realmContext);
@@ -751,7 +772,8 @@ async function workflowIn(scope, nameOrRef, args) {
   }
 
   const value = await run(child.agent, child.phase, child.log, child.workflow, child.console, args);
-  checkBoundary(value, 'the result of workflow("' + label + '")');
+  // A child that returns nothing hands back undefined, as a top-level script may.
+  if (value !== undefined) checkBoundary(value, 'the result of workflow("' + label + '")');
   return value;
 }
 
@@ -821,7 +843,7 @@ async function main() {
 
   // The wrapper and prelude share the body's first line (see PRELUDE), so a
   // thrown error points at the line the author wrote with no lineOffset.
-  const script = new vm.Script("(async () => {" + PRELUDE + workerData.body + "\\n})()", {
+  const script = new vm.Script("(async () => {" + PRELUDE + " return (async () => {" + workerData.body + "\\n})(); })()", {
     filename: "workflow.js",
   });
 

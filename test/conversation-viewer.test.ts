@@ -344,7 +344,8 @@ describe("ConversationViewer", () => {
       },
     ];
 
-    function viewerFor(messages: any[], record = mockRecord({ status: "completed" }), onStop?: () => void, onSteer?: (m: string) => void) {
+    // Compare the full frame across key presses with a fixed completed duration.
+    function viewerFor(messages: any[], record = mockRecord({ status: "completed", startedAt: 1000, completedAt: 1500 }), onStop?: () => void, onSteer?: (m: string) => void) {
       return new ConversationViewer(mockTui(200, 80), mockSession(messages), record, undefined, ansiTheme(), vi.fn(), onStop, undefined, onSteer);
     }
 

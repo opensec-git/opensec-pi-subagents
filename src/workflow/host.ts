@@ -305,6 +305,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       const scopeVerdict = checkModelScope({
         model,
         cwd: ctx.cwd,
+        projectTrusted: isProjectTrustedBy(ctx),
         modelRegistry: ctx.modelRegistry,
         callerSupplied: requestedModel !== undefined,
         agentLabel: config?.displayName ?? dispatch.type,

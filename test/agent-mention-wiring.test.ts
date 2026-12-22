@@ -27,6 +27,7 @@ vi.mock("../src/mention-clone.js", () => ({ runMentionClone: vi.fn() }));
 
 import { getDefaultMaxTurns, resumeAgent, runAgent, setDefaultMaxTurns } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
+import { agentMentionReminder } from "../src/mention.js";
 import { runMentionClone } from "../src/mention-clone.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
@@ -87,8 +88,8 @@ function finishedRun(session: any) {
 }
 
 /** Boot the real extension. `outputTranscript: false` keeps the run off disk. */
-function boot(settings: Record<string, unknown> = {}) {
-  hermetic = hermeticDir({ settings: { outputTranscript: false, ...settings } });
+function boot(settings: Record<string, unknown> = {}, agentFiles?: Record<string, string>) {
+  hermetic = hermeticDir({ settings: { outputTranscript: false, ...settings }, agentFiles });
   const b = makePi();
   subagentsExtension(b.pi);
   booted = b.lifecycle;
@@ -101,8 +102,8 @@ function boot(settings: Record<string, unknown> = {}) {
  * direct in either mode, so only the tests that START an agent by mention need
  * this — every other `boot()` below is on the default `model` mode.
  */
-function bootDirect(settings: Record<string, unknown> = {}) {
-  return boot({ agentMentions: "direct", ...settings });
+function bootDirect(settings: Record<string, unknown> = {}, agentFiles?: Record<string, string>) {
+  return boot({ agentMentions: "direct", ...settings }, agentFiles);
 }
 
 async function spawnBackground(tools: Map<string, any>, subagent_type = "Explore"): Promise<string> {
@@ -243,9 +244,11 @@ describe("messaging a finished agent", () => {
     await send(lifecycle, "@explore anything else?");
     await new Promise(r => setTimeout(r, 400));
 
-    const [message] = vi.mocked(pi.sendMessage).mock.calls[0];
-    expect(message.content).toContain("second answer");
-    expect(message.content).not.toContain("<tool-use-id>");
+    // The first answer may still have been in the outbox at resume time.
+    const messages = vi.mocked(pi.sendMessage).mock.calls.map(([message]) => message.content);
+    const resumed = messages.filter(content => String(content).includes("second answer"));
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]).not.toContain("<tool-use-id>");
 
   });
 
@@ -705,20 +708,27 @@ describe("letting a clone of the conversation start the agent", () => {
     expect(runMentionClone).not.toHaveBeenCalled();
   });
 
-  it("works headlessly, where the visible-turn version never could", async () => {
-    // The TUI-only guard exists because a claimed turn answers `pi -p` with
-    // silence. The clone starts a real agent whose completion still reports.
+  it("headlessly lets the main model take the turn, with the mention as a reminder", async () => {
+    // `handled` starts no run, so print mode's headless hold never engages and
+    // pi exits with nothing printed while the clone is still thinking. The turn
+    // has to run: the main model reads the reminder and starts the agent, and
+    // its result reaches the output like any other spawn's.
     const { lifecycle } = boot();
-    cloneReturns({ spawned: true });
+    const images = [{ type: "image", data: "x", mimeType: "image/png" }];
 
     const result = await lifecycle.get("input")(
-      { type: "input", text: "@explore find the flaky test", source: "interactive" },
+      { type: "input", text: "@explore find the flaky test", source: "interactive", images },
       ctx({ mode: "print" }),
     );
     await flush();
 
-    expect(result).toEqual({ action: "handled" });
-    expect(runMentionClone).toHaveBeenCalled();
+    expect(result).toEqual({
+      action: "transform",
+      text: `find the flaky test\n\n${agentMentionReminder("Explore")}`,
+      images,
+    });
+    expect(runMentionClone).not.toHaveBeenCalled();
+    expect(runAgent).not.toHaveBeenCalled();
   });
 
   it("leaves a running agent alone headlessly rather than starting a rival", async () => {
@@ -753,6 +763,46 @@ describe("letting a clone of the conversation start the agent", () => {
     expect(await send(lifecycle, "@explore find the flaky test")).toEqual({ action: "handled" });
     expect(runAgent).toHaveBeenCalled();
     expect(runMentionClone).not.toHaveBeenCalled();
+  });
+});
+
+describe("an agent file's inherit_context on a mention start", () => {
+  // A mention is the user starting the agent from this session, so the file
+  // decides, as it does for an Agent call. RPC keeps the caller's own value.
+  const reader = "---\ndescription: reads the conversation\ninherit_context: true\n---\nYou read.\n";
+
+  it("applies in direct mode", async () => {
+    const { lifecycle } = bootDirect({}, { reader });
+    heldRun(fakeSession());
+
+    await send(lifecycle, "@reader summarise what we decided");
+
+    expect(runAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      "reader",
+      "summarise what we decided",
+      expect.objectContaining({ inheritContext: true }),
+    );
+  });
+
+  it("applies when a failed clone falls back to a direct start", async () => {
+    const { lifecycle } = boot({}, { reader });
+    heldRun(fakeSession());
+    vi.mocked(runMentionClone).mockResolvedValue({ spawned: false, error: "no session file" });
+
+    await send(lifecycle, "@reader summarise what we decided");
+    await vi.waitFor(() => expect(runAgent).toHaveBeenCalled());
+
+    expect(vi.mocked(runAgent).mock.calls[0][3]).toMatchObject({ inheritContext: true });
+  });
+
+  it("stays off for an agent whose file does not ask for it", async () => {
+    const { lifecycle } = bootDirect();
+    heldRun(fakeSession());
+
+    await send(lifecycle, "@explore go");
+
+    expect((vi.mocked(runAgent).mock.calls[0][3] as any).inheritContext).toBeFalsy();
   });
 });
 

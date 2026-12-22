@@ -40,11 +40,15 @@ describe("buildAgentPrompt", () => {
     expect(prompt).not.toContain("Branch:");
   });
 
-  it("Explore prompt is read-only", () => {
+  it("Explore reviews across files without shell access or claims of execution", () => {
     const config = getDefaultConfig("Explore");
     const prompt = buildAgentPrompt(config, "/workspace", env);
     expect(prompt).toContain("READ-ONLY");
-    expect(prompt).toContain("file search specialist");
+    expect(prompt).toContain("trace callers, implementations, error paths and relevant tests");
+    expect(prompt).toContain("continue with offset and limit");
+    expect(prompt).toContain("absolute file paths and line numbers");
+    expect(prompt).toContain("Never claim to have executed a command");
+    expect(config.description).not.toContain("Do NOT use it for code review");
   });
 
   it("Plan prompt is read-only", () => {

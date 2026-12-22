@@ -36,9 +36,8 @@ describe("checkModelScope", () => {
   let prevEnabled: boolean;
 
   beforeEach(() => {
-    // resolveEnabledModels memoizes on (patterns, mtime+size of both settings
-    // files). A fresh project dir per test keeps one case's allowlist from
-    // being served to the next.
+    // A fresh project dir per test keeps one case's settings file from
+    // reaching the next.
     projectDir = mkdtempSync(join(tmpdir(), "pi-scope-project-"));
     agentDir = mkdtempSync(join(tmpdir(), "pi-scope-global-"));
     prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -63,6 +62,7 @@ describe("checkModelScope", () => {
     return checkModelScope({
       model: OPUS,
       cwd: projectDir,
+      projectTrusted: true,
       modelRegistry: makeRegistry(),
       callerSupplied: true,
       agentLabel: "scout",
@@ -99,6 +99,23 @@ describe("checkModelScope", () => {
     setScopeModelsEnabled(true);
     setEnabledModels(["anthropic/claude-opus-4-6"]);
     expect(check().kind).toBe("ok");
+  });
+
+  describe("in a project Pi does not trust", () => {
+    beforeEach(() => setScopeModelsEnabled(true));
+
+    it("ignores the project's enabledModels", () => {
+      setEnabledModels(["anthropic/claude-haiku-4-5"]);
+      expect(check({ projectTrusted: false }).kind).toBe("ok");
+      expect(check({ projectTrusted: true }).kind).toBe("error");
+    });
+
+    it("keeps the global list, which the project cannot widen", () => {
+      writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enabledModels: ["anthropic/claude-haiku-4-5"] }));
+      setEnabledModels(["anthropic/claude-opus-4-6"]);
+      expect(check({ projectTrusted: false }).kind).toBe("error");
+      expect(check({ projectTrusted: false, model: HAIKU }).kind).toBe("ok");
+    });
   });
 
   describe("out of scope", () => {

@@ -341,10 +341,12 @@ describe("interruptedAgentsFromEntries", () => {
 });
 
 describe("the texts the parent reads", () => {
-  it("the Agent tool says stopped and failed agents keep their context and are resumed", async () => {
+  it("the Agent tool checks session availability before recommending resume after a stop or failure", async () => {
     const b = await bootSession();
     const agent = b.tools.get("Agent");
-    expect(agent.description).toContain("An agent that stopped or failed (a provider error, a restart of your own session) keeps its whole context: resume it rather than starting a fresh one");
+    expect(agent.description).toContain("For stopped or failed agents, use list_subagents to check whether a session is available to resume.");
+    expect(agent.description).toContain("Use resume with an agent ID or its @handle and a new prompt to continue the same conversation.");
+    expect(agent.description).not.toContain("keeps its whole context:");
     expect(agent.parameters.properties.resume.description).toContain("Finished, stopped and failed agents stay resumable, with their context");
   });
 

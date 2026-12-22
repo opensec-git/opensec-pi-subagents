@@ -142,6 +142,8 @@ export interface AgentResumeState {
   description: string;
   /** The agent's pi session file. A record without one is never kept. */
   sessionFile: string;
+  /** Leaf visible when the parent saved this result, before either branch continued. */
+  sessionLeafId?: string;
   completedAt: number;
   /**
    * How its last run ended, for get_subagent_result once the record is gone.
@@ -153,6 +155,8 @@ export interface AgentResumeState {
   /** Top-level agents only. */
   handle?: string;
   alias?: string;
+  /** The session it belongs to (see `AgentRecord.ownerSession`): only that session lists or resumes it. */
+  ownerSession?: string;
   /** Owner, for nested children: only that parent may resume it. */
   parentAgentId?: string;
   /** Owning workflow run, for a workflow's children. */
@@ -254,6 +258,8 @@ export interface AgentRecord {
    * Promise.all tool batch.
    */
   startGate?: Promise<void>;
+  /** Schedule responsible for this execution, if any. */
+  scheduleJobId?: string;
   groupId?: string;
   joinMode?: JoinMode;
   /** Set when result was already consumed via get_subagent_result — suppresses completion notification. */
@@ -453,6 +459,9 @@ export interface ScheduledSubagent {
   enabled: boolean;
   /** ISO timestamp. */
   createdAt: string;
+  /** Last fire and its agent survive a scheduler replacement during /reload. */
+  lastFiredAt?: string;
+  lastAgentId?: string;
   lastRun?: string;
   lastStatus?: "success" | "error" | "running";
   /** Refreshed on every fire and on store load. */
