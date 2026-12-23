@@ -115,18 +115,18 @@ A run's own agents are not listed separately in the fleet list, the widget, the 
 
 Open the path from the `Script:` line, change it, and ask the model to run it again with `scriptPath`. That is the whole loop, and it is why the script is written to disk at all: iterating means editing a file, not asking the model to re-emit source it already produced.
 
-Re-running normally re-pays for every agent. `resumeFromRunId` avoids that:
+Re-running normally re-pays for every agent. `resumeFromRunId` avoids that.
 
-> Its unchanged leading `agent()` calls return their recorded results instantly; the first changed or failed call, and everything after it, runs live.
+Every run journals each settled `agent()` call beside its script as `<run id>.workflow.jsonl`. A resume plays those answers back first, in the order they came. An unchanged call gets its recorded answer when the script has the same answers it had the first time, apart from agents that failed. The playback ends at the first recorded call the script does not make, and calls made from then on run again, because what was recorded later may build on it.
 
-Every run journals each settled `agent()` call beside its script as `<run id>.workflow.jsonl`, and the resume returns the recorded answer for every unchanged call that succeeded, until the first call that had to run again finishes. Calls started after that run too, because they may build on what it returned or changed. When one agent of a fan-out failed, only that agent and the later stages run again.
+A failed agent runs again once the playback is over. Until then the playback goes on with what the script does without its answer, such as the other items of a fan-out or pipeline. Calls that wait for the failed agent run after it.
 
 Four things it will not do:
 
 - **Cross sessions.** The journal is keyed to the session that wrote it; another session gets `No workflow run "<id>" in this session.` A restart, `/resume` or `/reload` of the same session keeps it: the run is found by its journal and saved script in the session's task directory.
 - **Resume a live run.** Stop it first (`workflow_stop`, or `x` in `/agents → Workflows`); while it is running you get `Workflow "<id>" is still running.`
 - **Replay a failure.** A failed agent runs again.
-- **Replay a run whose `agent({ resume })` calls cannot be continued.** A replayed agent is text from a file rather than a live child. Each journal entry records the agent that produced it (`ref`), and the parent session records that agent's resume state, so a later `resume` of a replayed child reopens its conversation from its session file — also after a restart. A journal written before `ref` existed is declined whole if it used `resume`.
+- **Replay a run whose `agent({ resume })` calls cannot be continued.** A replayed agent is text from a file rather than a live child. Each journal entry records the agent that produced it (`ref`), and the parent session records that agent's resume state, so a later `resume` of a replayed child reopens its conversation from its session file — also after a restart. The child then has the whole conversation, including steps that are no longer in the script.
 
 The card and inspector mark replayed rows `from resume journal`. The completion notification counts them. With no new script, `resumeFromRunId` uses the saved script. Pass the original `args` again if the script needs them. Changed inputs can cause calls to run again.
 

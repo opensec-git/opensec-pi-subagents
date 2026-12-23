@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Nested answers.** A parent agent's report is kept when a nested result arrives after it.
 - **Worktrees.** An interrupted and resumed agent keeps its work on one branch. Links to ignored folders stay out of it.
 - **Print mode.** A saved result goes in with the next prompt, and that prompt's answer is the one printed.
-- **Workflow results.** Values JSON cannot represent no longer fail a finished workflow. A stopped workflow reports the answers it has, and a resumed one replays every finished agent.
+- **Workflow results.** Values JSON cannot represent no longer fail a finished workflow. A stopped workflow reports the answers it has.
+- **Workflow resume.** A failed agent runs again without its whole fan-out or pipeline. An edited script reuses an answer only when the same agents answered before it.
 - **Workflow arguments.** `args` sent as a JSON string is read as the object it holds.
 - **Nested agent types.** An agent file written during a run applies to the nested agent it names.
 

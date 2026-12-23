@@ -204,9 +204,9 @@ describe("the completion notification's failures", () => {
     try {
       const journalPath = join(dir, "wf_abc123.workflow.jsonl");
       const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000, journalPath });
-      appendJournal(journalPath, { index: 1, key: "k1", ok: true, text: "y".repeat(30_000) });
-      appendJournal(journalPath, { index: 0, key: "k0", ok: true, text: "ANSWER <A>" });
-      appendJournal(journalPath, { index: 2, key: "k2", ok: false });
+      appendJournal(journalPath, { index: 1, key: "k1", after: 0, ok: true, text: "y".repeat(30_000) });
+      appendJournal(journalPath, { index: 0, key: "k0", after: 0, ok: true, text: "ANSWER <A>" });
+      appendJournal(journalPath, { index: 2, key: "k2", after: 0, ok: false });
       task.workflowProgress.push(
         { type: "workflow_agent", index: 0, label: "scan", state: "done" },
         { type: "workflow_agent", index: 1, label: "long", state: "done" },

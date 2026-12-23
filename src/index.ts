@@ -4123,7 +4123,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         Type.String({
           pattern: "^wf_[a-z0-9-]{6,}$",
           description:
-            "Earlier run ID in this session. Unchanged calls that succeeded are reused; changed or failed ones, and calls started after those finish, run again.",
+            "Earlier run ID in this session. Unchanged calls that succeeded are reused. Changed and failed ones run again, and so do calls that followed a changed or removed one or waited for a failed one.",
         }),
       ),
       // Accepted and ignored, as in Claude Code. Models reach for them because

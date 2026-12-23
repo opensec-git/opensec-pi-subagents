@@ -49,9 +49,9 @@
  * `globalThis.Math` at its own, as a best effort that covers
  * `new globalThis.Date()` and the like where the realm allows it.
  *
- * Determinism is enforced because a workflow's journal is replayed by prefix on
- * resume: a script that reads the clock produces a different prefix on the
- * second run and the replay silently diverges.
+ * Determinism is enforced because a resume replays the workflow's journal by
+ * making the same calls again: a script that reads the clock makes other calls
+ * on the second run, and nothing recorded matches them.
  */
 
 /**
@@ -121,11 +121,10 @@ const pendingCalls = new Map();
  */
 let spentOutput = 0;
 /**
- * Whether the script has the answer of an agent that ran in this run rather
- * than being replayed. A call sent before that cannot depend on it, so the
- * host may still answer it from the resume journal.
+ * Agents the script has an answer from, mirrored like the tokens. Every call
+ * carries it: what the script knew when it made the call.
  */
-let hasLiveAnswer = false;
+let answered = 0;
 
 /** Whether the script has made any agent() call. */
 let askedAgent = false;
@@ -138,14 +137,20 @@ function callHost(method, payload) {
   return new Promise(function (resolve, reject) {
     const callId = nextCallId++;
     pendingCalls.set(callId, { resolve: resolve, reject: reject });
-    port.postMessage({ type: "call", callId: callId, method: method, payload: payload, afterLive: hasLiveAnswer });
+    port.postMessage({ type: "call", callId: callId, method: method, payload: payload, after: answered });
   });
 }
 
 port.on("message", function (message) {
+  if (message && message.type === "ping") {
+    // The script reacts to a message in the microtasks that follow it, so its
+    // calls are on their way before this.
+    setImmediate(function () { port.postMessage({ type: "pong" }); });
+    return;
+  }
   if (!message || message.type !== "response") return;
   if (typeof message.spent === "number") spentOutput = message.spent;
-  if (message.live) hasLiveAnswer = true;
+  if (typeof message.answered === "number") answered = message.answered;
   const waiter = pendingCalls.get(message.callId);
   if (!waiter) return;
   pendingCalls.delete(message.callId);

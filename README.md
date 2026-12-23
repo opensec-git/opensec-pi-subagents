@@ -503,7 +503,7 @@ Registered only while `workflowsEnabled` is on. The model gets the script API an
 | `scriptPath` | string | no | A script file, absolute or relative to the project. Wins over `script` and `name`. |
 | `name` | string | no | A saved workflow, `<name>.js` in `.pi/workflows/`, `.agents/workflows/` or `<agent dir>/workflows/`. Lowest precedence. |
 | `args` | any | no | The script's `args` global: any JSON value. An object or array sent as JSON text is parsed. |
-| `resumeFromRunId` | string | no | Replay an earlier run of this session (`wf_…`): unchanged `agent()` calls that succeeded return their recorded results. |
+| `resumeFromRunId` | string | no | Replay an earlier run of this session (`wf_…`): unchanged `agent()` calls that succeeded return their recorded results. Changed and failed ones run again, and so do calls that followed a changed or removed one or waited for a failed one. |
 | `title` / `description` | string | no | Accepted and ignored; a workflow is named by its `meta` block. |
 
 At least one of `script`, `scriptPath` or `name` is required.

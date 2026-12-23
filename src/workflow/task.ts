@@ -465,7 +465,7 @@ const FINISHED_ANSWERS_MAX = 20_000;
  */
 function finishedAnswers(task: WorkflowTask): string {
   if (task.status === "completed" || task.journalPath === undefined) return "";
-  const done = readJournal(task.journalPath).filter(entry => entry.ok);
+  const done = readJournal(task.journalPath).filter(entry => entry.ok).sort((a, b) => a.index - b.index);
   const share = Math.floor(FINISHED_ANSWERS_MAX / Math.max(1, done.length));
   const labels = new Map(collapse(task.workflowProgress).agents.map(agent => [agent.index, agent.label]));
   return done

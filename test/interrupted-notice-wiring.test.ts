@@ -113,7 +113,7 @@ describe("interrupted workflow recovery", () => {
   it("names the interrupted run only once and reminds the parent to provide inputs", async () => {
     const dir = sessionTaskDir(ctx().cwd, "s1");
     writeFileSync(join(dir, id + ".workflow.js"), "return args;");
-    writeFileSync(join(dir, id + ".workflow.jsonl"), JSON.stringify({ index: 0, key: "q", ok: true, text: "answer" }));
+    writeFileSync(join(dir, id + ".workflow.jsonl"), JSON.stringify({ index: 0, key: "q", after: 0, ok: true, text: "answer" }));
     const entries = [run()];
     const b = await bootSession(entries);
     const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
