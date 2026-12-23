@@ -64,7 +64,7 @@ four fields per agent and separate lines for active and pending workflows.
 - Report queued agents as busy and mark unavailable sessions in `list_subagents`.
 - Detect activity changes in repeat listings and support `offset` for results older than the maximum page size.
 - Refresh tool descriptions when agent files change and reflect enabled roles, workflow controls and foreground defaults.
-- **Bun packaging works in paths with spaces.** The local package retains the repository's scoped name and restricted access setting (#13).
+- **Public Bun package.** The Pi-Bolt build packages `opensec-pi-subagents` with public access, Apache 2.0 metadata and bundled dependency notices. The Node project keeps its separate scoped identity. Packaging works in paths with spaces (#13).
 - **Tool and RPC documentation** covers headless waits, stop replies, workflow controls and listing offsets (#14).
 - **Respect project trust** when reading project memory and model settings. Reject symlinked project memory roots (#15).
 - **Keep terminal rows intact** for custom display names, agent descriptions, workflow labels and result text (#16).

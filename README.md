@@ -8,42 +8,39 @@
 
 <p align="center">
   <img alt="Pi extension" src="https://img.shields.io/badge/Pi-extension-2A78D6?style=flat-square">
-  <img alt="Node build: latest" src="https://img.shields.io/badge/node-latest-4C96EA?style=flat-square&logo=nodedotjs&logoColor=white">
-  <img alt="Bun build: @bun" src="https://img.shields.io/badge/bun-%40bun-F7C04A?style=flat-square&logo=bun&logoColor=black">
-  <img alt="License: proprietary" src="https://img.shields.io/badge/license-proprietary-555?style=flat-square">
+  <a href="https://www.npmjs.com/package/opensec-pi-subagents"><img alt="npm version" src="https://img.shields.io/npm/v/opensec-pi-subagents?style=flat-square"></a>
+  <img alt="Bun 1.3.0 or later" src="https://img.shields.io/badge/bun-%3E%3D1.3.0-4C96EA?style=flat-square&logo=bun&logoColor=white">
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/license-Apache--2.0-555?style=flat-square"></a>
 </p>
 
 ## Install
 
-| Runtime | Command |
+The public [`opensec-pi-subagents` package](https://www.npmjs.com/package/opensec-pi-subagents) is the Bun build for Pi-Bolt.
+It requires Bun 1.3.0 or later and Pi 1.1.0 or later. Pi-Bolt supplies the runtime and host libraries.
+
+```sh
+pi-bolt install npm:opensec-pi-subagents
+```
+
+Restart Pi-Bolt or run `/reload`, then open `/agents` to check the installation.
+Load only one copy of the subagents extension. If you also run Pi on Node, keep the two installations
+in separate agent directories using `PI_CODING_AGENT_DIR`.
+
+| Action | Command |
 |---|---|
-| **Pi on Node** (`latest`) | `pi install npm:@kushalkhemka/opensec-pi-subagents` |
-| **pi-bolt** (`bun`) | `pi-bolt install npm:@kushalkhemka/opensec-pi-subagents@bun` |
+| Update | `pi-bolt update --extension npm:opensec-pi-subagents` |
+| Remove | `pi-bolt remove npm:opensec-pi-subagents` |
 
-> Pick the one that matches the Pi you run: `pi-bolt` → `@bun`; Pi on Node → the plain name.
-> The builds are maintained per runtime and can differ in details (the Bun README lists what differs). These are private packages: log in to npm with an account that can read
-> `@kushalkhemka` first (`npm login`), or put a read token in `~/.npmrc`.
->
-> pi-bolt and Node Pi share `~/.pi/agent`, so installing the `@bun` build with either command replaces the Node
-> build for both. To run both side by side, give one of them its own agent dir with `PI_CODING_AGENT_DIR`.
+### Running from source
 
-Restart Pi or run `/reload` after installing. Update with `pi update --extensions` (pi-bolt: `pi-bolt update --extensions`); remove with
-`pi remove npm:@kushalkhemka/opensec-pi-subagents` (pi-bolt: `pi-bolt remove npm:@kushalkhemka/opensec-pi-subagents`).
+For Pi on Node, clone the repository, run `npm ci` in the checkout and start Pi with `pi -e ./src/index.ts`.
+Run `npm run check` to verify the checkout.
 
-### Requirements
+### Upgrading from 0.21.1
 
-- Pi 1.1.0 or newer (peer range `>=1.1.0`, the test suite runs against Pi 1.1.0). `typebox` is a `"*"` peer that Pi
-  supplies; `@sinclair/typebox` is no longer used.
-- Install only one Subagents package at a time: the public and private packages expose the same tools.
-
-## Comparing the orchestration branch
-
-The public [npm release 0.21.1](https://www.npmjs.com/package/opensec-pi-subagents/v/0.21.1) matches the Bun build
-from `990f1a3`. [Compare this branch with that release](https://github.com/opensec-git/opensec-pi-subagents/compare/990f1a3...feat/subagent-orchestration)
-to review the [0.23.0 orchestration changes](CHANGELOG.md#0230---2026-12-23), including stop and steering tools,
-stable short IDs, full answers and recovery of pending notifications.
-To test this checkout, run `npm ci` followed by `npm run check`. To try the extension locally,
-load `src/index.ts` in a Pi session without another copy of the subagent plugin.
+[Version 0.23.0](CHANGELOG.md#0230---2026-12-23) adds stop and steering tools, stable short IDs,
+full answers and recovery of pending notifications. Integrations that parse `list_subagents` should
+read four fields per agent and handle separate lines for active or pending workflows.
 
 ## Features
 
@@ -669,6 +666,7 @@ script; see [`docs/workflows.md`](docs/workflows.md).
 
 ## License
 
-Proprietary. © 2026 OpenSec. All rights reserved. Includes `@tintinweb/pi-subagents` (MIT); see LICENSE.
+Copyright 2026 OpenSec. Licensed under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE) for the upstream MIT attribution and third-party notices.
 
 Based on `@tintinweb/pi-subagents` by tintinweb.

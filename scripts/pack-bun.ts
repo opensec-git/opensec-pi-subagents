@@ -4,9 +4,9 @@
  *   bun scripts/pack-bun.ts                (`npm run pack:bun`)
  *
  * Builds the bundle into publish/dist-bun/, loads it (check-bundle.ts), copies the docs, and writes
- * the published package.json: the source package name, dist-bun/index.js as the Pi entry point, and no
+ * the public package.json with dist-bun/index.js as the Pi entry point and no
  * dependencies or scripts, since the bundle inlines its dependencies and Pi provides the host
- * packages. The version is this repo's. This script never publishes: run `npm publish` in publish/.
+ * packages. The version comes from the scoped Node project. This script never publishes.
  */
 import { fileURLToPath } from "node:url";
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +14,7 @@ import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const out = `${root}publish/`;
 const pkg = JSON.parse(readFileSync(`${root}package.json`, "utf8"));
-const name = pkg.name;
+const name = "opensec-pi-subagents";
 
 /** Shipped next to dist-bun/. */
 const FILES = ["docs/", "examples/", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "SECURITY.md"];
@@ -29,6 +29,13 @@ run(["bun", `${root}scripts/build.ts`], { OUTDIR: `${out}dist-bun` });
 run(["bun", `${root}scripts/check-bundle.ts`, `${out}dist-bun`]);
 for (const file of FILES) cpSync(`${root}${file}`, `${out}${file}`, { recursive: true });
 
+// The bundle inlines these dependencies, so their own LICENSE files won't ship separately.
+const licenses = ["croner", "nanoid"].map(id => {
+  const license = readFileSync(`${root}node_modules/${id}/LICENSE`, "utf8").trim();
+  return `${id}\n\n${license}`;
+});
+writeFileSync(`${out}NOTICE`, [readFileSync(`${root}NOTICE`, "utf8").trimEnd(), ...licenses].join("\n\n") + "\n");
+
 const published = {
   name,
   version: pkg.version,
@@ -40,7 +47,7 @@ const published = {
   repository: pkg.repository,
   homepage: pkg.homepage,
   bugs: pkg.bugs,
-  publishConfig: pkg.publishConfig,
+  publishConfig: { access: "public", registry: "https://registry.npmjs.org" },
   engines: { bun: ">=1.3.0" },
   keywords: ["pi-package", "pi", "pi-extension", "pi-bolt", "bun", "subagent", "agent", "autonomous", "opensec"],
   files: ["dist-bun/", ...FILES],
