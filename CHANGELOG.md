@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Full answers in completion notifications.** Parents receive complete background answers, including grouped and restored results, and full workflow return values. Terminal previews stay compact. Use `get_subagent_result` to recover a prior answer or inspect its transcript.
-- **Delegation guidance.** The parent can choose between reusing a conversation and seeking an independent result. The prompt directs it to rely on completion notifications. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
+- **Delegation guidance.** The parent can choose between reusing a conversation and seeking an independent result. User constraints also apply to retries. Workflow launch messages direct the parent to rely on completion notifications and avoid rerunning a workflow to wait. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
 - **Workflow reference.** The tool includes a runnable example, the script API and a pointer to the installed guide for longer recipes. Workflow guidance consistently asks for explicit opt-in.
 - **Compact agent listing.** Each row shows ID, type, status and latest task. Supplied descriptions retain their full length. Pending notifications and unavailable sessions are marked inline. Consumers parsing the old prose should switch to the four pipe-separated fields.
 

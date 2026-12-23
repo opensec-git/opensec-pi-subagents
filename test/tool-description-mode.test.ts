@@ -139,6 +139,7 @@ describe("toolDescriptionMode", () => {
     expect(agent.description).toContain("different capabilities");
     expect(agent.parameters.properties.description.description).not.toContain("3-5");
     expect(agent.promptGuidelines.join(" ")).not.toMatch(/avoid duplicating|Use SubagentWorkflow/i);
+    expect(agent.promptGuidelines.join(" ")).toContain("constraints apply to parent and child, including retries");
     expect(agent.promptGuidelines.join(" ")).toContain("Verify claimed changes");
     expect(agent.promptGuidelines.join(" ")).toContain("supporting evidence even when the user wants a terse answer");
     expect(agent.promptGuidelines.join(" ")).toContain("Do NOT sleep, poll, or proactively check on its progress.");

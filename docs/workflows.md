@@ -38,9 +38,8 @@ Workflow "auth-audit" started in the background.
 Task ID: wf_9f3ab21c04de
 Script: /var/folders/xy/…/pi-subagents-501/Users-me-project/<session>/tasks/wf_9f3ab21c04de.workflow.js
 
-The result arrives by notification. Do NOT poll or sleep. get_subagent_result cannot read workflow IDs.
+The full result arrives by notification. Do NOT poll, sleep, or rerun the workflow to wait. Continue other work or end your turn. get_subagent_result cannot read workflow IDs.
 Stop it with workflow_stop({task_id: "wf_9f3ab21c04de"}) — not bg_stop, which does not know workflow runs.
-To iterate, edit the script file and call SubagentWorkflow again with scriptPath.
 ```
 
 Three things in there matter.
@@ -49,7 +48,7 @@ Three things in there matter.
 
 **`Script`** is the file to edit. **It is a scratch file in your system temp directory, not in your project** — it will not survive a reboot or a temp sweep. If the workflow turns out to be worth keeping, copy it somewhere durable; see [Save it](#5-save-it). The path means something slightly different depending on how the run was started: for an inline script it is a copy the tool just wrote, and for a run started from `scriptPath` or `name` it is *your own file*, reported straight back.
 
-**The last line is addressed to the model, not to you.** You do not call `SubagentWorkflow` yourself — you tell the model to re-run the workflow at that path.
+**Completion is automatic.** The parent can continue other work or end its turn. To run an edited script, ask the model to use its path as `scriptPath`.
 
 ### 3. Watch it run
 

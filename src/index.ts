@@ -2896,7 +2896,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       ? "For broad codebase exploration or delegated read-only work, prefer Explore. Its tools cannot edit or run commands. Direct tools suit a known lookup."
       : "For broad codebase exploration, choose a role with suitable tools. Direct tools suit a known lookup.",
     "A background agent sends its full answer on completion. Do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead. Do NOT predict pending results.",
-    "The user's constraints apply to both parent and child. Ask for supporting evidence even when the user wants a terse answer. Check derived answers against the source values. Verify claimed changes against the actual edits within those limits.",
+    "The user's constraints apply to parent and child, including retries. Ask for supporting evidence even when the user wants a terse answer. Check derived answers against the source values. Verify claimed changes against the actual edits within those limits.",
   ];
 
   // Held rather than registered inline: the mention clone reuses this exact
@@ -4109,9 +4109,8 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
               : params.resumeFromRunId !== undefined
                 ? `Nothing to replay from ${params.resumeFromRunId} — every agent runs live.\n`
                 : "") +
-            `\nThe result arrives by notification. Do NOT poll or sleep. get_subagent_result cannot read workflow IDs.\n` +
-            `Stop it with workflow_stop({task_id: "${runId}"}) — not bg_stop, which does not know workflow runs.\n` +
-            `To iterate, edit the script file and call SubagentWorkflow again with scriptPath.`,
+            `\nThe full result arrives by notification. Do NOT poll, sleep, or rerun the workflow to wait. Continue other work or end your turn. get_subagent_result cannot read workflow IDs.\n` +
+            `Stop it with workflow_stop({task_id: "${runId}"}) — not bg_stop, which does not know workflow runs.`,
         }],
         details: { taskId: runId },
       };

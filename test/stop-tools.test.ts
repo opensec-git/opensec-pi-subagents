@@ -79,6 +79,9 @@ describe("workflow_stop", () => {
     expect(tools.has("workflow_stop")).toBe(true);
     expect(started).toContain(`workflow_stop({task_id: "${runId}"})`);
     expect(started).toMatch(/not bg_stop/);
+    expect(started).toContain("Do NOT poll, sleep, or rerun the workflow to wait.");
+    expect(started).toContain("Continue other work or end your turn.");
+    expect(started).not.toContain("call SubagentWorkflow again");
     expect(tools.get("SubagentWorkflow").promptGuidelines.join("\n")).toMatch(/workflow_stop/);
     await call(tools, "workflow_stop", { task_id: runId });
   });
