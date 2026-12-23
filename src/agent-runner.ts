@@ -25,7 +25,7 @@ import {
   type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { abortable } from "./abortable.js";
-import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
+import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType, POWERSHELL_TOOL_NAME } from "./agent-types.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { boundCodemodeTimeout, CODEMODE_TOOL_NAME, codemodeDeadlineSeconds, createCodemodeAudit, getCodemodeTimeoutSeconds } from "./codemode-guard.js";
 import { buildParentContext, extractText } from "./context.js";
@@ -40,7 +40,7 @@ import { isProjectCodeTrusted, isProjectTrustedBy } from "./project-trust.js";
 import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentConfig, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -359,6 +359,23 @@ export function parseExtSelectors(entries: string[]): {
   return { extNames, narrowing };
 }
 
+/** Pi's MCP resource tools, which it counts as MCP tools alongside `mcp__<server>__<tool>`. */
+const MCP_RESOURCE_TOOL_NAMES = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
+
+/** The tools that reach `codemode`/`deferred` MCP tools, which are not declared to the model. */
+const MCP_BRIDGE_TOOL_NAMES = new Set([CODEMODE_TOOL_NAME, "tool_search"]);
+
+const isMcpToolName = (name: string) => name.startsWith("mcp__") || MCP_RESOURCE_TOOL_NAMES.has(name);
+
+/** Whether `name` matches one of the `tools:` `mcp__` entries: an exact name or a `*` pattern. */
+function matchesToolPattern(name: string, patterns: readonly string[]): boolean {
+  return patterns.some((p) =>
+    p.includes("*")
+      ? new RegExp(`^${p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(name)
+      : p === name,
+  );
+}
+
 /** Name of the inline extension that enforces a subagent's tool scope. */
 const TOOL_SCOPE_GUARD_NAME = "subagent-tool-scope";
 /** The loader path pi gives that inline extension. */
@@ -446,6 +463,10 @@ export function installExtensionToolScope(
     disallowedSet: Set<string> | undefined;
     extNames: Set<string>;
     narrowing: Map<string, Set<string>>;
+    /** `mcp__` entries from `tools:`; undefined leaves MCP tools to the rules above. */
+    mcpToolPatterns?: string[];
+    /** Tools the child's extensions turned off at `session_start`; not switched back on here. */
+    turnedOff?: ReadonlySet<string>;
     /**
      * Injected `customTools` to keep active regardless of the built-in list.
      *
@@ -459,7 +480,7 @@ export function installExtensionToolScope(
     guard?: ToolScopeGuard;
   },
 ): void {
-  const { loader, toolNames, disallowedSet, extNames, narrowing, readmitToolNames, guard } = ctx;
+  const { loader, toolNames, disallowedSet, extNames, narrowing, mcpToolPatterns, turnedOff, readmitToolNames, guard } = ctx;
   // A loaded extension's manifest is fixed for the session; read each once, not per tool call.
   const canonsByPath = new Map<string, string[]>();
   let cachedScope: Set<string> | undefined;
@@ -493,6 +514,20 @@ export function installExtensionToolScope(
         keep.add(name);
       }
     }
+    // `mcp__` entries, as in Pi's `--tools`: only matching MCP tools stay, from whichever
+    // extension serves them, even one the `ext:` opt-in left out, and so do the bridges
+    // that reach them.
+    if (mcpToolPatterns) {
+      for (const name of keep) {
+        if (isMcpToolName(name) && !matchesToolPattern(name, mcpToolPatterns)) keep.delete(name);
+      }
+      for (const extension of loadedExts) {
+        for (const name of extension.tools.keys()) {
+          if (disallowedSet?.has(name)) continue;
+          if (MCP_BRIDGE_TOOL_NAMES.has(name) || matchesToolPattern(name, mcpToolPatterns)) keep.add(name);
+        }
+      }
+    }
     for (const name of EXCLUDED_TOOL_NAMES) keep.delete(name);
     // Injected tools are legitimately active for this agent — re-admit them so
     // the renarrow keeps them in the active set and beforeToolCall doesn't
@@ -505,10 +540,15 @@ export function installExtensionToolScope(
     return keep;
   };
 
-  // Names this agent selects explicitly: its built-ins, injected tools, and
-  // `ext:foo/bar` narrowings. Pi activates a named tool even when it is
-  // `defaultActive: false`, as `--tools` does.
-  const named = new Set([...toolNames, ...readmitToolNames, ...[...narrowing.values()].flatMap((s) => [...s])]);
+  // Names this agent selects explicitly: its built-ins, injected tools,
+  // `ext:foo/bar` narrowings and exact `mcp__` entries. Pi activates a named tool
+  // even when it is `defaultActive: false`, as `--tools` does.
+  const selected = new Set([
+    ...readmitToolNames,
+    ...[...narrowing.values()].flatMap((s) => [...s]),
+    ...(mcpToolPatterns ?? []).filter((p) => !p.includes("*")),
+  ]);
+  const named = new Set([...toolNames, ...selected]);
 
   // Activate what Pi itself would: only tools declared to the model (`direct`/
   // `model-only` exposure), and of those only named ones or ones not opted out
@@ -548,6 +588,7 @@ export function installExtensionToolScope(
         continue;
       }
       if (exposure !== "direct" && exposure !== "model-only") continue;
+      if (turnedOff?.has(name) && !selected.has(name)) continue;
       if (named.has(name) || session.getToolDefinition(name)?.defaultActive !== false) {
         next.push(name);
       }
@@ -608,8 +649,8 @@ export function setDefaultMaxTurns(n: number | undefined): void { defaultMaxTurn
  * before the run starts, and a second copy of the expression would drift from
  * the one below that enforces it.
  */
-export function resolveEffectiveMaxTurns(type: string, explicit?: number): number | undefined {
-  return normalizeMaxTurns(explicit ?? getAgentConfig(type)?.maxTurns ?? defaultMaxTurns);
+export function resolveEffectiveMaxTurns(type: string, explicit?: number, own?: AgentConfig): number | undefined {
+  return normalizeMaxTurns(explicit ?? (own ?? getAgentConfig(type))?.maxTurns ?? defaultMaxTurns);
 }
 
 /**
@@ -961,6 +1002,12 @@ export interface RunOptions {
    * fails at the call that wrote it rather than inside the child.
    */
   structuredOutput?: CompiledSchema;
+  /**
+   * The agent's definition, when the caller resolved `type` in its own registry
+   * (nested delegation reads agent files at each call). Without it `type` is
+   * looked up in the session's registry.
+   */
+  agentConfig?: AgentConfig;
   /** Runtime bridge for opt-in child-safe nested delegation. */
   nestedRuntime?: {
     manager: NestedAgentManager;
@@ -1141,7 +1188,7 @@ export function toolsChildLacks(
   } catch {
     return [];
   }
-  const builtins = new Set<string>(BUILTIN_TOOL_NAMES);
+  const builtins = new Set<string>([...BUILTIN_TOOL_NAMES, POWERSHELL_TOOL_NAME]);
   const own = new Set(child.toolNames);
   const denied = new Set(child.disallowed ?? []);
   const excluded = new Set((child.excludeExtensions ?? []).map((n) => n.toLowerCase()));
@@ -1158,6 +1205,57 @@ export function toolsChildLacks(
   };
   return all.filter(lacks).map((tool) => ({ name: tool.name, promptGuidelines: tool.promptGuidelines }));
 }
+
+/** The parent's active tools, or undefined when it cannot say (a stale or partial `pi`). */
+function parentActiveTools(pi: Partial<Pick<ExtensionAPI, "getActiveTools">> | undefined): string[] | undefined {
+  try {
+    return pi?.getActiveTools?.();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The built-ins the user turned off for the session, which a subagent must not
+ * bring back:
+ *
+ *   - missing from the parent's registry (`--exclude-tools`, `--tools`);
+ *   - Pi's default tools left out by the `defaultTools` setting, unless the agent
+ *     file lists its tools: those are defaults, and a list overrides them.
+ *
+ * A tool that is only inactive in the parent is not turned off: a parent that
+ * delegates everything still gives its agents tools. A parent with no built-in
+ * at all is the same case. `--tools` naming none of `grep`, `find` and `ls` says
+ * nothing about them while `read` is there: they are off by default in Pi.
+ */
+function builtinsTurnedOff(
+  pi: Partial<Pick<ExtensionAPI, "getAllTools" | "getActiveTools">> | undefined,
+  settings: SettingsManager,
+  agentConfig: AgentConfig | undefined,
+): Set<string> {
+  const off = new Set<string>();
+  const addMissing = (names: readonly string[], present: ReadonlySet<string>): void => {
+    if (!names.some((n) => present.has(n))) return;
+    for (const n of names) if (!present.has(n)) off.add(n);
+  };
+  let registered: ToolInfo[] = [];
+  try {
+    registered = pi?.getAllTools?.() ?? [];
+  } catch { /* stale pi: nothing known to be off */ }
+  const names = new Set(registered.map((t) => t.name));
+  const search = ["grep", "find", "ls"];
+  const searchUnnamed = names.has("read") && !search.some((n) => names.has(n));
+  addMissing(searchUnnamed ? DEFAULT_ACTIVE_TOOLS : BUILTIN_TOOL_NAMES, names);
+
+  const listed = agentConfig?.isDefault !== true && agentConfig?.builtinToolNames !== undefined
+    && BUILTIN_TOOL_NAMES.some((n) => !agentConfig.builtinToolNames?.includes(n));
+  const defaults = listed ? undefined : settings.getDefaultTools?.();
+  if (defaults) addMissing(DEFAULT_ACTIVE_TOOLS, new Set([...defaults, ...(parentActiveTools(pi) ?? [])]));
+  return off;
+}
+
+/** The built-ins Pi switches on when `defaultTools` does not change them. */
+const DEFAULT_ACTIVE_TOOLS = ["read", "bash", "edit", "write"];
 
 const readRawSettingsFile = createDiscoveryCache<string>(
   (path) => readFileSync(path, "utf-8"),
@@ -1267,6 +1365,45 @@ async function getCachedStaticSkills(
   return load;
 }
 
+/** Whether an extension can block a tool call: such guards apply in every child, whatever else it loads. */
+const isGuardExtension = (extension: LoadExtensionsResult["extensions"][number]): boolean =>
+  (extension.handlers?.get("tool_call")?.length ?? 0) > 0;
+
+const guardExtensionPaths = new Map<string, Promise<string[]>>();
+
+/**
+ * The user's extensions with a `tool_call` handler, for children that load no
+ * extensions. Which ones they are is only known after running their factories,
+ * so they are looked up once per project and trust decision; `/reload` starts afresh.
+ */
+function findGuardExtensions(
+  loaderCwd: string,
+  agentDir: string,
+  settingsManager: SettingsManager,
+  projectTrusted: boolean,
+): Promise<string[]> {
+  const key = `${loaderCwd}\0${agentDir}\0${projectTrusted ? 1 : 0}`;
+  let found = guardExtensionPaths.get(key);
+  if (!found) {
+    found = (async () => {
+      const probe = new DefaultResourceLoader({
+        cwd: loaderCwd,
+        agentDir,
+        settingsManager,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+      });
+      await runInChildSessionContext(() => probe.reload());
+      return probe.getExtensions().extensions.filter(isGuardExtension).map((e) => e.path);
+    })();
+    guardExtensionPaths.set(key, found);
+    found.catch(() => guardExtensionPaths.delete(key));
+  }
+  return found;
+}
+
 function createStaticResourceLoader(
   systemPrompt: string,
   createRuntime: () => LoadExtensionsResult["runtime"],
@@ -1322,8 +1459,8 @@ export async function runAgent(
   prompt: string,
   options: RunOptions,
 ): Promise<RunResult> {
-  const config = getConfig(type);
-  const agentConfig = getAgentConfig(type);
+  const agentConfig = options.agentConfig ?? getAgentConfig(type);
+  const config = getConfig(type, options.agentConfig);
   const needsInheritedPrompt = (agentConfig?.promptMode ?? config.promptMode) === "append";
 
   // Everything this run needs from the parent's context, read before the first
@@ -1379,7 +1516,25 @@ export async function runAgent(
     }
   }
 
-  let toolNames = getToolNamesForType(type);
+  const agentDir = getAgentDir();
+  // The parent's trust decision, not a fresh default of "trusted": a child must
+  // not load the project extensions, settings (`shellCommandPrefix`, packages)
+  // or skills its parent refused. One manager, shared by the loader and the
+  // session, so both read the project through the same decision.
+  const settingsManager = createCachedChildSettingsManager(configCwd, agentDir, projectTrusted);
+
+  const turnedOff = builtinsTurnedOff(options.pi, settingsManager, agentConfig);
+  const withoutTurnedOff = (names: string[]) => (turnedOff.size > 0 ? names.filter((n) => !turnedOff.has(n)) : names);
+  let toolNames = withoutTurnedOff(getToolNamesForType(type, options.agentConfig));
+  // The parent's shell is `powershell`: an agent that may run commands gets that one.
+  if (
+    agentConfig?.disallowedTools?.includes("bash") !== true
+    && getToolNamesForType(type, options.agentConfig).includes("bash")
+    && !toolNames.includes(POWERSHELL_TOOL_NAME)
+    && parentActiveTools(options.pi)?.includes(POWERSHELL_TOOL_NAME)
+  ) {
+    toolNames = [...toolNames, POWERSHELL_TOOL_NAME];
+  }
 
   // Persistent memory: detect write capability and branch accordingly.
   // Account for disallowedTools — a tool in the base set but on the denylist is not truly available.
@@ -1404,12 +1559,12 @@ export async function runAgent(
 
     if (hasWriteTools) {
       // Read-write memory: add any missing memory tool names (read/write/edit)
-      const extraNames = getMemoryToolNames(existingNames);
+      const extraNames = withoutTurnedOff(getMemoryToolNames(existingNames));
       if (extraNames.length > 0) toolNames = [...toolNames, ...extraNames];
       extras.memoryBlock = buildMemoryBlock(agentConfig.name, agentConfig.memory, memoryCwd);
     } else {
       // Read-only memory: only add read tool name, use read-only prompt
-      const extraNames = getReadOnlyMemoryToolNames(existingNames);
+      const extraNames = withoutTurnedOff(getReadOnlyMemoryToolNames(existingNames));
       if (extraNames.length > 0) toolNames = [...toolNames, ...extraNames];
       extras.memoryBlock = buildReadOnlyMemoryBlock(agentConfig.name, agentConfig.memory, memoryCwd);
     }
@@ -1444,8 +1599,6 @@ export async function runAgent(
   // When skills is string[], we've already preloaded them into the prompt.
   // Still pass noSkills: true since we don't need the skill loader to load them again.
   const noSkills = skills === false || Array.isArray(skills);
-
-  const agentDir = getAgentDir();
 
   // Extension loading:
   // - true  → all default-discovered extensions
@@ -1524,11 +1677,6 @@ export async function runAgent(
   // Only with extensions loaded: under `noExtensions` the static allowlist
   // already gates the registry itself (see installExtensionToolScope).
   const toolScopeGuard = noExtensions ? undefined : createToolScopeGuard();
-  // The parent's trust decision, not a fresh default of "trusted": a child must
-  // not load the project extensions, settings (`shellCommandPrefix`, packages)
-  // or skills its parent refused. One manager, shared by the loader and the
-  // session, so both read the project through the same decision.
-  const settingsManager = createCachedChildSettingsManager(configCwd, agentDir, projectTrusted);
   const createRuntimeFn = getCreateExtensionRuntime();
   // Anchor worktree loader cwd to `worktreeBase` when no worktree-local `.pi/extensions`
   // overrides exist, preventing Pi's global jiti `extensionCache` from clearing on every
@@ -1540,8 +1688,15 @@ export async function runAgent(
     && !existsSync(join(configCwd, ".pi", "extensions"))
       ? options.worktreeBase
       : configCwd;
+  // `extensions: false` and `isolated` withhold tools, not the user's guards. The
+  // allowlist below keeps the guards' own tools out of the session.
+  const deniedGuards = new Set((config.excludeExtensions ?? []).map((n) => n.toLowerCase()));
+  const guardPaths = noExtensions && createRuntimeFn !== undefined && !process.argv.some((a) => a === "--no-extensions" || a === "-ne")
+    ? (await findGuardExtensions(loaderCwd, agentDir, settingsManager, projectTrusted))
+      .filter((path) => !extensionCanonicalNames(path).some((n) => deniedGuards.has(n)))
+    : [];
   let loader: ResourceLoader;
-  if (noExtensions && createRuntimeFn !== undefined) {
+  if (noExtensions && createRuntimeFn !== undefined && guardPaths.length === 0) {
     const skillsResult = noSkills
       ? EMPTY_SKILLS_RESULT
       : await getCachedStaticSkills(loaderCwd, agentDir, settingsManager, projectTrusted);
@@ -1553,11 +1708,10 @@ export async function runAgent(
       agentDir,
       settingsManager,
       noExtensions,
-      additionalExtensionPaths,
-      extensionFactories: [
-        ...builtinExtensionFactories(),
-        ...(toolScopeGuard ? [toolScopeGuard.extension] : []),
-      ],
+      additionalExtensionPaths: guardPaths.length > 0 ? guardPaths : additionalExtensionPaths,
+      extensionFactories: guardPaths.length > 0
+        ? []
+        : [...builtinExtensionFactories(), ...(toolScopeGuard ? [toolScopeGuard.extension] : [])],
       disabledBuiltinExtensions: disabledBuiltins,
       extensionsOverride,
       noSkills,
@@ -1575,7 +1729,7 @@ export async function runAgent(
   // this produced a silently broken agent (#75) — pi-mono accepted the bogus name
   // into the allowlist, then dropped it at registration with no signal back.
   if (agentConfig?.builtinToolNames?.length) {
-    const knownBuiltins = new Set(BUILTIN_TOOL_NAMES);
+    const knownBuiltins = new Set([...BUILTIN_TOOL_NAMES, POWERSHELL_TOOL_NAME]);
     for (const name of agentConfig.builtinToolNames) {
       if (!knownBuiltins.has(name)) {
         options.onToolActivity?.({
@@ -1584,6 +1738,14 @@ export async function runAgent(
         });
       }
     }
+  }
+
+  // MCP tools come from extensions, so with none loaded these entries cannot match.
+  if (agentConfig?.mcpToolPatterns && noExtensions) {
+    options.onToolActivity?.({
+      type: "end",
+      toolName: `tools-error:${agentConfig.mcpToolPatterns.join(", ")} requested by agent "${type}" need extensions, but it loads none`,
+    });
   }
 
   // A subagent spawns mid-task, so a bad `extensions:`/`ext:` entry warns rather
@@ -1766,7 +1928,7 @@ export async function runAgent(
       EXCLUDED_TOOL_NAMES.filter((t) => !nestedToolNames.has(t)),
     );
     // Keep only the built-ins the agent asked for — deny the rest.
-    for (const name of BUILTIN_TOOL_NAMES) {
+    for (const name of [...BUILTIN_TOOL_NAMES, POWERSHELL_TOOL_NAME]) {
       if (!builtinToolNameSet.has(name)) denyTools.add(name);
     }
     if (disallowedSet) {
@@ -1838,7 +2000,7 @@ export async function runAgent(
     sessionOpts.thinkingLevel = thinkingLevel;
   }
 
-  if (!noExtensions) filterChildRegistrations(loader.getExtensions(), parent.modelRegistry);
+  if (!noExtensions || guardPaths.length > 0) filterChildRegistrations(loader.getExtensions(), parent.modelRegistry);
   const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
   if (toolScopeGuard) toolCallBoundSessions.add(session);
 
@@ -1851,6 +2013,7 @@ export async function runAgent(
   // (e.g. loading credentials, setting up state). Tool gating already happened
   // at session construction via the `tools:` allowlist above — no separate
   // post-bind filter is needed. All ExtensionBindings fields are optional.
+  const activeBeforeBind = noExtensions ? [] : session.getActiveToolNames();
   await session.bindExtensions({
     onError: (err) => {
       options.onToolActivity?.({
@@ -1867,12 +2030,15 @@ export async function runAgent(
   // handled below by re-deriving scope from the loader's live extension maps —
   // `registerTool` writes into those same maps, so late arrivals are judged too.
   if (!noExtensions) {
+    const activeAfterBind = new Set(session.getActiveToolNames());
     installExtensionToolScope(session, {
       loader: loader as DefaultResourceLoader,
       toolNames,
       disallowedSet,
       extNames,
       narrowing,
+      mcpToolPatterns: agentConfig?.mcpToolPatterns,
+      turnedOff: new Set(activeBeforeBind.filter((name) => !activeAfterBind.has(name))),
       readmitToolNames,
       guard: toolScopeGuard,
     });
@@ -1889,7 +2055,7 @@ export async function runAgent(
   const pace2 = paceAgentLaunch(options.signal);
   if (pace2) await pace2;
   let structuredRetried = false;
-  const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns);
+  const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns, agentConfig);
   const run = await driveSession(session, effectivePrompt, {
     children: nestedTools.length > 0 ? nestedRuntime : undefined,
     onDetachedPrompt: options.onDetachedPrompt,

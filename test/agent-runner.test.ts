@@ -89,6 +89,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 
 vi.mock("../src/agent-types.js", () => ({
   BUILTIN_TOOL_NAMES: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+  POWERSHELL_TOOL_NAME: "powershell",
   getConfig: vi.fn(() => ({
     displayName: "Explore",
     description: "Explore",
@@ -1943,7 +1944,7 @@ describe("agent-runner master tool allowlist", () => {
     const opts = createAgentSession.mock.calls[0][0];
     expect(opts.tools).toBeUndefined();
     expect(new Set(opts.excludeTools)).toEqual(
-      new Set([...Object.values(SUBAGENT_TOOL_NAMES), "bash"]),
+      new Set([...Object.values(SUBAGENT_TOOL_NAMES), "bash", "powershell"]),
     );
 
     // The active set is repaired AFTER bindExtensions (tools may register during

@@ -253,11 +253,16 @@ export function newAgentFileName(input: string): { fileName: string } | { error:
   return { fileName: `${name}.md` };
 }
 
-/** Render a built-in tool list as a `tools:` frontmatter value. */
-function formatToolsField(tools: string[] | undefined): string {
-  if (tools === undefined) return "all";
-  if (tools.length === 0) return "none";
-  return tools.join(", ");
+/**
+ * Render an agent's tools as a `tools:` frontmatter value, `ext:` and `mcp__` entries
+ * included: written without them the copy would have a different tool set.
+ */
+function formatToolsField(cfg: Pick<AgentConfig, "builtinToolNames" | "extSelectors" | "mcpToolPatterns">): string {
+  const selectors = [...(cfg.extSelectors ?? []), ...(cfg.mcpToolPatterns ?? [])];
+  const tools = cfg.builtinToolNames;
+  if (selectors.length === 0) return tools === undefined ? "all" : tools.length === 0 ? "none" : tools.join(", ");
+  // Quoted: a YAML value may not start with `*`.
+  return JSON.stringify([...(tools ?? ["*"]), ...selectors].join(", "));
 }
 
 /** Serialize an AgentConfig to a full .md file (frontmatter + system prompt) for eject. */
@@ -269,7 +274,7 @@ export function serializeAgentFile(cfg: AgentConfig): string {
   // Absent means "all built-ins"; an EMPTY list means explicitly zero. Writing
   // `all` for both would hand a deliberately tool-less agent the whole toolbox
   // the first time it is ejected.
-  fmFields.push(`tools: ${formatToolsField(cfg.builtinToolNames)}`);
+  fmFields.push(`tools: ${formatToolsField(cfg)}`);
   if (cfg.model) fmFields.push(`model: ${cfg.model}`);
   if (cfg.thinking) fmFields.push(`thinking: ${cfg.thinking}`);
   if (cfg.maxTurns) fmFields.push(`max_turns: ${cfg.maxTurns}`);

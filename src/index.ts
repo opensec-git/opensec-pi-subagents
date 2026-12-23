@@ -1287,6 +1287,8 @@ export default function (pi: ExtensionAPI) {
     // Internal too: a forged value would hide an RPC-spawned agent inside
     // someone else's workflow, and take it out of the concurrency pool with it.
     delete safeOptions.workflowId;
+    // The definition comes from the agent files, never from a caller.
+    delete safeOptions.agentConfig;
     delete safeOptions.depth;
     delete safeOptions.maxSubagentDepth;
     delete safeOptions.configCwd;
@@ -5084,6 +5086,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     } else if (choice === "Create new agent") {
       await showCreateWizard(ctx);
     } else if (choice === "Settings") {
+      savedSettings = snapshotSettings();
       await showSettings(ctx);
       await showAgentsMenu(ctx);
     }
@@ -5571,9 +5574,8 @@ Write the file using the write tool. Only write the file, nothing else.`;
   }
 
   /**
-   * Every settings mutation writes this WHOLE object back to disk, so a field
-   * missing here is erased from the user's subagents.json the next time they
-   * toggle something unrelated. `SubagentsSettings` has every field optional,
+   * A settings change is saved by comparing two of these, so a field missing
+   * here would never be saved. `SubagentsSettings` has every field optional,
    * so a `: SubagentsSettings` return annotation would let a newly-added setting
    * be forgotten here and still type-check. `satisfies` instead: it still checks
    * each value's type and rejects a mistyped key, but leaves the return type
@@ -5613,10 +5615,9 @@ Write the file using the write tool. Only write the file, nothing else.`;
       // `fallbackSubagent` below.
       workflowsEnabled: isWorkflowsPinned() ? isWorkflowsEnabled() : undefined,
       maxSubagentDepth: getMaxSubagentDepth(),
-      // Deliberately NOT `?? "general-purpose"`: every settings change writes the
-      // whole snapshot, and materializing the implicit default would turn it into
-      // explicit configuration — which then fails loudly if general-purpose later
-      // goes away. undefined is dropped by JSON.stringify.
+      // Deliberately NOT `?? "general-purpose"`: that would turn the implicit
+      // default into explicit configuration, which then fails loudly if
+      // general-purpose later goes away.
       fallbackSubagent: getFallbackSubagent(),
       reportUsage: isReportUsageEnabled(),
       showCost: isShowCostEnabled(),
@@ -5629,7 +5630,7 @@ Write the file using the write tool. Only write the file, nothing else.`;
 
   // Compile-time completeness guard for snapshotSettings(). If a field is added
   // to SubagentsSettings and not mirrored above, this Exclude is non-empty and
-  // fails to satisfy `never` — turning a silent settings-erasure bug into a
+  // fails to satisfy `never` — turning a setting that is never saved into a
   // typecheck error. `npm run typecheck` runs in CI. (`projectTrust` is read from the
   // global file only, so it is never part of the project snapshot.)
   type _NoMissingSettingsKeys =
@@ -5642,6 +5643,9 @@ Write the file using the write tool. Only write the file, nothing else.`;
   const NUMERIC_IDS = new Set([
     "maxConcurrent", "maxConcurrentForeground", "defaultMaxTurns", "graceTurns", "toolTimeoutSeconds", "maxSubagentDepth",
   ]);
+
+  /** The settings as last written, or as they were when the menu opened: a save writes what differs. */
+  let savedSettings: SubagentsSettings = {};
 
   async function showSettings(ctx: ExtensionCommandContext) {
     function buildItems(): SettingItem[] {
@@ -6108,16 +6112,22 @@ Write the file using the write tool. Only write the file, nothing else.`;
     }
   }
 
-  // Persist the current snapshot, emit `subagents:settings_changed`, and surface
+  // Persist what changed, emit `subagents:settings_changed`, and surface
   // the right toast. Successful saves show info; persistence failures downgrade
   // to warning so users aren't silently reverted on restart. Event fires regardless
   // of outcome so listeners see the in-memory change.
   function notifyApplied(ctx: ExtensionCommandContext, successMsg: string) {
-    const { message, level } = saveAndEmitChanged(
-      snapshotSettings(),
+    const snapshot = snapshotSettings();
+    const { message, level, persisted } = saveAndEmitChanged(
+      snapshot,
+      savedSettings,
       successMsg,
       (event, payload) => pi.events.emit(event, payload),
+      process.cwd(),
+      projectTrusted,
     );
+    // After a failed write the next change in this menu retries it.
+    if (persisted) savedSettings = snapshot;
     ctx.ui.notify(message, level);
   }
 

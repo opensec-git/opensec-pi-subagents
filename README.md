@@ -339,7 +339,9 @@ Code; `isolated:` from the file still applies), and an agent reopened from its s
 
 `tools:` limits built-in tools only. Tools registered by extensions stay available unless the file sets
 `extensions: false` (or names the extensions to load), or lists `ext:` selectors in `tools:`, which turns extension
-tools into an allowlist. The built-in `Explore` and `Plan` agents get `read`, `grep`, `find` and `ls` and no extension
+tools into an allowlist. `mcp__` entries in `tools:` limit MCP tools: with `tools: read, mcp__gh__get_issue` the agent
+gets that one MCP tool, whichever extension serves it. `mcp__gh` means every tool of the server and `*` matches any
+text (`mcp__*__search`). The `codemode` and `tool_search` bridges that reach MCP tools stay available. The built-in `Explore` and `Plan` agents get `read`, `grep`, `find` and `ls` and no extension
 tools, so they cannot write files or run commands; a file named `Explore.md` or `Plan.md` replaces them if you want
 them to have more.
 
@@ -353,9 +355,18 @@ extension (address them by the full `builtin:` name), and off for everyone with 
 setting or `--no-extensions`. Pi's built-in MCP (`builtin:mcp`) is the exception: subagents do not load it, so no
 child starts its own set of `mcp.json` servers, unless the agent file names it, e.g. `extensions: ["*", builtin:mcp]`
 (`--no-mcp` still keeps it out). MCP tools are reached through codemode or `tool_search`, so an `ext:` allowlist must
-name that bridge too: `tools: "read, ext:builtin:codemode, ext:builtin:mcp/mcp__srv__search"`. A bare
-`mcp__<server>__<tool>` name in `tools:` is reported as an unknown built-in (`tools-error:`); name MCP tools with
-`ext:builtin:mcp/<tool>`.
+name that bridge too: `tools: "read, ext:builtin:codemode, ext:builtin:mcp/mcp__srv__search"`. An `mcp__` entry keeps
+the bridges by itself.
+
+Tools turned off for the session are off in subagents: built-ins removed with `--exclude-tools` or left out of
+`--tools`, default tools dropped by Pi's `defaultTools` setting (an agent file that lists its tools overrides that
+one), and tools an extension deactivates at `session_start`. A parent that has no built-in tools at all, or only
+deactivated them, still gives its agents theirs. When the parent's shell is `powershell`, agents with `bash` get
+`powershell` too.
+
+Extensions that handle `tool_call` (guards that can block a call) also load in agents that load no extensions:
+`Explore`, `Plan`, `extensions: false` and `isolated: true`. Their own tools are not added. `exclude_extensions:` leaves
+one out.
 
 A subagent activates only the tools Pi itself would declare to the model: `direct` and `model-only` tools, minus those
 registered with `defaultActive: false` unless the agent names them (`ext:foo/bar`). `codemode` and `deferred` tools
@@ -508,7 +519,7 @@ At least one of `script`, `scriptPath` or `name` is required.
 
 Settings are read from the global `~/.pi/agent/subagents.json` and the project's `.pi/subagents.json` (the project file
 wins, and is read only in a trusted project; see [Project trust](#project-trust)). `/agents → Settings` writes the
-project file.
+changed setting to the project file when there is one in use, and to the global file otherwise.
 
 | Setting | Default | Meaning |
 |---|---|---|

@@ -1176,6 +1176,13 @@ Prompt.`);
       expect(roundTrip({ builtinToolNames: ["read", "grep"] }).builtinToolNames).toEqual(["read", "grep"]);
     });
 
+    it("preserves `ext:` and `mcp__` entries", () => {
+      const own = { builtinToolNames: ["read"], extSelectors: ["ext:foo/bar"], mcpToolPatterns: ["mcp__gh__*"] };
+      expect(roundTrip(own)).toMatchObject(own);
+      expect(roundTrip({ ...own, builtinToolNames: undefined })).toMatchObject({ ...own, builtinToolNames: BUILTIN_TOOL_NAMES });
+      expect(roundTrip({ ...own, builtinToolNames: [] })).toMatchObject({ ...own, builtinToolNames: [] });
+    });
+
     it("preserves the full built-in set", () => {
       expect(roundTrip({ builtinToolNames: [...BUILTIN_TOOL_NAMES] }).builtinToolNames)
         .toEqual([...BUILTIN_TOOL_NAMES]);

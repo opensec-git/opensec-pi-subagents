@@ -52,6 +52,9 @@ export interface AgentConfig {
   /** Raw `ext:` selector entries from the `tools:` CSV, e.g. ["ext:foo", "ext:bar/x"].
    * Presence of any entry flips extension tools to an explicit allowlist. */
   extSelectors?: string[];
+  /** `mcp__` entries from the `tools:` CSV (exact names or `*` patterns), as in Pi's
+   * `--tools`: only the matching MCP tools stay. */
+  mcpToolPatterns?: string[];
   /** Tool denylist — these tools are removed even if `builtinToolNames` or extensions include them. */
   disallowedTools?: string[];
   /** true = inherit all, string[] = only listed, false = none */

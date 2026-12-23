@@ -5,7 +5,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { BUILTIN_TOOL_NAMES, isDefaultsDisabled } from "./agent-types.js";
+import { BUILTIN_TOOL_NAMES, isDefaultsDisabled, POWERSHELL_TOOL_NAME } from "./agent-types.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { createDiscoveryCache } from "./discovery-cache.js";
 import { splitThinkingSuffix } from "./model-resolver.js";
@@ -35,6 +35,7 @@ interface ParsedAgentFile {
   description: string | undefined;
   builtinToolNames: string[];
   extSelectors: string[] | undefined;
+  mcpToolPatterns: string[] | undefined;
   disallowedTools: string[] | undefined;
   extensions: true | string[] | false;
   excludeExtensions: string[] | undefined;
@@ -66,7 +67,7 @@ const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
   (path) => {
     const parsed = parseAgentFrontmatter<Record<string, unknown>>(readFileSync(path, "utf-8"));
     const fm = parsed.frontmatter;
-    const { builtinToolNames, extSelectors } = parseToolsField(fm.tools);
+    const { builtinToolNames, extSelectors, mcpToolPatterns } = parseToolsField(fm.tools);
     const modelPin = str(fm.model);
     const { model, thinking } = modelPin ? splitThinkingSuffix(modelPin) : { model: undefined, thinking: undefined };
     return {
@@ -78,6 +79,7 @@ const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
       description: str(fm.description),
       builtinToolNames,
       extSelectors,
+      mcpToolPatterns,
       // `disallowedTools` is Claude Code's spelling of the key. Each entry denies
       // the tool with exactly that name and the pi built-in it maps to, so an
       // extension tool named `glob` stays denied rather than becoming `find`.
@@ -239,6 +241,7 @@ function loadFromDir(dir: string, agents: Map<string, AgentConfig>, source: "pro
       description: parsed.description ?? name,
       builtinToolNames: [...parsed.builtinToolNames],
       extSelectors: parsed.extSelectors ? [...parsed.extSelectors] : undefined,
+      mcpToolPatterns: parsed.mcpToolPatterns ? [...parsed.mcpToolPatterns] : undefined,
       disallowedTools: parsed.disallowedTools ? [...parsed.disallowedTools] : undefined,
       extensions: Array.isArray(parsed.extensions) ? [...parsed.extensions] : parsed.extensions,
       excludeExtensions: parsed.excludeExtensions ? [...parsed.excludeExtensions] : undefined,
@@ -473,27 +476,41 @@ const CLAUDE_CODE_TOOL_ALIASES: Record<string, string> = { glob: "find", multied
  */
 function normalizeToolName(name: string): string {
   const lower = name.toLowerCase();
-  if (BUILTIN_TOOL_NAMES.includes(lower)) return lower;
+  if (BUILTIN_TOOL_NAMES.includes(lower) || lower === POWERSHELL_TOOL_NAME) return lower;
   return Object.hasOwn(CLAUDE_CODE_TOOL_ALIASES, lower) ? CLAUDE_CODE_TOOL_ALIASES[lower] : name;
 }
 
 /**
- * Partition the `tools:` CSV into the built-in tool allowlist and raw `ext:` selectors.
+ * Partition the `tools:` CSV into the built-in tool allowlist, raw `ext:` selectors and `mcp__` entries.
  * `*` (and the case-insensitive alias `all`, for `tools: all`) expands to all
  * built-ins; plain entries are built-in names, in pi's or Claude Code's spelling;
- * `ext:` entries are extension-tool selectors parsed later by the runner.
+ * `ext:` entries are extension-tool selectors parsed later by the runner;
+ * `mcp__<server>__<tool>` entries (exact or `*` patterns) narrow MCP tools, as Pi's `--tools` does.
  * omitted → all built-ins, no selectors.
- * `tools:` present with only `ext:` entries → zero built-ins (use `*`).
+ * `tools:` present with only `ext:` or `mcp__` entries → zero built-ins (use `*`).
  */
-function parseToolsField(val: unknown): { builtinToolNames: string[]; extSelectors: string[] | undefined } {
+function parseToolsField(val: unknown): {
+  builtinToolNames: string[];
+  extSelectors: string[] | undefined;
+  mcpToolPatterns: string[] | undefined;
+} {
   const entries = csvList(val, BUILTIN_TOOL_NAMES);
   const isWildcard = (e: string) => e === "*" || e.toLowerCase() === "all";
+  const isMcp = (e: string) => e.startsWith("mcp__");
   const hasWildcard = entries.some(isWildcard);
-  const plain = [...new Set(entries.filter(e => !isWildcard(e) && !e.startsWith("ext:")).map(normalizeToolName))];
+  const plain = [
+    ...new Set(entries.filter(e => !isWildcard(e) && !e.startsWith("ext:") && !isMcp(e)).map(normalizeToolName)),
+  ];
   const extEntries = entries.filter(e => e.startsWith("ext:"));
+  // A server-level `mcp__<server>` means every tool of that server, as in Claude Code.
+  const mcpEntries = entries.filter(isMcp).map(e => {
+    const server = e.slice("mcp__".length);
+    return server && !server.includes("__") && !server.includes("*") ? `${e}__*` : e;
+  });
   return {
     builtinToolNames: hasWildcard ? [...new Set([...BUILTIN_TOOL_NAMES, ...plain])] : plain,
     extSelectors: extEntries.length > 0 ? extEntries : undefined,
+    mcpToolPatterns: mcpEntries.length > 0 ? mcpEntries : undefined,
   };
 }
 
