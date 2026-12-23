@@ -2349,6 +2349,15 @@ describe("AgentManager — names as additive aliases", () => {
     expect(manager.resolveMention("explore")).toMatchObject({ kind: "live", record: { id } });
   });
 
+  it("reaches it by the start of its id its session is named with", () => {
+    resolvedRun();
+    manager = new AgentManager();
+    const id = spawnNamed(manager, "Explore", "auth-audit");
+
+    expect(manager.resolveMention(id.slice(0, 8))).toMatchObject({ kind: "live", record: { id } });
+    expect(manager.resolveMention(id.slice(0, 5))).toBeUndefined();
+  });
+
   it("slugs a name that isn't typeable rather than rejecting the spawn", () => {
     resolvedRun();
     manager = new AgentManager();

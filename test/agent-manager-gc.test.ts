@@ -217,7 +217,10 @@ describe("AgentManager — tombstones outliving the GC", () => {
 
     expect(manager.getRecord(id)!.handle).toBe("explore-2");
     // ...and `@explore` still means the conversation you can resume.
-    expect(manager.resolveMention("explore")?.kind).toBe("tombstone");
+    const old = manager.resolveMention("explore");
+    expect(old?.kind).toBe("tombstone");
+    const oldId = manager.listTombstones()[0].id;
+    expect(manager.resolveMention(oldId.slice(0, 8))).toEqual(old);
   });
 
   it("prefers a live agent over a tombstone holding the same name", async () => {

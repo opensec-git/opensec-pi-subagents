@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PI_SUBAGENTS_RESUME_FILTER` calls closed, are left alone. See README, After a headless run was cut off. The TUI and
   RPC mode still only name them.
 - `PI_SUBAGENT_SESSION_DIR` keeps every subagent session in one folder instead of one folder per parent session.
+- An agent is also found by the first eight characters of its internal id, which is what its session is named with and
+  what pi-second-opinion's notice about a review that outlived its agent names it by.
 - `notificationResultMaxChars` cuts long answers in completion notifications, with a pointer to the rest.
 
 ### Changed

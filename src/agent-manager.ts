@@ -2650,6 +2650,15 @@ export class AgentManager {
         return { kind: "tombstone", entry };
       }
     }
+    // The start of an id, as an agent's session is named (`type#1a2b3c4d`): other extensions know it by that only.
+    if (/^[0-9a-f]{8}$/.test(wanted)) {
+      for (const record of this.agents.values()) {
+        if (record.id.startsWith(wanted) && isTopLevelAgent(record) && this.isVisible(record)) return { kind: "live", record };
+      }
+      for (const entry of this.tombstones.values()) {
+        if (entry.id.startsWith(wanted) && isTopLevelTombstone(entry) && this.isVisible(entry)) return { kind: "tombstone", entry };
+      }
+    }
     return undefined;
   }
 
