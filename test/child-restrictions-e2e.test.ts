@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxToolCall } from "@earendil-works/pi-ai";
+import { parseArgs } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { agentCall, type FauxResponder, type RunPrintModeOptions, runPrintMode } from "./helpers/print-mode-runner.js";
 
@@ -31,24 +32,32 @@ function project(files: Record<string, string> = {}): string {
 
 const agentFile = (frontmatter: string) => `---\ndescription: test agent\n${frontmatter}\n---\nTEST AGENT PROMPT\n`;
 
-/** Spawn one child and return the tools its first request offered. */
+/** Spawn one child and return the tools its first request offered. `flags` is what the user typed after `pi`. */
 async function childTools(
-  options: Partial<RunPrintModeOptions> & { type?: string; call?: Record<string, unknown> } = {},
+  options: Partial<RunPrintModeOptions> & { type?: string; call?: Record<string, unknown>; flags?: string[] } = {},
 ): Promise<string[]> {
-  const { type = "general-purpose", call, ...run } = options;
+  const { type = "general-purpose", call, flags = [], ...run } = options;
+  const { tools, excludeTools } = parseArgs(flags);
   let seen: string[] | undefined;
   const respond: FauxResponder = (context) => {
-    const tools = context.tools ?? [];
-    if (tools.some((t) => t.name === "Agent")) {
+    if (!JSON.stringify(context.messages.filter((m) => m.role === "user")).includes("look")) {
       return context.messages.some((m) => m.role === "toolResult")
         ? "parent done"
         : agentCall({ prompt: "look", description: "tool probe", subagent_type: type, run_in_background: false, ...call });
     }
-    seen ??= tools.map((t) => t.name);
+    seen ??= (context.tools ?? []).map((t) => t.name);
     return "child done";
   };
-  const result = await runPrintMode({ cwd: run.cwd ?? project(), prompt: "go", respond, live: false, projectTrusted: true, ...run });
-  await result.dispose();
+  const argv = process.argv;
+  process.argv = ["node", "pi", ...flags];
+  try {
+    const result = await runPrintMode({
+      cwd: run.cwd ?? project(), prompt: "go", respond, live: false, projectTrusted: true, tools, excludeTools, ...run,
+    });
+    await result.dispose();
+  } finally {
+    process.argv = argv;
+  }
   return [...(seen ?? ["(no child ran)"])].sort();
 }
 
@@ -56,15 +65,62 @@ describe("tools the user turned off for the session", () => {
   it("stay off in a child when the parent excludes them", async () => {
     expect(await childTools({ excludeTools: ["bash", "write", "edit"] })).toEqual(["find", "grep", "ls", "read"]);
     expect(await childTools({ excludeTools: ["grep"], type: "Explore" })).toEqual(["find", "ls", "read"]);
+    expect(await childTools({ flags: ["--exclude-tools", "grep,find,ls"], type: "Explore" })).toEqual(["read"]);
+    expect(await childTools({ flags: ["-xt", "g*,fin*,l*"] })).toEqual(["bash", "edit", "read", "write"]);
+    expect(await childTools({ flags: ["-xt", ALL.join(",")] })).toEqual([]);
+    expect(await childTools({ flags: ["--tools", "Agent", "-xt", "bash,write"] })).toEqual(["edit", "find", "grep", "ls", "read"]);
+    expect(await childTools({
+      flags: ["-xt", "power*"], cwd: project({ ".pi/agents/shell.md": agentFile("tools: read, powershell") }), type: "shell",
+    })).toEqual(["read"]);
+  });
+
+  it("stay off in a child when they come from an extension", async () => {
+    const files = {
+      ".pi/extensions/sample.ts": `export default function (pi: any) {
+  pi.registerTool({ name: "sample_tool", label: "s", description: "s", parameters: { type: "object", properties: {} }, async execute() { return { content: [] }; } });
+}`,
+      ".pi/agents/picky.md": agentFile("tools: read, ext:sample/sample_tool"),
+    };
+    expect(await childTools({ cwd: project(files) })).toEqual([...ALL, "sample_tool"].sort());
+    expect(await childTools({ cwd: project(files), flags: ["-xt", "sample_*"] })).toEqual(ALL);
+    expect(await childTools({ cwd: project(files), flags: ["-xt", "sample_*"], type: "picky" })).toEqual(["read"]);
+    expect(await childTools({ cwd: project(files), flags: ["--tools", "-sample_tool"] })).toEqual(ALL);
+    expect(await childTools({ cwd: project(files), flags: ["--tools", "-sample_tool"], type: "picky" })).toEqual(["read", "sample_tool"]);
+  });
+
+  it("stay off among the tools an agent gets for agents of its own", async () => {
+    for (const extensions of [true, false]) {
+      const lead = agentFile(`tools: read\nextensions: ${extensions}\nallowed_subagents: all`);
+      const tools = await childTools({ cwd: project({ ".pi/agents/lead.md": lead }), flags: ["-xt", "steer_*"], type: "lead" });
+      expect(tools).toContain("Agent");
+      expect(tools).not.toContain("steer_subagent");
+    }
   });
 
   it("stay off when `defaultTools` drops them, unless the agent file lists its tools", async () => {
     const files = {
       ".pi/settings.json": JSON.stringify({ defaultTools: ["-bash"] }),
       ".pi/agents/runner.md": agentFile("tools: read, bash"),
+      ".pi/agents/full.md": agentFile("tools: all"),
+      ".pi/agents/plain.md": agentFile("max_turns: 5"),
     };
     expect(await childTools({ cwd: project(files), defaultTools: ["-bash"] })).toEqual(ALL.filter((t) => t !== "bash"));
     expect(await childTools({ cwd: project(files), defaultTools: ["-bash"], type: "runner" })).toEqual(["bash", "read"]);
+    expect(await childTools({ cwd: project(files), defaultTools: ["-bash"], type: "full" })).toEqual(ALL);
+    expect(await childTools({ cwd: project(files), defaultTools: ["-bash"], type: "plain" })).not.toContain("bash");
+  });
+
+  it("stay off when `--tools` drops them by name, unless the agent file lists its tools", async () => {
+    const flags = ["--tools", "-bash,-edit,-write"];
+    expect(await childTools({ flags })).toEqual(["find", "grep", "ls", "read"]);
+    expect(await childTools({ flags: ["--tools", "-grep"] })).toEqual(ALL.filter((t) => t !== "grep"));
+    // In order, as Pi applies them.
+    expect(await childTools({ flags: ["--tools", "-grep,-bash,+grep,+bash"] })).toEqual(ALL);
+    expect(await childTools({ flags: ["--tools", "+grep,-grep"] })).toEqual(ALL.filter((t) => t !== "grep"));
+    expect(await childTools({ flags, cwd: project({ ".pi/agents/runner.md": agentFile("tools: read, bash") }), type: "runner" }))
+      .toEqual(["bash", "read"]);
+    // Dropping every default is a parent that only delegates.
+    expect(await childTools({ flags: ["--tools", "-read,-bash,-edit,-write"] })).toEqual(ALL);
   });
 
   it("a parent that only delegates still gives its agents tools", async () => {

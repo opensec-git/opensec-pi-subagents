@@ -20,6 +20,7 @@ import {
   type ExtensionAPI,
   getAgentDir,
   type InlineExtension,
+  parseArgs,
   SessionManager,
   SettingsManager,
   type ToolInfo,
@@ -367,7 +368,7 @@ const MCP_BRIDGE_TOOL_NAMES = new Set([CODEMODE_TOOL_NAME, "tool_search"]);
 
 const isMcpToolName = (name: string) => name.startsWith("mcp__") || MCP_RESOURCE_TOOL_NAMES.has(name);
 
-/** Whether `name` matches one of the `tools:` `mcp__` entries: an exact name or a `*` pattern. */
+/** Whether `name` matches one of the entries: an exact name or a `*` pattern, as in Pi's tool flags. */
 function matchesToolPattern(name: string, patterns: readonly string[]): boolean {
   return patterns.some((p) =>
     p.includes("*")
@@ -1216,41 +1217,51 @@ function parentActiveTools(pi: Partial<Pick<ExtensionAPI, "getActiveTools">> | u
 }
 
 /**
- * The built-ins the user turned off for the session, which a subagent must not
- * bring back:
+ * What the user turned off for the session, as tool names and `*` patterns. A
+ * subagent must not bring it back:
  *
- *   - missing from the parent's registry (`--exclude-tools`, `--tools`);
- *   - Pi's default tools left out by the `defaultTools` setting, unless the agent
- *     file lists its tools: those are defaults, and a list overrides them.
+ *   - what `--exclude-tools` names;
+ *   - built-ins missing from the parent's registry (`--tools`);
+ *   - what `-name` in `--tools` or the `defaultTools` setting leaves out, unless
+ *     the agent file lists its tools: those are defaults, and a list overrides
+ *     them.
  *
  * A tool that is only inactive in the parent is not turned off: a parent that
  * delegates everything still gives its agents tools. A parent with no built-in
  * at all is the same case. `--tools` naming none of `grep`, `find` and `ls` says
  * nothing about them while `read` is there: they are off by default in Pi.
+ *
+ * The flags are read from the command line, as Pi does not hand them to
+ * extensions.
  */
-function builtinsTurnedOff(
+function toolsTurnedOff(
   pi: Partial<Pick<ExtensionAPI, "getAllTools" | "getActiveTools">> | undefined,
   settings: SettingsManager,
   agentConfig: AgentConfig | undefined,
-): Set<string> {
-  const off = new Set<string>();
+): string[] {
+  const flags = parseArgs(process.argv.slice(2));
+  const off = [...(flags.excludeTools ?? [])];
   const addMissing = (names: readonly string[], present: ReadonlySet<string>): void => {
-    if (!names.some((n) => present.has(n))) return;
-    for (const n of names) if (!present.has(n)) off.add(n);
+    if (names.some((n) => present.has(n))) off.push(...names.filter((n) => !present.has(n)));
   };
   let registered: ToolInfo[] = [];
   try {
     registered = pi?.getAllTools?.() ?? [];
   } catch { /* stale pi: nothing known to be off */ }
   const names = new Set(registered.map((t) => t.name));
-  const search = ["grep", "find", "ls"];
-  const searchUnnamed = names.has("read") && !search.some((n) => names.has(n));
+  const searchUnnamed = names.has("read") && !["grep", "find", "ls"].some((n) => names.has(n));
   addMissing(searchUnnamed ? DEFAULT_ACTIVE_TOOLS : BUILTIN_TOOL_NAMES, names);
 
-  const listed = agentConfig?.isDefault !== true && agentConfig?.builtinToolNames !== undefined
-    && BUILTIN_TOOL_NAMES.some((n) => !agentConfig.builtinToolNames?.includes(n));
-  const defaults = listed ? undefined : settings.getDefaultTools?.();
-  if (defaults) addMissing(DEFAULT_ACTIVE_TOOLS, new Set([...defaults, ...(parentActiveTools(pi) ?? [])]));
+  const listed = agentConfig?.isDefault !== true && agentConfig?.builtinToolNames !== undefined;
+  if (!listed) {
+    // Pi applies them in order: a later `+name` brings the tool back.
+    const dropped = (flags.tools ?? [])
+      .filter((t, i, all) => t.startsWith("-") && all.lastIndexOf(`+${t.slice(1)}`) < i)
+      .map((t) => t.slice(1));
+    const defaults = (settings.getDefaultTools?.() ?? DEFAULT_ACTIVE_TOOLS).filter((n) => !dropped.includes(n));
+    addMissing(DEFAULT_ACTIVE_TOOLS, new Set([...defaults, ...(parentActiveTools(pi) ?? [])]));
+    off.push(...dropped.filter((n) => !DEFAULT_ACTIVE_TOOLS.includes(n)));
+  }
   return off;
 }
 
@@ -1523,8 +1534,8 @@ export async function runAgent(
   // session, so both read the project through the same decision.
   const settingsManager = createCachedChildSettingsManager(configCwd, agentDir, projectTrusted);
 
-  const turnedOff = builtinsTurnedOff(options.pi, settingsManager, agentConfig);
-  const withoutTurnedOff = (names: string[]) => (turnedOff.size > 0 ? names.filter((n) => !turnedOff.has(n)) : names);
+  const turnedOff = toolsTurnedOff(options.pi, settingsManager, agentConfig);
+  const withoutTurnedOff = (names: string[]) => names.filter((n) => !matchesToolPattern(n, turnedOff));
   let toolNames = withoutTurnedOff(getToolNamesForType(type, options.agentConfig));
   // The parent's shell is `powershell`: an agent that may run commands gets that one.
   if (
@@ -1893,9 +1904,9 @@ export async function runAgent(
   //   - leave `allowedToolNames` unset, so pi's live gate admits tools whenever
   //     they register;
   //   - express the name-stable, permanent part of the scope (our own
-  //     orchestration tools, built-ins the agent didn't ask for, and
-  //     `disallowedTools`) as `excludeTools`, which pi re-applies on every
-  //     registry refresh;
+  //     orchestration tools, built-ins the agent didn't ask for, what the user
+  //     turned off and `disallowedTools`) as `excludeTools`, which pi re-applies
+  //     on every registry refresh;
   //   - enforce `ext:` narrowing on the ACTIVE set via the live `inScope()`
   //     predicate installed after bind — the active set is what the LLM sees,
   //     so a registry tool that is never activated is invisible and uncallable.
@@ -1905,7 +1916,7 @@ export async function runAgent(
   const builtinToolNameSet = new Set(toolNames);
 
   let sessionTools: string[] | undefined;
-  let sessionExcludeTools: string[] | undefined;
+  let sessionExcludeTools = turnedOff;
   if (noExtensions) {
     // Strict allowlist: built-ins the agent asked for, plus any opt-in nested
     // tools (whose names would otherwise be dropped as EXCLUDED_TOOL_NAMES).
@@ -1937,7 +1948,7 @@ export async function runAgent(
         if (!structuredToolNames.has(name)) denyTools.add(name);
       }
     }
-    sessionExcludeTools = [...denyTools];
+    sessionExcludeTools = [...denyTools, ...turnedOff];
   }
 
   const configuredSessionDir = resolveConfiguredSessionDir(agentConfig?.sessionDir, effectiveCwd);
@@ -1992,7 +2003,7 @@ export async function runAgent(
     customTools: [...nestedTools, ...structuredTools],
     resourceLoader: loader,
   };
-  if (sessionExcludeTools) {
+  if (sessionExcludeTools.length > 0) {
     sessionOpts.excludeTools = sessionExcludeTools;
   }
   if (thinkingLevel) {

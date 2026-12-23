@@ -357,11 +357,11 @@ child starts its own set of `mcp.json` servers, unless the agent file names it, 
 name that bridge too: `tools: "read, ext:builtin:codemode, ext:builtin:mcp/mcp__srv__search"`. An `mcp__` entry keeps
 the bridges by itself.
 
-Tools turned off for the session are off in subagents: built-ins removed with `--exclude-tools` or left out of
-`--tools`, default tools dropped by Pi's `defaultTools` setting (an agent file that lists its tools overrides that
-one), and tools an extension deactivates at `session_start`. A parent that has no built-in tools at all, or only
-deactivated them, still gives its agents theirs. When the parent's shell is `powershell`, agents with `bash` get
-`powershell` too.
+Tools turned off for the session are off in subagents: tools named by `--exclude-tools` or `--tools -name`, built-ins
+left out of `--tools`, default tools (`read`, `bash`, `edit`, `write`) dropped by Pi's `defaultTools` setting, and tools
+an extension deactivates at `session_start`. An agent file with a `tools:` line overrides `--tools -name` and the
+setting. A parent whose `--tools` leaves out every built-in, or that only deactivated them, still gives its agents
+theirs. When the parent's shell is `powershell`, agents with `bash` get `powershell` too.
 
 Extensions that handle `tool_call` (guards that can block a call) also load in agents that load no extensions:
 `Explore`, `Plan`, `extensions: false` and `isolated: true`. Their own tools are not added. `exclude_extensions:` leaves

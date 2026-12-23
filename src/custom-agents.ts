@@ -33,7 +33,7 @@ interface ParsedAgentFile {
   displayName: string | undefined;
   color: string | undefined;
   description: string | undefined;
-  builtinToolNames: string[];
+  builtinToolNames: string[] | undefined;
   extSelectors: string[] | undefined;
   mcpToolPatterns: string[] | undefined;
   disallowedTools: string[] | undefined;
@@ -239,7 +239,7 @@ function loadFromDir(dir: string, agents: Map<string, AgentConfig>, source: "pro
       displayName: parsed.displayName,
       color: parsed.color,
       description: parsed.description ?? name,
-      builtinToolNames: [...parsed.builtinToolNames],
+      builtinToolNames: parsed.builtinToolNames ? [...parsed.builtinToolNames] : undefined,
       extSelectors: parsed.extSelectors ? [...parsed.extSelectors] : undefined,
       mcpToolPatterns: parsed.mcpToolPatterns ? [...parsed.mcpToolPatterns] : undefined,
       disallowedTools: parsed.disallowedTools ? [...parsed.disallowedTools] : undefined,
@@ -457,15 +457,6 @@ function parseAllowedSubagents(val: unknown): "all" | string[] | undefined {
   return items.some(i => i === "*" || i.toLowerCase() === "all") ? "all" : items;
 }
 
-/**
- * Parse a comma-separated list field with defaults.
- * omitted → defaults; "none"/empty → []; csv → listed items.
- */
-function csvList(val: unknown, defaults: string[]): string[] {
-  if (val === undefined || val === null) return defaults;
-  return parseCsvField(val) ?? [];
-}
-
 /** Claude Code tool names whose pi built-in is named differently. Keys are lowercase. */
 const CLAUDE_CODE_TOOL_ALIASES: Record<string, string> = { glob: "find", multiedit: "edit" };
 
@@ -486,15 +477,11 @@ function normalizeToolName(name: string): string {
  * built-ins; plain entries are built-in names, in pi's or Claude Code's spelling;
  * `ext:` entries are extension-tool selectors parsed later by the runner;
  * `mcp__<server>__<tool>` entries (exact or `*` patterns) narrow MCP tools, as Pi's `--tools` does.
- * omitted → all built-ins, no selectors.
+ * omitted → undefined: all built-ins, as nothing was listed.
  * `tools:` present with only `ext:` or `mcp__` entries → zero built-ins (use `*`).
  */
-function parseToolsField(val: unknown): {
-  builtinToolNames: string[];
-  extSelectors: string[] | undefined;
-  mcpToolPatterns: string[] | undefined;
-} {
-  const entries = csvList(val, BUILTIN_TOOL_NAMES);
+function parseToolsField(val: unknown): Pick<ParsedAgentFile, "builtinToolNames" | "extSelectors" | "mcpToolPatterns"> {
+  const entries = parseCsvField(val) ?? [];
   const isWildcard = (e: string) => e === "*" || e.toLowerCase() === "all";
   const isMcp = (e: string) => e.startsWith("mcp__");
   const hasWildcard = entries.some(isWildcard);
@@ -508,7 +495,9 @@ function parseToolsField(val: unknown): {
     return server && !server.includes("__") && !server.includes("*") ? `${e}__*` : e;
   });
   return {
-    builtinToolNames: hasWildcard ? [...new Set([...BUILTIN_TOOL_NAMES, ...plain])] : plain,
+    builtinToolNames: val === undefined || val === null ? undefined
+      : hasWildcard ? [...new Set([...BUILTIN_TOOL_NAMES, ...plain])]
+      : plain,
     extSelectors: extEntries.length > 0 ? extEntries : undefined,
     mcpToolPatterns: mcpEntries.length > 0 ? mcpEntries : undefined,
   };
@@ -556,6 +545,5 @@ function parseIsolation(val: unknown): IsolationMode | undefined {
 function inheritField(val: unknown): true | string[] | false {
   if (val === undefined || val === null || val === true) return true;
   if (val === false || val === "none") return false;
-  const items = csvList(val, []);
-  return items.length > 0 ? items : false;
+  return parseCsvField(val) ?? false;
 }

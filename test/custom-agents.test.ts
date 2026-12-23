@@ -177,7 +177,7 @@ Just a prompt.`);
     expect(agent.displayName).toBeUndefined();
     expect(agent.color).toBeUndefined();
     expect(agent.description).toBe("minimal"); // defaults to filename
-    expect(agent.builtinToolNames).toEqual(BUILTIN_TOOL_NAMES); // all tools
+    expect(agent.builtinToolNames).toBeUndefined(); // no `tools:` line: all tools
     expect(agent.extensions).toBe(true); // inherit all
     expect(agent.skills).toBe(true); // inherit all
     expect(agent.model).toBeUndefined();
@@ -202,7 +202,7 @@ Just a prompt.`);
 
     expect(agent.name).toBe("bare");
     expect(agent.description).toBe("bare");
-    expect(agent.builtinToolNames).toEqual(BUILTIN_TOOL_NAMES);
+    expect(agent.builtinToolNames).toBeUndefined();
     expect(agent.systemPrompt).toBe("Just a system prompt, no frontmatter.");
   });
 
@@ -1183,9 +1183,11 @@ Prompt.`);
       expect(roundTrip({ ...own, builtinToolNames: [] })).toMatchObject({ ...own, builtinToolNames: [] });
     });
 
-    it("preserves the full built-in set", () => {
+    it("preserves the full built-in set, listed or not", () => {
       expect(roundTrip({ builtinToolNames: [...BUILTIN_TOOL_NAMES] }).builtinToolNames)
         .toEqual([...BUILTIN_TOOL_NAMES]);
+      // A list overrides the user's default tools, so an agent without one must not get one.
+      expect(roundTrip({}).builtinToolNames).toBeUndefined();
     });
 
     it("preserves an empty tool list instead of widening it to every built-in", () => {

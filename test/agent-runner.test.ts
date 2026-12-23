@@ -47,6 +47,8 @@ const {
 
 vi.mock("@earendil-works/pi-coding-agent", () => ({
   createAgentSession,
+  // Pi's flag parser: these tests start no session with tool flags.
+  parseArgs: () => ({}),
   // The runner forwards these to the child loader's `extensionFactories`. Stubbed
   // to the shape pi returns: a factory that registers nothing.
   createMcpExtension: () => () => {},

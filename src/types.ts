@@ -48,6 +48,7 @@ export interface AgentConfig {
   /** Claude Code-compatible name color (named color or #RRGGBB). */
   color?: string;
   description: string;
+  /** The built-ins in the agent's `tools:`. Undefined without that line: all of them. */
   builtinToolNames?: string[];
   /** Raw `ext:` selector entries from the `tools:` CSV, e.g. ["ext:foo", "ext:bar/x"].
    * Presence of any entry flips extension tools to an explicit allowlist. */

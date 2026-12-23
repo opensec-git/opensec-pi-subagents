@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Turn limits.** The agent wizard's generation run has no turn limit, and the `max_turns` description says agents run until they finish by default.
 - **Settings menu.** `/agents → Settings` saves the changed setting to the project file when there is one in use, and to the global file otherwise.
 - **Headless waits.** A main-session `bash` call is refused while agents run only when it does nothing but sleep, or polls for what `PI_SUBAGENTS_HOLD_POLL_PATTERN` names. Commands that do work run, however long they wait.
-- **Session tools in subagents.** Built-in tools turned off for the session, tools an extension deactivates at `session_start` and extensions that handle `tool_call` apply to subagents too.
+- **Session tools in subagents.** Tools turned off by flag or by an extension at `session_start`, and default tools dropped by the `defaultTools` setting, are off in subagents too. Extensions that handle `tool_call` load in all of them.
 - **MCP tools per agent.** `mcp__` entries in an agent file's `tools:` select MCP tools.
 
 ### Fixed
