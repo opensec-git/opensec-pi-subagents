@@ -1,4 +1,4 @@
-/** Parent messages carry complete answers even when the UI shows a preview. */
+/** Automatic delivery shares a budget. Explicit reads keep the whole answer. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as AgentRunnerModule from "../src/agent-runner.js";
 
@@ -9,8 +9,11 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { RECORD_ENTRY_TYPE } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
+import { notificationAnswers } from "../src/completion-outbox.js";
 import subagentsExtension, { pendingResultsFromEntries } from "../src/index.js";
-import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
+import { formatChildCompletions } from "../src/nested-tools.js";
+import type { AgentRecord } from "../src/types.js";
+import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 const answer = (name: string) => `${name}\n${"étape\n".repeat(12)}${name === "one" ? "" : "x".repeat(600)}\n<done> & ${name}`;
@@ -94,7 +97,70 @@ describe("complete answers in notifications", () => {
     expect(content).not.toContain("get_subagent_result");
   });
 
-  it("delivers a persisted answer past 20,000 characters after reopening the session", async () => {
+  it("preserves the exact boundary and avoids cutting XML escapes and surrogate pairs", () => {
+    const id = "river1";
+    const exact = "x".repeat(20_000);
+    expect(notificationAnswers([{ id, text: exact }])).toEqual([exact]);
+    const [over] = notificationAnswers([{ id, text: exact + "!" }]);
+    expect(over.length).toBeLessThanOrEqual(20_000);
+    expect(over).toContain("get_subagent_result");
+    for (let i = 0; i < 5; i++) {
+      const [preview] = notificationAnswers([{ id, text: "x".repeat(i) + "&amp;".repeat(5_000) + "測𝄞".repeat(5_000) + "!".repeat(i) }]);
+      expect(preview).not.toMatch(/&(?:a|am|amp)?\n|\n[\uDC00-\uDFFF]/);
+      expect(preview.length).toBeLessThanOrEqual(20_000);
+    }
+  });
+
+  it.each(["async", "group"])("shares space across %s notices after escaping, preserving the full read", async mode => {
+    vi.useFakeTimers();
+    const big = "first" + "<&>".repeat(6_000) + "last";
+    vi.mocked(runAgent).mockImplementation(async (_c, _t, prompt) => ({
+      responseText: prompt === "small" ? "intact" : big, session: { dispose: vi.fn(), messages: [] } as never, aborted: false, steered: false,
+    }));
+    const b = await boot({ defaultJoinMode: mode });
+    await Promise.all(["big", "small", "another"].map(p => spawn(b, b.parentCtx, p)));
+    await vi.advanceTimersByTimeAsync(1000);
+    turnEnd(b);
+    const [content] = sentContents(b);
+    const results = [...content.matchAll(/<result>([\s\S]*?)<\/result>/g)].map(m => m[1]);
+    expect(results).toHaveLength(3);
+    expect(results).toContain("intact");
+    expect(results.join("").length).toBeLessThanOrEqual(20_000);
+    expect(content.match(/<result>first&lt;&amp;&gt;/g)).toHaveLength(2);
+    expect(content.match(/last<\/result>/g)).toHaveLength(2);
+    const ids = [...content.matchAll(/get_subagent_result\(\{"agent_id":"([^"]+)"\}\)/g)].map(m => m[1]);
+    expect(new Set(ids).size).toBe(2);
+    for (const agent_id of ids) {
+      const result = await b.tools.get("get_subagent_result").execute("read", { agent_id }, undefined, undefined, b.parentCtx);
+      expect(textOf(result).endsWith(big)).toBe(true);
+    }
+  });
+
+  it("keeps all 50 nested IDs and conclusions while bounding the combined answer text", () => {
+    const records = Array.from({ length: 50 }, (_, i) => ({
+      id: "child-" + i, description: "job", status: "completed", result: "x".repeat(2000) + "FINISH",
+    } as AgentRecord));
+    const notice = formatChildCompletions(records);
+    expect(notice.length).toBeLessThan(22_000);
+    expect(notice.match(/FINISH/g)).toHaveLength(50);
+    for (const r of records) expect(notice).toContain(`get_subagent_result({"agent_id":"${r.id}"})`);
+  });
+
+  it("does not retrieve a superseded, foreign or nested report by ID", async () => {
+    const record = (id: string, extra: object) => ({
+      type: "custom", customType: RECORD_ENTRY_TYPE, data: { id, result: "PRIVATE", ...extra },
+    });
+    const b = await boot({}, [
+      record("foreign", { owner: "elsewhere" }), record("nested", { parentAgentId: "other" }),
+      record("old", {}), { type: "custom", customType: "subagents:running", data: { id: "old" } },
+    ]);
+    for (const agent_id of ["foreign", "nested", "old"]) {
+      const read = await b.tools.get("get_subagent_result").execute("read", { agent_id }, undefined, undefined, b.parentCtx);
+      expect(textOf(read)).toContain("Agent not found");
+    }
+  });
+
+  it("retries a shortened persisted answer without losing the retrievable original", async () => {
     vi.useFakeTimers();
     const result = "x".repeat(25_000) + "\nfinal finding";
     const entry = { type: "custom", customType: RECORD_ENTRY_TYPE, data: { id: "saved", pending: true, result } };
@@ -112,6 +178,10 @@ describe("complete answers in notifications", () => {
     turnEnd(b);
     expect(sentContents(b)).toHaveLength(2);
     expect(sentContents(b)[1]).toEqual(sentContents(b)[0]);
-    expect(sentContents(b)[0]).toContain(`<result>${result}</result>`);
+    expect(sentContents(b)[0]).toContain('get_subagent_result({"agent_id":"saved"})');
+    expect(sentContents(b)[0]).toContain("final finding</result>");
+    expect(sentContents(b)[0]).toContain(`<result_bytes>${Buffer.byteLength(result)}</result_bytes>`);
+    const read = await b.tools.get("get_subagent_result").execute("read", { agent_id: "saved" }, undefined, undefined, b.parentCtx);
+    expect(textOf(read).endsWith(result)).toBe(true);
   });
 });

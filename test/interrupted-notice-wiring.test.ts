@@ -3,8 +3,9 @@
  * such, and the next start of that session tells the parent, once, to resume
  * them. Real extension (src/index.ts), mocked runner.
  */
-import { writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/agent-runner.js", async () => {
@@ -382,6 +383,98 @@ describe("crashedAgentsFromEntries", () => {
     const entries = [by("live", 111), by("dead", 222), running("old"), by("moved", 111), by("moved", 222)];
     expect(crashedAgentsFromEntries(entries, "/p.jsonl", alive).map((d) => d.id)).toEqual(["dead", "old", "moved"]);
     expect(crashedAgentsFromEntries([by("back", 222), by("back", 111)], "/p.jsonl", alive)).toEqual([]);
+  });
+});
+
+describe("reading an interrupted run after a crash", () => {
+  function say(text: string) {
+    return { role: "assistant", content: [{ type: "text", text }], provider: "x", model: "y", stopReason: "stop", timestamp: 1 } as never;
+  }
+
+  // Exercise Pi's actual JSONL persistence and the extension's restart path.
+  async function crashDuring(work: (child: SessionManager) => void, resumed = true) {
+    const child = SessionManager.create(process.cwd(), join(process.cwd(), "children"));
+    child.appendModelChange("x", "y");
+    if (resumed) {
+      child.appendMessage({ role: "user", content: "first run", timestamp: 1 });
+      child.appendMessage(say("OLD ANSWER"));
+    }
+    const parent = sessionPath();
+    vi.mocked(runAgent).mockImplementation((_c, _t, _p, opts) => new Promise(() => {
+      opts?.onSessionCreated?.({ ...fakeSession(""), sessionManager: child });
+    }));
+    const first = await bootSession([], parent);
+    const parentCtx = ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => [], getSessionFile: () => parent } });
+    const id = await spawn(first, "scan", parentCtx);
+    await flush();
+    work(child);
+    crash(first);
+    let entries = entriesOf(first.pi);
+    async function read() {
+      const next = await bootSession(entries, parent);
+      const text = textOf(await next.tools.get("get_subagent_result").execute("tc-r", { agent_id: id }, undefined, undefined, parentCtx));
+      entries = [...entries, ...entriesOf(next.pi)];
+      crash(next);
+      return text;
+    }
+    return { child, read };
+  }
+
+  it.each([false, true])("pins the partial answer across restarts (resumed=%s)", async resumed => {
+    const { child, read } = await crashDuring(session => {
+      session.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+      session.appendMessage(say("PARTIAL"));
+    }, resumed);
+    expect(await read()).toContain("PARTIAL");
+    child.appendMessage({ role: "user", content: "later", timestamp: 3 });
+    child.appendMessage(say("NEWER"));
+    expect(await read()).toContain("PARTIAL");
+  });
+
+  it.each([false, true])("never borrows a previous answer (prompt saved=%s)", async prompted => {
+    const { read } = await crashDuring(session => {
+      if (prompted) session.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+    });
+    expect(await read()).toContain("No output.");
+  });
+
+  it("keeps text before a steer, an empty assistant turn and a torn final line", async () => {
+    const partial = "測".repeat(70000) + "END";
+    const { read } = await crashDuring(session => {
+      session.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+      session.appendMessage(say(partial));
+      session.appendMessage({ role: "user", content: "steer", timestamp: 3 });
+      session.appendMessage(say(""));
+      appendFileSync(session.getSessionFile()!, '{"type":"message","id":');
+    });
+    expect((await read()).endsWith(partial)).toBe(true);
+  });
+
+  it("ignores a later run already present when the parent restarts", async () => {
+    const { child, read } = await crashDuring(session => {
+      session.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+      session.appendMessage(say("PARTIAL"));
+    });
+    child.appendMessage({ role: "user", content: "later", timestamp: 3 });
+    child.appendMessage(say("NEWER"));
+    expect(await read()).toContain("PARTIAL");
+  });
+
+  it("recovers older running records by leaf and never treats a queued resume as started", () => {
+    const child = SessionManager.create(process.cwd(), join(process.cwd(), "children"));
+    child.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+    const start = child.appendMessage(say("PRIOR"));
+    const resume = { id: "a", sessionFile: child.getSessionFile(), sessionLeafId: start };
+    const entry = { type: "custom", customType: "subagents:running", data: { id: "a", owner: "/parent", resume } };
+    child.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+    child.appendMessage(say("PARTIAL"));
+    child.appendCustomEntry("subagents:continuation");
+    child.appendMessage({ role: "user", content: "steer", timestamp: 3 });
+    const result = child.appendMessage(say("UPDATED"));
+    const last = child.appendCustomEntry("metadata");
+    expect(crashedAgentsFromEntries([entry], "/parent")[0].resume).toMatchObject({ sessionLeafId: last, interruptedResultId: result });
+    const queued = { ...entry, data: { ...entry.data, queued: true } };
+    expect(crashedAgentsFromEntries([queued], "/parent")[0].resume).toMatchObject({ sessionLeafId: start, interruptedResultId: null });
   });
 });
 

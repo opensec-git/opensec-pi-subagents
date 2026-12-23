@@ -11,7 +11,7 @@
  * Each run is one print-mode host on a persisted parent session; the faux
  * backend answers every model call. No network.
  */
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/pi-ai";
@@ -131,6 +131,42 @@ describe("subagent session files (real sessions)", () => {
     utimesSync(children[0], later, later);
     expect(SessionManager.continueRecent(cwd, sessionsDir).getSessionFile()).toBe(parentFile);
     expect((await SessionManager.list(cwd, sessionsDir)).map((s) => s.path)).toEqual([parentFile]);
+  });
+
+  it.each(["torn", "advanced"])("resumes the saved branch after finding a %s session", async mode => {
+    const parent = SessionManager.create(cwd, sessionsDir);
+    const id = await turn(parent, "root-1", "helper-task", "HELPER-FIRST");
+    expect(id).toBeDefined();
+    const parentFile = parent.getSessionFile()!;
+    const folder = join(sessionsDir, parent.getSessionId());
+    const [original] = jsonlIn(folder);
+    const child = SessionManager.open(original);
+    child.appendCustomEntry("subagents:continuation");
+    child.appendMessage({ role: "user", content: "SAVED-STEER", timestamp: 2 });
+    if (mode === "torn") appendFileSync(original, '{"type":"message",');
+    else child.appendMessage({ role: "user", content: "UNRELATED", timestamp: 3 });
+    const before = readFileSync(original, "utf8");
+
+    // Simulate losing the process just before the parent records completion.
+    const lines = readFileSync(parentFile, "utf8").trimEnd().split("\n");
+    const running = lines.findIndex(line => JSON.parse(line).customType === "subagents:running");
+    expect(running).toBeGreaterThan(0);
+    writeFileSync(parentFile, lines.slice(0, running + 1).join("\n") + "\n");
+    await turn(SessionManager.open(parentFile), "root-2", "helper-again", "HELPER-SECOND", id);
+    const copies = jsonlIn(folder).filter(file => file !== original);
+    if (mode === "advanced") {
+      expect(readFileSync(original, "utf8")).toBe(before);
+      expect(copies).toHaveLength(1);
+    } else {
+      // Pi repairs a missing newline when it opens the file for appending.
+      expect(copies).toHaveLength(0);
+    }
+    const restored = SessionManager.open(copies[0] ?? original).buildSessionContext().messages.map(textOf);
+    expect(restored).toContain("HELPER-FIRST");
+    expect(restored).toContain("SAVED-STEER");
+    expect(restored).not.toContain("UNRELATED");
+    expect(restored).toContain("helper-again");
+    expect(restored).toContain("HELPER-SECOND");
   });
 
   it("forks a child resumed from a cloned parent once, and leaves the original's file to its own parent", async () => {

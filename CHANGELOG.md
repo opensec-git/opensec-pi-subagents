@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-24
+
+### Changed
+
+- **Limit automatic background delivery to 20,000 characters of answer text per message.** Short answers stay whole. Longer reports retain their opening, conclusion and a retrieval call. Foreground, workflow and explicitly requested results stay complete ([#29](https://github.com/opensec-git/opensec-pi-subagents/pull/29) — thanks [@devnshh](https://github.com/devnshh)).
+
+### Fixed
+
+- **Recover the interrupted run's own output after a crash.** `get_subagent_result` reads the last saved assistant text from that run, even after steering. A resume that saved no answer reports `No output.` Credit to [@devnshh](https://github.com/devnshh) for the recovery fix in [#29](https://github.com/opensec-git/opensec-pi-subagents/pull/29).
+- **Resume safely after a torn write or a later continuation.** Recovery skips incomplete JSONL entries. If another run has advanced the child session, resuming from the checkpoint keeps the two histories separate.
+
 ## [0.23.0] - 2026-12-23
 
 This release brings the orchestration changes to users upgrading from public 0.21.1, including the

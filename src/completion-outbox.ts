@@ -23,6 +23,35 @@ import type { NotificationDetails } from "./types.js";
 /** How long an idle parent's notification is held before it is sent. */
 export const NOTIFICATION_HOLD_MS = 200;
 
+// Shared by the answers in one delivery. IDs, status and recovery hints
+// remain visible even when many agents finish at the same time.
+const ANSWER_BUDGET = 20_000;
+
+/** Keep small answers whole and split the remaining space among large ones. */
+export function notificationAnswers(answers: readonly { id: string; text: string }[]): string[] {
+  let remaining = ANSWER_BUDGET;
+  let limit = Infinity;
+  const sizes = answers.map(a => a.text.length).sort((a, b) => a - b);
+  for (const [i, size] of sizes.entries()) {
+    const share = Math.floor(remaining / (sizes.length - i));
+    if (size > share) {
+      limit = share;
+      break;
+    }
+    remaining -= size;
+  }
+  return answers.map(({ id, text }) => {
+    if (text.length <= limit) return text;
+    // Cut after XML escaping. Keep both the opening and the conclusion,
+    // without bisecting an escape or a UTF-16 surrogate pair.
+    const hint = `\n[Middle omitted. Full answer: get_subagent_result({"agent_id":${JSON.stringify(id)}})]\n`;
+    const room = Math.max(0, limit - hint.length);
+    const head = text.slice(0, Math.ceil(room / 2)).replace(/(?:[\uD800-\uDBFF]|&(?:a|am|l|g|lt|gt|amp)?)$/, "");
+    const tail = text.slice(text.length - Math.floor(room / 2)).replace(/^(?:[\uDC00-\uDFFF]|(?:amp|mp|p|lt|gt|t)?;)/, "");
+    return head + hint + tail;
+  });
+}
+
 /** Pi's saved message is the receipt. A steer can disappear before it reaches history. */
 export function savedNotifications(entry: unknown): NotificationDetails[] {
   const e = entry as { type?: string; customType?: string; details?: NotificationDetails } | null;
@@ -44,7 +73,13 @@ export interface OutboxMessage {
  */
 export interface OutboxItem {
   ids: string[];
-  build(ids: readonly string[]): OutboxMessage;
+  build(ids: readonly string[]): OutboxMessage | NotificationBatch;
+}
+
+interface NotificationBatch {
+  prefix?: string;
+  results: { id: string; text: string; before: string; after: string }[];
+  details: NotificationDetails;
 }
 
 export class CompletionOutbox {
@@ -172,7 +207,14 @@ export class CompletionOutbox {
 }
 
 /** One message stays as it was built; several become one message with every agent's details. */
-function combine(messages: OutboxMessage[]): OutboxMessage {
+function combine(batch: (OutboxMessage | NotificationBatch)[]): OutboxMessage {
+  const answers = notificationAnswers(batch.flatMap(m => "results" in m ? m.results : []));
+  let next = 0;
+  const messages = batch.map(m => {
+    if ("content" in m) return m;
+    const blocks = m.results.map(r => r.before + answers[next++] + r.after);
+    return { content: (m.prefix ?? "") + blocks.join("\n\n"), details: m.details };
+  });
   if (messages.length === 1) return messages[0];
   const [first, ...rest] = messages.flatMap(({ details: { others, ...own } }) => [own, ...(others ?? [])]);
   return {

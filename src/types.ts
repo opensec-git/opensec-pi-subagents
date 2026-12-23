@@ -148,6 +148,8 @@ export interface AgentResumeState {
   sessionFile: string;
   /** Leaf visible when the parent saved this result, before either branch continued. */
   sessionLeafId?: string;
+  /** Interrupted run's last answer, which can precede a steer. Null means it saved no text. */
+  interruptedResultId?: string | null;
   completedAt: number;
   /**
    * How its last run ended, for get_subagent_result once the record is gone.

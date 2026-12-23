@@ -96,9 +96,12 @@ When a background agent (or workflow) finishes, the main session is notified, as
 - A failed send stays pending until the next delivery boundary. Pi saves ready results with the turn when supported.
   The saved notification itself confirms delivery. If a queued message disappears before Pi saves it, reopening
   the same session restores the result. Explicit reads still acknowledge the result immediately.
-- The parent receives each agent’s full answer in `<result>`, including grouped completions. The notification also
-  reports the answer’s byte count, model and thinking level when available. The terminal shows a compact preview.
-  An interrupted run includes the available text and its status. Large answers count toward the parent’s context window.
+- Automatic background notifications share 20,000 characters of answer text per delivery, including grouped
+  completions. Small reports stay whole. Longer ones keep the beginning and end, with the exact
+  `get_subagent_result` call for the full answer. The limit applies after XML escaping. IDs, status, usage
+  and other metadata are separate. `<result_bytes>` counts the original UTF-8 bytes.
+  Nested agents use the same budget. Foreground responses, workflow results, stored answers and explicit
+  reads have no plugin-imposed length limit. Read any missing details before resuming the same ID.
 - A result that lands while another session is open, or that is still waiting for its parent's boundary or its group
   when you switch away or quit, is recorded in its own session and delivered the same way when you return there (see
   [Switching sessions](#switching-sessions)).
@@ -263,7 +266,9 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
   branch, for a fork) stay resumable by the model and by `@handle`. Agents still running when the session ended are
   named once, by id, in a notice ahead of the first prompt of the next start of that session (`pi -p --session-id`,
   `/resume`). A queued task that never acquired a checkpoint is identified as unavailable for resume.
-  The notice also covers crashes. Recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
+  The notice also covers crashes. `get_subagent_result` returns the interrupted run's last saved assistant text,
+  or `No output.` if it saved none. Resuming keeps later saved context such as steering messages.
+  Recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
   rebuilt too (their resume state is written to the parent session as `subagents:resume` entries, one small entry per
   settled child). Only the owning agent can continue its nested child, using just `resume` and `prompt`.
 - In workflows, `agent(prompt, { resume: label })` continues a child of the same run the same way, also after its record

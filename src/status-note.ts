@@ -38,8 +38,8 @@ export function getStatusNote(status: string, stopCause?: StopCause): string {
 }
 
 /**
- * Foreground results and background notifications both carry all available
- * text. “Partial” describes the work left unfinished, not missing output.
+ * Foreground results carry all available text. “Partial” describes the work
+ * left unfinished, not missing output.
  * The foreground note makes this explicit to avoid redundant fetches (#174).
  *
  * Only the lead clause varies between the three, and each variation carries
