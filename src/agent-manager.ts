@@ -60,6 +60,8 @@ export interface ManagerObservers {
   onCompact?: OnAgentCompact;
   onUsage?: OnAgentUsage;
   onSteer?: OnAgentSteer;
+  /** Someone stopped a running background agent (not the session's end); `onComplete` follows once it has wound down. */
+  onStopRequest?: OnAgentStart;
 }
 
 /**
@@ -783,6 +785,7 @@ export class AgentManager {
   private onStart?: OnAgentStart;
   private onReference?: OnAgentStart;
   private onQueued?: OnAgentStart;
+  private onStopRequest?: OnAgentStart;
   readonly references = new AgentReferences();
   private onSession?: OnAgentStart;
   private onCompact?: OnAgentCompact;
@@ -905,6 +908,7 @@ export class AgentManager {
     this.onCompact = observers.onCompact;
     this.onUsage = observers.onUsage;
     this.onSteer = observers.onSteer;
+    this.onStopRequest = observers.onStopRequest;
   }
 
   /** Run new work with these module functions; see {@link ManagerServices}. */
@@ -2730,6 +2734,9 @@ export class AgentManager {
     record.status = "stopped";
     record.stopCause = cause;
     record.completedAt = Date.now();
+    if (cause !== "session-end" && record.isBackground !== false) {
+      try { this.onStopRequest?.(record); } catch { /* an observer must not keep a stop from happening */ }
+    }
     // "stopped" is what the user sees at once; the run itself settles when it
     // has wound down — or is abandoned if a tool ignores the abort.
     this.armStopGrace(id);
