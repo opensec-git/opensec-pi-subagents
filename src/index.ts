@@ -252,6 +252,18 @@ function getStatusLabel(status: string, error?: string): string {
   }
 }
 
+/** Characters of an answer a notification carries, 0 for all of it (the `notificationResultMaxChars` setting). */
+let notificationResultMaxChars = 0;
+
+/** The head of an answer, and how much of it is left out and where that is. */
+export function previewResult(result: string, maxChars: number): string {
+  if (maxChars <= 0 || result.length <= maxChars) return result;
+  const head = result.slice(0, maxChars);
+  const total = Buffer.byteLength(result, "utf8");
+  return `${head}\n...(truncated: ${total - Buffer.byteLength(head, "utf8")} of ${total} bytes not shown; `
+    + "use get_subagent_result for the full output)";
+}
+
 /** Snapshot before a resume can change the record. Only delivery knows the batch size. */
 function formatTaskNotification(record: AgentRecord, showCost = false) {
   const status = getStatusLabel(record.status, record.error);
@@ -291,7 +303,7 @@ function formatTaskNotification(record: AgentRecord, showCost = false) {
     `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}${costXml}<duration_ms>${durationMs}</duration_ms></usage>`,
     `</task-notification>`,
   ].filter(Boolean).join('\n');
-  return { before, after, id: escapeXml(record.shortId ?? record.id), text: escapeXml(record.result || "No output.") };
+  return { before, after, id: escapeXml(record.shortId ?? record.id), text: escapeXml(previewResult(record.result || "No output.", notificationResultMaxChars)) };
 }
 
 /** Build AgentDetails from a base + record-specific fields. */
@@ -3097,6 +3109,7 @@ export default function (pi: ExtensionAPI) {
   // Apply persisted settings on startup and emit `subagents:settings_loaded`.
   // Global + project merged; missing → defaults; corrupt file emits a warning
   // to stderr and falls back to defaults.
+  notificationResultMaxChars = 0;
   const settingsAppliers: SettingsAppliers = {
     setMaxConcurrent: (n) => manager.setMaxConcurrent(n),
     setMaxConcurrentForeground: (n) => manager.setMaxConcurrentForeground(n),
@@ -3104,6 +3117,7 @@ export default function (pi: ExtensionAPI) {
     setGraceTurns,
     setToolTimeoutSeconds,
     setCodemodeTimeoutSeconds,
+    setNotificationResultMaxChars: (n) => { notificationResultMaxChars = n; },
     setDefaultJoinMode,
     setBackgroundByDefault,
     setSchedulingEnabled,
@@ -5910,6 +5924,7 @@ Write the file using the write tool. Only write the file, nothing else.`;
       graceTurns: getGraceTurns(),
       toolTimeoutSeconds: getToolTimeoutSeconds(),
       codemodeTimeoutSeconds: getCodemodeTimeoutSeconds(),
+      notificationResultMaxChars: notificationResultMaxChars || undefined,
       defaultJoinMode: getDefaultJoinMode(),
       backgroundByDefault: getBackgroundByDefault(),
       schedulingEnabled: isSchedulingEnabled(),

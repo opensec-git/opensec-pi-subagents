@@ -10,7 +10,7 @@ vi.mock("../src/agent-runner.js", async () => {
 import { RECORD_ENTRY_TYPE } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
 import { notificationAnswers } from "../src/completion-outbox.js";
-import subagentsExtension, { pendingResultsFromEntries } from "../src/index.js";
+import subagentsExtension, { pendingResultsFromEntries, previewResult } from "../src/index.js";
 import { formatChildCompletions } from "../src/nested-tools.js";
 import type { AgentRecord } from "../src/types.js";
 import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
@@ -81,6 +81,29 @@ describe("complete answers in notifications", () => {
     expect(content).toContain("<output-file>");
     expect(content).not.toContain("Full transcript available at:");
     expect(b.pi.sendMessage.mock.calls[0][0].details.resultPreview).toBe(answer("alpha").slice(0, 500) + "…");
+  });
+
+  it("cuts the answer at notificationResultMaxChars and says where the rest is", async () => {
+    vi.useFakeTimers();
+    mockAnswers();
+    const b = await boot({ notificationResultMaxChars: 40 });
+    await spawn(b, b.parentCtx, "alpha");
+    await vi.advanceTimersByTimeAsync(1_000);
+    turnEnd(b);
+
+    const total = Buffer.byteLength(answer("alpha"));
+    const left = Buffer.byteLength(answer("alpha").slice(40));
+    const [content] = sentContents(b);
+    expect(content).toContain(`...(truncated: ${left} of ${total} bytes not shown; use get_subagent_result for the full output)</result>`);
+    expect(content).toContain(`<result_bytes>${total}</result_bytes>`);
+    const read = await b.tools.get("get_subagent_result").execute("r", { agent_id: /<task-id>(\S+)<\/task-id>/.exec(content)![1] }, undefined, undefined, b.parentCtx);
+    expect(read.content[0].text).toContain(answer("alpha"));
+  });
+
+  it("previewResult keeps an answer that fits, and counts bytes", () => {
+    expect(previewResult("abc", 3)).toBe("abc");
+    expect(previewResult("abc", 0)).toBe("abc");
+    expect(previewResult("éé", 1)).toContain("2 of 4 bytes");
   });
 
   it("sends the full answer of each group member without asking for another fetch", async () => {
