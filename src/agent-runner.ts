@@ -33,6 +33,7 @@ import { buildParentContext, extractText } from "./context.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { createDiscoveryCache } from "./discovery-cache.js";
 import { detectEnv } from "./env.js";
+import { runClock } from "./headless-hold.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { unresolvedModelNote } from "./model-resolver.js";
 import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
@@ -719,7 +720,14 @@ const isWatchdogExempt = (name: string): boolean => WATCHDOG_EXEMPT_TOOLS.has(na
 export interface HungTool {
   toolName: string;
   seconds: number;
+  /** What the call had streamed before it was stopped, when its own result does not hold it. */
+  output?: string;
+  /** The stopped call's result, which the agent already has, carries what it printed. */
+  outputInResult?: boolean;
 }
+
+/** How much of a stopped call's streamed output the resume prompt quotes: the end, where the latest results are. */
+const HUNG_OUTPUT_CHARS = 4_000;
 
 function formatDuration(seconds: number): string {
   if (seconds < 120) return `${seconds} seconds`;
@@ -728,9 +736,20 @@ function formatDuration(seconds: number): string {
 
 /** The prompt that resumes an agent whose tool call the watchdog stopped. */
 export function hungToolPrompt(hung: HungTool): string {
-  return `Your ${hung.toolName} call ran for ${formatDuration(hung.seconds)} without finishing, so it was stopped and its `
-    + "output is lost. Continue the task without repeating that call: split the work into smaller, bounded steps "
+  const output = hung.outputInResult
+    ? "What it printed up to then is in its result above: use it."
+    : hung.output
+      ? `What it printed up to then${hung.output.length > HUNG_OUTPUT_CHARS ? " (the end of it)" : ""}:\n\n${hung.output.slice(-HUNG_OUTPUT_CHARS)}\n\n`
+      : "It had returned no output.";
+  return `Your ${hung.toolName} call ran for ${formatDuration(hung.seconds)} without finishing, so it was stopped. ${output}`
+    + `${output.endsWith("\n") ? "" : " "}Continue the task without repeating that call: split the work into smaller, bounded steps `
     + "(search specific folders rather than the whole filesystem, limit depth and output, add timeouts).";
+}
+
+/** The text of a tool result (or of a partial one a tool streams). */
+function toolResultText(result: unknown): string {
+  const content = (result as { content?: unknown } | null | undefined)?.content;
+  return Array.isArray(content) ? extractText(content) : "";
 }
 
 /**
@@ -782,22 +801,33 @@ const toolCallBoundSessions = new WeakSet<object>();
  * abort does not end the run (the tool ignores its signal), it escalates:
  * after `escalateMs` it resolves `stuck`, and the caller stops waiting.
  */
-const sharedWatchdogTimers = new Map<number, { timer: ReturnType<typeof setInterval>; checks: Set<(now: number) => void> }>();
+const sharedWatchdogTimers = new Map<number, {
+  timer: ReturnType<typeof setInterval>;
+  checks: Set<(now: number) => void>;
+  clock: ReturnType<typeof runClock>;
+}>();
 
-function registerWatchdogCheck(intervalMs: number, check: (now: number) => void): () => void {
+/**
+ * Run `check` at each tick of the shared timer. `now` is the time this process ran, not wall time: a container frozen
+ * for a pause (docker pause, SIGSTOP, a suspended laptop) must not count against a call that could not make progress.
+ * A frozen stretch counts as two ticks at most.
+ */
+function registerWatchdogCheck(intervalMs: number, check: (now: number) => void): { now(): number; unregister(): void } {
   let group = sharedWatchdogTimers.get(intervalMs);
   if (!group) {
     const checks = new Set<(now: number) => void>();
+    const clock = runClock(intervalMs, intervalMs);
     const timer = setInterval(() => {
-      const now = Date.now();
+      const now = clock.tick();
       for (const fn of checks) fn(now);
     }, intervalMs);
     (timer as { unref?: () => void }).unref?.();
-    group = { timer, checks };
+    group = { timer, checks, clock };
     sharedWatchdogTimers.set(intervalMs, group);
   }
   group.checks.add(check);
-  return () => {
+  const { clock } = group;
+  const unregister = () => {
     const g = sharedWatchdogTimers.get(intervalMs);
     if (!g) return;
     g.checks.delete(check);
@@ -806,6 +836,7 @@ function registerWatchdogCheck(intervalMs: number, check: (now: number) => void)
       sharedWatchdogTimers.delete(intervalMs);
     }
   };
+  return { now: () => clock.tick(), unregister };
 }
 
 export function installToolTimeouts(session: AgentSession, limitSeconds = toolTimeoutSeconds): {
@@ -827,39 +858,49 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     };
   }
 
-  const running = new Map<string, { toolName: string; started: number; limitMs: number }>();
+  const running = new Map<string, { toolName: string; started: number; limitMs: number; output?: string }>();
   let hung: HungTool | undefined;
+  let hungId: string | undefined;
   let hungAt = 0;
   const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
     // Nested agents and workflows wait on child runs with their own limits.
     if (event.type === "tool_execution_start" && !isWatchdogExempt(event.toolName)) {
       const limitMs = callLimitSeconds(event.toolName, event.args, limitSeconds) * 1000;
-      running.set(event.toolCallId, { toolName: event.toolName, started: Date.now(), limitMs });
+      running.set(event.toolCallId, { toolName: event.toolName, started: watchdog.now(), limitMs });
     }
-    if (event.type === "tool_execution_end") running.delete(event.toolCallId);
+    if (event.type === "tool_execution_update") {
+      const call = running.get(event.toolCallId);
+      if (call) call.output = toolResultText(event.partialResult) || call.output;
+    }
+    if (event.type === "tool_execution_end") {
+      running.delete(event.toolCallId);
+      // The stopped call came back: `bash` returns what it had printed, other tools usually only that they were aborted.
+      if (hung?.output && event.toolCallId === hungId) {
+        hung.outputInResult = toolResultText(event.result).includes(hung.output.trim().slice(-200));
+      }
+    }
     if (event.type === "agent_end") running.clear();
   });
-  let unregisterWatchdog: (() => void) | undefined;
   const check = (now: number) => {
     if (hung) {
       // Aborted and still not back: escalate rather than wait forever.
       if (now - hungAt >= watchdogTiming.escalateMs) {
-        unregisterWatchdog?.();
-        unregisterWatchdog = undefined;
+        watchdog.unregister();
         resolveStuck();
       }
       return;
     }
-    for (const call of running.values()) {
+    for (const [id, call] of running) {
       if (now - call.started < call.limitMs + watchdogTiming.slackMs) continue;
-      hung = { toolName: call.toolName, seconds: Math.round((now - call.started) / 1000) };
+      hung = { toolName: call.toolName, seconds: Math.round((now - call.started) / 1000), output: call.output };
+      hungId = id;
       hungAt = now;
       running.clear();
       void session.abort().catch(() => {});
       return;
     }
   };
-  unregisterWatchdog = registerWatchdogCheck(watchdogTiming.intervalMs, check);
+  const watchdog = registerWatchdogCheck(watchdogTiming.intervalMs, check);
 
   return {
     takeHung() {
@@ -869,8 +910,7 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     },
     stuck,
     dispose() {
-      unregisterWatchdog?.();
-      unregisterWatchdog = undefined;
+      watchdog.unregister();
       unsubscribe();
       if (patchBeforeToolCall) session.agent.beforeToolCall = priorBeforeToolCall;
     },
