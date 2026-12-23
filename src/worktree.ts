@@ -736,7 +736,8 @@ export async function worktreeResumeTarget(
  * - The agent's changes were committed to a branch: check that branch out
  *   (detached at its tip when it is checked out elsewhere).
  * - It made no changes: a detached worktree at its base commit.
- * - The worktree is still there (kept because cleanup could not commit): use it.
+ * - The worktree is still there (kept by cleanup): use it, on its branch when
+ *   it is at the tip.
  *
  * `worktree.baseSha` is moved to the restored HEAD, so the cleanup after the
  * resumed run sees only that run's changes. Returns an error message, or
@@ -761,10 +762,17 @@ export async function restoreWorktree(
       await git(pi, worktree.path, ["rev-parse", "--is-inside-work-tree"], 5000);
       // Kept by an earlier cleanup, so unlocked: in use again from here.
       await lockWorktree(pi, worktree.path);
-      return undefined;
     } catch {
       return `its worktree path \`${worktree.path}\` exists but is not a git work tree`;
     }
+    // Cleanup left it detached at the tip of the agent's branch. Put it back on
+    // the branch if it is still there, or new commits would need another one.
+    try {
+      const at = await git(pi, worktree.path, ["rev-parse", "HEAD", `refs/heads/${worktree.branch}`], 5000);
+      const [head, tip] = at.split("\n");
+      if (head === tip) await git(pi, worktree.path, ["checkout", "-q", "--no-overwrite-ignore", worktree.branch, "--"], 10000);
+    } catch { /* it has none, or it is checked out elsewhere */ }
+    return undefined;
   }
 
   const target = await worktreeResumeTarget(pi, repo, worktree, prior);

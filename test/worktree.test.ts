@@ -713,6 +713,71 @@ describe("leftover agent worktrees", () => {
     rmSync(wt.path, { recursive: true, force: true });
   });
 
+  it("keeps one branch for an agent that goes on in its kept worktree", async () => {
+    const wt = (await createWorktree(pi, repoDir, "kept-1"))!;
+    writeFileSync(join(wt.path, ".gitignore"), "*.log\n");
+    writeFileSync(join(wt.path, "audit.log"), "ignored output\n");
+    let result = await cleanupWorktree(pi, repoDir, wt, "first");
+
+    for (const work of ["more.txt", undefined]) {
+      expect(await restoreWorktree(pi, repoDir, wt, result)).toBeUndefined();
+      if (work) writeFileSync(join(wt.path, work), "more\n");
+      result = await cleanupWorktree(pi, repoDir, wt, "again");
+      expect(result).toMatchObject({ kept: true, branch: "pi-agent-kept-1" });
+    }
+    expect(git(repoDir, "branch", "--format=%(refname:short)", "--list", "pi-agent-*")).toBe("pi-agent-kept-1");
+    expect(git(repoDir, "show", "pi-agent-kept-1:more.txt")).toBe("more");
+    rmSync(wt.path, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["its worktree", (path: string) => path],
+    ["its branch", () => repoDir],
+  ])("keeps the user's commits when %s moved on before the agent does", async (_name, where) => {
+    const wt = (await createWorktree(pi, repoDir, "kept-2"))!;
+    writeFileSync(join(wt.path, ".gitignore"), "*.log\n");
+    writeFileSync(join(wt.path, "audit.log"), "ignored output\n");
+    const first = await cleanupWorktree(pi, repoDir, wt, "first");
+    const at = where(wt.path);
+    if (at === repoDir) git(repoDir, "checkout", "-q", "pi-agent-kept-2");
+    writeFileSync(join(at, "mine.txt"), "mine\n");
+    git(at, "add", "mine.txt");
+    git(at, "commit", "-qm", "by hand");
+    const mine = git(at, "rev-parse", "HEAD");
+
+    expect(await restoreWorktree(pi, repoDir, wt, first)).toBeUndefined();
+    writeFileSync(join(wt.path, "more.txt"), "more\n");
+    const { branch } = await cleanupWorktree(pi, repoDir, wt, "again");
+    expect(git(repoDir, "show", `${branch}:more.txt`)).toBe("more");
+    expect(git(repoDir, "branch", "--format=%(refname:short)", "--contains", mine)).not.toBe("");
+    rmSync(wt.path, { recursive: true, force: true });
+  });
+
+  it("keeps an ignored file that a commit made meanwhile would replace", async () => {
+    const wt = (await createWorktree(pi, repoDir, "kept-3"))!;
+    writeFileSync(join(wt.path, ".gitignore"), "*.log\n");
+    writeFileSync(join(wt.path, "audit.log"), "ignored output\n");
+    const first = await cleanupWorktree(pi, repoDir, wt, "first");
+    // Somebody commits the same file to the agent's branch right after its tip was read.
+    const racing = {
+      exec: async (cmd: string, args: string[], options: object) => {
+        const result = await (pi as any).exec(cmd, args, options);
+        if (args.includes("HEAD") && args.includes("refs/heads/pi-agent-kept-3")) {
+          git(repoDir, "checkout", "-q", "pi-agent-kept-3");
+          writeFileSync(join(repoDir, "audit.log"), "committed\n");
+          git(repoDir, "add", "-f", "audit.log");
+          git(repoDir, "commit", "-qm", "by hand");
+          git(repoDir, "checkout", "-q", "-");
+        }
+        return result;
+      },
+    } as any;
+    expect(await restoreWorktree(racing, repoDir, wt, first)).toBeUndefined();
+    expect(git(repoDir, "show", "pi-agent-kept-3:audit.log")).toBe("committed");
+    expect(readFileSync(join(wt.path, "audit.log"), "utf-8")).toBe("ignored output\n");
+    rmSync(wt.path, { recursive: true, force: true });
+  });
+
   it("saves an interrupted agent's uncommitted work to its own branch and removes the worktree", async () => {
     const wt = (await createWorktree(pi, repoDir, "crash1"))!;
     writeFileSync(join(wt.path, "README.md"), "work in progress\n");
