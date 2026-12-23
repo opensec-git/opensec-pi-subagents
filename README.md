@@ -142,6 +142,25 @@ Foreground commands and explicit waits retain their normal behavior.
   polling for subagents: their sleeps add up, and a loop or `tail -f` on it is refused) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
   refusal). The `VAB_HOLD_*` / `VAB_MAIN_*` names of the OpenSec scan runtime keep working.
 
+### After a headless run was cut off
+
+When a print or JSON run that was cut off (killed, crashed, out of memory, ended by a provider error) is started again
+on the same session, the extension brings its work back before the main agent's first turn:
+
+- Every interrupted background agent is resumed with its whole context. Its prompt names the tool calls that were cut
+  and asks it first to write down what it had established and not saved. Agents that were asked for but still waiting
+  for a slot are started with their original prompt and options, under the same id, handle and name.
+- One notice tells the main agent what was done, listing each agent by id: already resumed, already started, closed, or
+  not running (with the reason, and how to resume it by hand).
+- Not resumed: an agent someone stopped, one already named by an earlier notice and left, one of the session this one was
+  forked from, and one brought back three times without completing a single new reply.
+- `PI_SUBAGENTS_RESUME_FILTER` names a shell command that can leave out agents whose work is already closed elsewhere (an
+  audit that has merged their result). It gets a JSON array of `{ id, type, description, sessionFile }` on stdin and
+  prints one line per agent to leave out: `<id> <reason>`. It has 30 s; if it fails, every agent is resumed.
+- Only background agents started or resumed with the `Agent` tool. Foreground agents, workflows, nested, scheduled and
+  RPC-started agents are not brought back by themselves. With `PI_SUBAGENTS_HOLD=0`, and in the TUI and RPC mode, the agents are
+  only named (see [Resuming agents](#resuming-agents)).
+
 ### Failed runs
 
 An agent that ends in an error, is aborted at its turn limit, or is stopped by the user is reported to the main agent
@@ -162,6 +181,12 @@ as an error result (`isError`), not as a completed task: the foreground `Agent` 
   string or stuffed into one field, arrays for strings, `null` optional fields, `"true"` or `"5"` for booleans and
   numbers, and a missing `subagent_type` (the default type, under the `fallbackSubagent` policy). A missing prompt is
   never invented.
+- A final reply that arrives empty, or cut at the output token limit, does not end the run: the agent is asked to go on
+  in the same session, at most twice, and a report cut in the middle is returned whole. If the reply is still not there
+  the run is an error. A short reply, a report given before the empty reply, a run that ends on a tool call and an
+  answer given through `StructuredOutput` are finished as they are.
+- A tool call the watchdog stops costs neither the agent's conversation nor what the call had printed. Only time the
+  process runs counts against a call: a paused container does not.
 
 ### Sending a foreground agent to the background
 
@@ -264,7 +289,8 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
 - Where: a subagent's session is saved in a folder named after the session that spawned it, beside that session's file
   (`<sessions dir>/<parent-session-id>/`). pi reads a sessions folder one level deep, so `pi --continue`, `/resume` and
   `pi --session <id>` show only your own conversations; open a subagent's session with `pi --session <path>`. An agent
-  file's `session_dir` saves its sessions in that folder instead, and a spawning session without a file
+  file's `session_dir` saves its sessions in that folder instead, `PI_SUBAGENT_SESSION_DIR` does so for every subagent
+  (for a host whose tools read all sessions of a run from one folder),, and a spawning session without a file
   (`--no-session`) leaves them in pi's own session folder. When `/fork` or `/clone` copies a session, the first resume
   of one of its agents from the copy forks that agent's session into the copy's folder, so the two parents never write
   into one file. New saved results include a checkpoint, so the copy excludes later turns from the original. Older records without a checkpoint copy the available history on first resume.
@@ -274,7 +300,7 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
   `/resume`). A queued task that never acquired a checkpoint is identified as unavailable for resume.
   The notice also covers crashes. `get_subagent_result` returns the interrupted run's last saved assistant text,
   or `No output.` if it saved none. Resuming keeps later saved context such as steering messages.
-  Recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
+  Outside a headless run ([After a headless run was cut off](#after-a-headless-run-was-cut-off)) recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
   rebuilt too (their resume state is written to the parent session as `subagents:resume` entries, one small entry per
   settled child). Only the owning agent can continue its nested child, using just `resume` and `prompt`.
 - In workflows, `agent(prompt, { resume: label })` continues a child of the same run the same way, also after its record
@@ -564,6 +590,7 @@ current session only. The menu shows the destination before editing. Global defa
 | `projectTrust` (global `subagents.json` only) | `pi` | See [Project trust](#project-trust). |
 | `backgroundKey` (`subagents.json`) | `ctrl+b` | Key that sends running foreground `Agent` calls to the background (see [Sending a foreground agent to the background](#sending-a-foreground-agent-to-the-background)); `"off"` disables it. |
 | `watchdogExemptTools` (`subagents.json`) | `["second_opinion_agent"]` | Tools the subagent tool watchdog never stops, because they keep their own deadline. A list here replaces the default. |
+| `notificationResultMaxChars` (`subagents.json`) | `0` | Characters of an agent's answer its completion notification carries; a longer one is cut, with a note naming `get_subagent_result` for the rest. `0` sends every answer whole. For an orchestrator with hundreds of agents that write their results to files. |
 | `codemodeTimeoutSeconds` (`subagents.json`) | `1800` | Deadline in seconds for a Pi `codemode` script whose first line sets no `timeout_ms` (`0` = none), in the main agent and in subagents; a deadline the script sets is kept. Every call a script makes is logged raw to `$PI_CODEMODE_AUDIT_DIR/<session>/<call id>.log` (default `<agent dir>/opensec/codemode/`, capped at `PI_CODEMODE_AUDIT_MAX_BYTES`, default 16 MiB), and the script's result names the file. |
 
 ### Model scope

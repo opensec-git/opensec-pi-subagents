@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **A headless run that was cut off brings its agents back itself.** The next `pi -p` or JSON start on the session resumes
+  every interrupted background agent with its context, and starts those that never started, before the main agent's
+  first turn, and says so by id. At most three tries without a new reply; agents someone stopped, and those
+  `PI_SUBAGENTS_RESUME_FILTER` calls closed, are left alone. See README, After a headless run was cut off. The TUI and
+  RPC mode still only name them.
+- `PI_SUBAGENT_SESSION_DIR` keeps every subagent session in one folder instead of one folder per parent session.
+- `notificationResultMaxChars` cuts long answers in completion notifications, with a pointer to the rest.
+
+### Changed
+- **An empty or cut-off final reply no longer counts as completed.** The agent is asked to go on in the same session at
+  most twice; after that the run is an error. A report continued this way is returned whole.
+- The tool watchdog counts the time the process ran, so a paused container no longer costs an agent its running
+  command, and the agent is given what a stopped call had printed.
+
 ## [0.23.2] - 2026-12-24
 
 ### Fixed
