@@ -187,6 +187,7 @@ describe("get_subagent_result after the record was released", () => {
     for (const ref of ["agent-1", "explore"]) {
       const result = await read(b, ref);
       expect(result.isError).toBeUndefined();
+      expect(result.details).toMatchObject({ agentId: "agent-1", status: "completed" });
       const text = textOf(result);
       expect(text).toContain("Agent: agent-1");
       expect(text).toContain("Status: completed");
@@ -210,6 +211,7 @@ describe("get_subagent_result after the record was released", () => {
 
     const result = await read(b, "agent-2");
     expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({ agentId: "agent-2", status: "error" });
     expect(textOf(result)).toContain("Error: overloaded");
     expect(textOf(result)).toContain("Partial output before the failure:\ngot halfway");
     // No model in the kept state: the session's own record of it is used.

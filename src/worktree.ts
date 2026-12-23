@@ -15,7 +15,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { readdir as readdirAsync, rm as rmAsync } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { commandExec } from "./exec-tree.js";
 
@@ -347,9 +347,10 @@ export async function createWorktree(
     topLevel = lines[1];
     // Where cwd sits inside the repo ("" at the root): the agent must work at
     // the same subdirectory inside the copy, or a monorepo-package cwd would
-    // silently widen to the whole repo. realpath both sides — git emits
-    // resolved paths while cwd may arrive through a symlink (macOS /tmp).
-    subdir = relative(realpathSync(topLevel), realpathSync(cwd));
+    // silently widen to the whole repo. Native realpath also expands Windows
+    // 8.3 aliases that Git reports using the long directory name.
+    subdir = relative(realpathSync.native(topLevel), realpathSync.native(cwd));
+    if (isAbsolute(subdir) || subdir === ".." || subdir.startsWith(`..${sep}`)) return undefined;
   } catch {
     return undefined;
   }

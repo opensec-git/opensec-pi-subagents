@@ -164,6 +164,7 @@ import {
   setGraceTurns,
   setRememberAgents,
 } from "../src/agent-runner.js";
+import { buildAgentPrompt } from "../src/prompts.js";
 import type { AgentConfig } from "../src/types.js";
 import { compileJsonSchema } from "../src/workflow/json-schema.js";
 
@@ -1120,6 +1121,18 @@ function lastToolsPassed(): string[] {
 function lastLoaderOpts(): Record<string, unknown> {
   return defaultResourceLoaderCtor.mock.calls[0][0];
 }
+
+describe("append-mode system prompt", () => {
+  it.each(["", "\n\n<model>\nparent model\n</model>"])("leaves skills, model and cwd to the child session (%s)", async (model) => {
+    const head = "Follow project rules.\n\n<model>\ncustom example\n</model>\n\nMore instructions.";
+    const tail = "\n\n<policy>\nKeep this policy.\n</policy>";
+    const rendered = head + "\n\n<skills>\nparent catalog\n</skills>" + model + "\n\n<cwd>\n/tmp\n</cwd>" + tail;
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ promptMode: "append" }));
+    createAgentSession.mockResolvedValue(createSession("OK"));
+    await runAgent({ ...ctx, getSystemPrompt: () => rendered }, "Explore", "go", { pi, cwd: "/child" });
+    expect(vi.mocked(buildAgentPrompt).mock.lastCall![3]).toBe(head + tail);
+  });
+});
 
 describe("agent-runner session persistence", () => {
   it("persists by default, so a handle can reopen the conversation later", async () => {
@@ -2490,6 +2503,32 @@ describe("agent-runner exclude_extensions", () => {
       .map((c) => c[0]?.toolName)
       .filter((n): n is string => typeof n === "string" && n.startsWith("extension-error:"));
   }
+
+  it("keeps only new registrations from enabled extensions on the shared model runtime", async () => {
+    setupAgent({ extensions: true, excludeExtensions: ["excluded"] });
+    const extensionPath = "/ext/router.ts";
+    const excluded = "/ext/excluded.ts";
+    withExtensions({ [extensionPath]: [], [excluded]: [] });
+    const legacy = { name: "fresh", extensionPath };
+    const native = { provider: { id: "other" }, extensionPath };
+    const virtual = { definition: { provider: "router", id: "new" }, extensionPath };
+    const runtime = loaderExtensionsRef.current.runtime;
+    runtime.pendingProviderRegistrations = [legacy, { name: "parent", extensionPath }, { name: "hidden", extensionPath: excluded }];
+    runtime.pendingNativeProviderRegistrations = [native, { provider: { id: "parent" }, extensionPath }, { ...native, extensionPath: excluded }];
+    runtime.pendingVirtualModelRegistrations = [virtual, { definition: { provider: "router", id: "auto" }, extensionPath }, { ...virtual, extensionPath: excluded }];
+    const modelRegistry = {
+      runtime: {},
+      getRegisteredProviderIds: () => ["parent"],
+      find: (provider: string, id: string) => provider === "router" && id === "auto" ? {} : undefined,
+    };
+    createAgentSession.mockImplementationOnce(() => {
+      expect(runtime.pendingProviderRegistrations).toEqual([legacy]);
+      expect(runtime.pendingNativeProviderRegistrations).toEqual([native]);
+      expect(runtime.pendingVirtualModelRegistrations).toEqual([virtual]);
+      return createSession("OK");
+    });
+    await runAgent({ ...ctx, modelRegistry }, "Explore", "go", { pi });
+  });
 
   it("extensions: true + exclude — override installed, excluded tools dropped, others kept", async () => {
     setupAgent({ extensions: true, excludeExtensions: ["notify"] });

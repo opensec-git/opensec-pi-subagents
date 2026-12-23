@@ -237,6 +237,21 @@ function paceAgentLaunch(signal?: AbortSignal): Promise<void> | undefined {
 const MAX_PROMPT_MEMO = 16;
 const stripToolLinesMemo = new Map<string, string>();
 
+// Pi renders the child's own skills, model (since 1.9.1) and cwd. Anchor on
+// the parent's exact cwd so custom prompts and trailing policy sections survive.
+function inheritedInstructions(prompt: string, cwd: string): string {
+  const marker = `\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
+  const at = prompt.lastIndexOf(marker);
+  if (at < 0) return prompt;
+  let head = prompt.slice(0, at);
+  for (const name of ["model", "skills"]) {
+    if (!head.endsWith(`\n</${name}>`)) continue;
+    const start = head.lastIndexOf(`\n\n<${name}>\n`);
+    if (start >= 0) head = head.slice(0, start);
+  }
+  return head + prompt.slice(at + marker.length);
+}
+
 function memoizedStripToolLines(parentPrompt: string, lacked: readonly PromptTool[]): string {
   if (lacked.length === 0) return parentPrompt;
   const toolSig = lacked.map((t) => `${t.name}:${t.promptGuidelines?.join("\x1f") ?? ""}`).join("\x1e");
@@ -1277,6 +1292,25 @@ function createStaticResourceLoader(
   };
 }
 
+// Factories queue registrations before extensionsOverride filters the child.
+// Pi flushes those queues into the shared runtime when creating the session.
+// A duplicate would replace a live parent router with the child's closures.
+function filterChildRegistrations({ extensions, runtime }: LoadExtensionsResult, registry: ExtensionContext["modelRegistry"]): void {
+  if (!runtime.pendingProviderRegistrations?.length && !runtime.pendingNativeProviderRegistrations?.length
+    && !runtime.pendingVirtualModelRegistrations?.length) return;
+  const enabled = new Set(extensions.map(e => e.path));
+  const existing = new Set(registry.getRegisteredProviderIds());
+  runtime.pendingProviderRegistrations = runtime.pendingProviderRegistrations.filter(
+    r => enabled.has(r.extensionPath) && !existing.has(r.name),
+  );
+  runtime.pendingNativeProviderRegistrations = runtime.pendingNativeProviderRegistrations.filter(
+    r => enabled.has(r.extensionPath) && !existing.has(r.provider.id),
+  );
+  runtime.pendingVirtualModelRegistrations = runtime.pendingVirtualModelRegistrations.filter(
+    r => enabled.has(r.extensionPath) && !registry.find(r.definition.provider, r.definition.id),
+  );
+}
+
 export async function runAgent(
   ctx: ExtensionContext,
   type: SubagentType,
@@ -1380,7 +1414,7 @@ export async function runAgent(
   // append-mode child inherits it, so drop the lines of tools it will not have.
   const inheritedPrompt = needsInheritedPrompt && parentSystemPrompt
     ? memoizedStripToolLines(
-        parentSystemPrompt,
+        inheritedInstructions(parentSystemPrompt, parent.cwd),
         toolsChildLacks(options.pi, {
           toolNames,
           disallowed: agentConfig?.disallowedTools,
@@ -1799,6 +1833,7 @@ export async function runAgent(
     sessionOpts.thinkingLevel = thinkingLevel;
   }
 
+  if (!noExtensions) filterChildRegistrations(loader.getExtensions(), parent.modelRegistry);
   const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
   if (toolScopeGuard) toolCallBoundSessions.add(session);
 

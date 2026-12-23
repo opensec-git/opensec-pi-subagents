@@ -147,6 +147,7 @@ describe("issue #174: foreground agent that hits max_turns", () => {
 
     // No /new, no /resume, no session switch — exactly the reporter's sequence.
     const read = await tools.get("get_subagent_result").execute("tc-read", { agent_id: id }, undefined, undefined, ctx());
+    expect(read.details).toMatchObject({ agentId: id, status: "steered" });
     const out = textOf(read);
     expect(out).not.toContain("Agent not found");
     expect(out).toContain("THE-RESULT-PAYLOAD");

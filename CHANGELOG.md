@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-23
+
+This release brings the orchestration changes to users upgrading from public 0.21.1, including the
+stop and steering tools introduced in 0.21.2. Integrations that parse `list_subagents` should expect
+four fields per agent and separate lines for active and pending workflows.
+
 ### Added
 
 - **Short top-level agent IDs.** Launch, notifications and follow-up tools share one topic and number such as `auth1`. Parent session entries reserve IDs across reloads while RPC and storage keep the internal ID.
@@ -23,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Child prompts.** Append-mode agents use their own skills, model and working directory once. Parent instructions and trailing policy sections are preserved ([upstream #502](https://github.com/tintinweb/pi-subagents/pull/502) — thanks [@tintinweb](https://github.com/tintinweb)).
+- **Provider registrations.** Loading child extensions no longer replaces an existing parent provider or virtual model. Registrations from excluded extensions are discarded ([upstream #492](https://github.com/tintinweb/pi-subagents/pull/492) — thanks [@Anatidaephobic](https://github.com/Anatidaephobic)).
+- **Result tracking.** `get_subagent_result` returns the internal agent ID and status in `details` for live and saved records so hosts can track completion after a direct read ([upstream #489](https://github.com/tintinweb/pi-subagents/pull/489) — thanks [@tjedrowald](https://github.com/tjedrowald)).
+- **Windows worktrees.** Resolve short directory names before mapping the working directory into an isolated checkout. Reject paths outside the Git root ([upstream #501](https://github.com/tintinweb/pi-subagents/pull/501) — thanks [@tintinweb](https://github.com/tintinweb)).
 - **Delivery recovery.** The saved notification confirms delivery. Clearing Pi’s steering queue no longer leaves a false receipt that suppresses recovery.
 - **Workflow visibility.** `list_subagents` shows active and pending workflow IDs alongside regular agents. Invalid workflow launches return tool errors. Agent lookup failures point to the list.
 - **Pending notifications.** Skip standalone sleeps in a headless parent when an answer is already queued. An empty `list_subagents` response identifies active workflows and pending workflow results.

@@ -102,7 +102,7 @@ import { escapeXml } from "./xml.js";
  * without throwing: the model reads the text as an error result, while
  * `details` still reaches the renderer.
  */
-function textResult(msg: string, details?: AgentDetails, isError = false) {
+function textResult(msg: string, details?: AgentDetails | { agentId: string; status: AgentRecord["status"] | "unknown" }, isError = false) {
   return {
     content: [{ type: "text" as const, text: msg }],
     details: details as any,
@@ -4584,7 +4584,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     }
     // Its notification, if one is still pending, is answered by this read.
     consumeNotice(entry.id);
-    return textResult(output, undefined, isFailedStatus(status));
+    return textResult(output, { agentId: entry.id, status }, isFailedStatus(status));
   }
 
   registerToolReportingUsage(defineTool({
@@ -4708,7 +4708,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
 
       // A failed, aborted or stopped run is reported as an error result, so the
       // model does not read its fragment as the finished task.
-      return textResult(output, undefined, isFailedStatus(record.status));
+      return textResult(output, { agentId: record.id, status: record.status }, isFailedStatus(record.status));
     },
   }));
 

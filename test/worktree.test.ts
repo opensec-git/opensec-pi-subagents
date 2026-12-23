@@ -158,6 +158,14 @@ describe("worktree", () => {
       expect(wt).toBeUndefined();
     });
 
+    it("refuses a cwd outside the resolved Git root before creating the copy", async () => {
+      const wrongRoot = join(repoDir, "different");
+      mkdirSync(wrongRoot);
+      const exec = vi.fn().mockResolvedValueOnce({ code: 0, stdout: `abc123\n${wrongRoot}\n`, stderr: "", killed: false });
+      expect(await createWorktree({ ...pi, exec }, repoDir, "outside")).toBeUndefined();
+      expect(exec).toHaveBeenCalledTimes(1);
+    });
+
     it("workPath equals path when created from the repo root", async () => {
       const wt = (await createWorktree(pi, repoDir, "root-wp"))!;
       expect(wt.workPath).toBe(wt.path);

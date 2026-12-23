@@ -40,7 +40,8 @@ Restart Pi or run `/reload` after installing. Update with `pi update --extension
 
 The public [npm release 0.21.1](https://www.npmjs.com/package/opensec-pi-subagents/v/0.21.1) matches the Bun build
 from `990f1a3`. [Compare this branch with that release](https://github.com/opensec-git/opensec-pi-subagents/compare/990f1a3...feat/subagent-orchestration)
-to review the 0.21.2 stop and steering tools and the [unreleased fixes](CHANGELOG.md#unreleased).
+to review the [0.23.0 orchestration changes](CHANGELOG.md#0230---2026-12-23), including stop and steering tools,
+stable short IDs, full answers and recovery of pending notifications.
 To test this checkout, run `npm ci` followed by `npm run check`. To try the extension locally,
 load `src/index.ts` in a Pi session without another copy of the subagent plugin.
 
@@ -434,6 +435,10 @@ Top-level follow-ups accept just `Agent({ resume, prompt })`. Nested calls still
 | `schedule` | string | conditional (`schedulingEnabled`) | Run later instead of now: 6-field cron (`0 0 9 * * 1`), interval (`5m`, at least `1m`) or one-shot (`+10m` or ISO time). Forces background; not with `inherit_context` or `resume`. Returns a job id. |
 
 ### `get_subagent_result`
+
+For live and saved agents, the tool returns the internal ID in `details.agentId` and the run state in
+`details.status`. Hosts can use these fields even when reading the result consumes a pending notification.
+The model still sees the short ID. Older saved records without a status report `unknown`.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
