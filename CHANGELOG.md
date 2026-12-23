@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Size limit on completion messages.** One message to the parent carries at most 50,000 characters of agent answers. Answers that fit stay whole. When many long ones finish together, they are cut to an equal share with a note that `get_subagent_result` returns the rest. Workflow results are not cut.
+
+### Fixed
+
+- **Crashed agents keep their output.** After the process is killed, `get_subagent_result` returns what the interrupted run had written. It returned "No output.", or the previous run's answer when the run was a resume.
+
 ## [0.23.0] - 2026-12-23
 
 This release brings the orchestration changes to users upgrading from public 0.21.1, including the

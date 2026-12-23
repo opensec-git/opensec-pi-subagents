@@ -26,7 +26,7 @@ import { boundBashTimeout, getAgentConversation, getDefaultMaxTurns, getGraceTur
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
 import { boundCodemodeTimeout, CODEMODE_TOOL_NAME, createCodemodeAudit, getCodemodeTimeoutSeconds, setCodemodeTimeoutSeconds } from "./codemode-guard.js";
-import { CompletionOutbox, NOTIFICATION_HOLD_MS, savedNotifications } from "./completion-outbox.js";
+import { CompletionOutbox, cutResult, NOTIFICATION_HOLD_MS, savedNotifications } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents, projectAgentNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS, READ_ONLY_TOOLS } from "./default-agents.js";
@@ -46,7 +46,7 @@ import { isOtherLiveProcess, selfIdentity } from "./process-identity.js";
 import { isProjectCodeTrusted, isProjectTrustedBy, predictProjectCodeTrust, TRUST_PROJECT_HINT } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
-import { readSavedResult, sessionFileProblem } from "./session-file.js";
+import { lastEntryId, readSavedResult, sessionFileProblem } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
@@ -236,8 +236,12 @@ function getStatusLabel(status: string, error?: string): string {
   }
 }
 
-/** The parent receives the full answer. Only the UI uses resultPreview. */
-function formatTaskNotification(record: AgentRecord, showCost = false): string {
+/**
+ * A finished agent's notification, as it stands now: a later resume does not
+ * change it. The parent receives the full answer unless the message it goes out
+ * in is over its limit (see completion-outbox.ts). Only the UI uses resultPreview.
+ */
+function taskNotification(record: AgentRecord, showCost = false): { resultLength: number; text(resultLimit: number): string } {
   const status = getStatusLabel(record.status, record.error);
   const durationMs = record.completedAt ? record.completedAt - record.startedAt : 0;
   const totalTokens = getLifetimeTotal(record.lifetimeUsage);
@@ -251,7 +255,8 @@ function formatTaskNotification(record: AgentRecord, showCost = false): string {
 
   const resultBytes = record.result ? `<result_bytes>${Buffer.byteLength(record.result, "utf8")}</result_bytes>` : null;
 
-  return [
+  const result = record.result || "No output.";
+  const head = [
     `<task-notification>`,
     `<task-id>${escapeXml(record.shortId ?? record.id)}</task-id>`,
     record.toolCallId ? `<tool-use-id>${escapeXml(record.toolCallId)}</tool-use-id>` : null,
@@ -267,11 +272,16 @@ function formatTaskNotification(record: AgentRecord, showCost = false): string {
     `<summary>Agent "${escapeXml(record.description)}" ${record.status}${getStatusNote(record.status, record.stopCause)}</summary>`,
     // A run that did not finish keeps its context: name the id to resume it with.
     resumeHintXml(record),
-    `<result>${escapeXml(record.result || "No output.")}</result>`,
+  ];
+  const tail = [
     resultBytes,
     `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}${costXml}<duration_ms>${durationMs}</duration_ms></usage>`,
     `</task-notification>`,
-  ].filter(Boolean).join('\n');
+  ];
+  return {
+    resultLength: result.length,
+    text: (resultLimit) => [...head, `<result>${escapeXml(cutResult(result, resultLimit))}</result>`, ...tail].filter(Boolean).join('\n'),
+  };
 }
 
 /** Build AgentDetails from a base + record-specific fields. */
@@ -493,7 +503,10 @@ export function crashedAgentsFromEntries(
     if (d.queued && !d.resume) {
       return { id: d.id, shortId: d.shortId, type: d.type, description: d.description, status: "stopped", stopCause: "session-end", noCheckpoint: true };
     }
-    const resume = d.resume as { sessionFile: string };
+    const saved = d.resume as { sessionFile: string };
+    // The entry was written as the run began, so its leaf is older than all the
+    // run wrote. The run ends at what the crash left in the file.
+    const resume = { ...saved, sessionLeafId: lastEntryId(saved.sessionFile) };
     let completedAt = typeof d.startedAt === "number" ? d.startedAt : 0;
     try { completedAt = Math.max(completedAt, statSync(resume.sessionFile).mtimeMs); } catch { /* gone: keep the start */ }
     return {
@@ -932,11 +945,9 @@ export default function (pi: ExtensionAPI) {
     // Built now, so a resume before the send cannot rewrite it. A record that
     // cannot be formatted is skipped, as a failed send always was.
     try {
-      const message = {
-        content: formatTaskNotification(record, showCost),
-        details: buildNotificationDetails(record, 500, activity),
-      };
-      outbox.add({ ids: [record.id], build: () => message });
+      const notification = taskNotification(record, showCost);
+      const details = buildNotificationDetails(record, 500, activity);
+      outbox.add({ ids: [record.id], build: () => ({ resultLengths: [notification.resultLength], content: notification.text, details }) });
     } catch { /* ignore stale completion side-effect errors */ }
     widget.update();
   }
@@ -946,7 +957,7 @@ export default function (pi: ExtensionAPI) {
     (records, partial) => {
       const members = records.filter(r => !r.resultConsumed).flatMap(r => {
         try {
-          return [{ id: r.id, text: formatTaskNotification(r, showCost), details: buildNotificationDetails(r, 300, agentActivity.get(r.id)) }];
+          return [{ id: r.id, ...taskNotification(r, showCost), details: buildNotificationDetails(r, 300, agentActivity.get(r.id)) }];
         } catch { return []; /* as in sendIndividualNudge */ }
       });
       for (const r of records) { agentActivity.delete(r.id); widget.markFinished(r.id); fleet.onAgentFinished(r.id); }
@@ -955,7 +966,6 @@ export default function (pi: ExtensionAPI) {
           ids: members.map(m => m.id),
           build: (ids) => {
             const unread = members.filter(m => ids.includes(m.id));
-            const notifications = unread.map(m => m.text).join('\n\n');
             const label = partial
               ? `${unread.length} agent(s) finished (partial — others still running)`
               : `${unread.length} agent(s) finished`;
@@ -964,7 +974,8 @@ export default function (pi: ExtensionAPI) {
             const details = { ...first.details };
             if (rest.length > 0) details.others = rest.map(m => m.details);
             return {
-              content: `Background agent group completed: ${label}\n\n${notifications}`,
+              resultLengths: unread.map(m => m.resultLength),
+              content: (resultLimit) => `Background agent group completed: ${label}\n\n${unread.map(m => m.text(resultLimit)).join('\n\n')}`,
               details,
             };
           },
@@ -1879,7 +1890,7 @@ export default function (pi: ExtensionAPI) {
     }
     const parts = records.flatMap(r => {
       try {
-        return [{ id: r.id, text: formatTaskNotification(r, showCost), details: buildNotificationDetails(r, 300) }];
+        return [{ id: r.id, ...taskNotification(r, showCost), details: buildNotificationDetails(r, 300) }];
       } catch { return []; /* as in sendIndividualNudge */ }
     });
     if (parts.length > 0) {
@@ -1891,7 +1902,8 @@ export default function (pi: ExtensionAPI) {
           const details = { ...first.details };
           if (rest.length > 0) details.others = rest.map(p => p.details);
           return {
-            content: unread.map(p => p.text).join("\n\n"),
+            resultLengths: unread.map(p => p.resultLength),
+            content: (resultLimit) => unread.map(p => p.text(resultLimit)).join("\n\n"),
             details,
           };
         },

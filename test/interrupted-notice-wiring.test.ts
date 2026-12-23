@@ -5,6 +5,7 @@
  */
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/agent-runner.js", async () => {
@@ -382,6 +383,60 @@ describe("crashedAgentsFromEntries", () => {
     const entries = [by("live", 111), by("dead", 222), running("old"), by("moved", 111), by("moved", 222)];
     expect(crashedAgentsFromEntries(entries, "/p.jsonl", alive).map((d) => d.id)).toEqual(["dead", "old", "moved"]);
     expect(crashedAgentsFromEntries([by("back", 222), by("back", 111)], "/p.jsonl", alive)).toEqual([]);
+  });
+});
+
+describe("reading a crashed agent's result", () => {
+  const say = (text: string) => ({ role: "assistant", content: [{ type: "text", text }], provider: "x", model: "y", api: "z", usage: {}, stopReason: "stop", timestamp: 1 }) as any;
+
+  /** Start an agent on `child`, let `work` write to its session, and crash. `read` restarts from the saved entries and reads its result. */
+  async function crashDuring(child: SessionManager, work: () => void) {
+    const parent = sessionPath();
+    vi.mocked(runAgent).mockImplementation((_c: any, _t: any, _p: any, opts: any) => new Promise(() => {
+      opts.onSessionCreated?.({ ...fakeSession(""), sessionManager: child });
+    }) as any);
+    const first = await bootSession([], parent);
+    const parentCtx = ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => [], getSessionFile: () => parent } });
+    const id = await spawn(first, "scan", parentCtx);
+    await flush();
+    work();
+    crash(first);
+    let entries = entriesOf(first.pi);
+    return async function read() {
+      const next = await bootSession(entries, parent);
+      const text = textOf(await next.tools.get("get_subagent_result").execute("tc-r", { agent_id: id }, undefined, undefined, parentCtx));
+      entries = [...entries, ...entriesOf(next.pi)];
+      crash(next);
+      return text;
+    };
+  }
+
+  it("returns what the agent wrote before the crash", async () => {
+    const child = SessionManager.create(process.cwd(), join(process.cwd(), "children"));
+    child.appendModelChange("x", "y");
+    const read = await crashDuring(child, () => {
+      child.appendMessage({ role: "user", content: "scan", timestamp: 1 });
+      child.appendMessage(say("FOUND: 3 open ports"));
+    });
+    expect(await read()).toContain("FOUND: 3 open ports");
+
+    // A fork of the parent can resume the agent on the same file: this session still reads its own run.
+    child.appendMessage({ role: "user", content: "go on", timestamp: 2 });
+    child.appendMessage(say("WORK OF A LATER RUN"));
+    expect(await read()).toContain("FOUND: 3 open ports");
+  });
+
+  it("returns the crashed run's own output, not the answer of the run before it", async () => {
+    const child = SessionManager.create(process.cwd(), join(process.cwd(), "children"));
+    child.appendMessage({ role: "user", content: "scan", timestamp: 1 });
+    child.appendMessage(say("ANSWER OF THE FIRST RUN"));
+    const read = await crashDuring(child, () => {
+      child.appendMessage({ role: "user", content: "scan again", timestamp: 2 });
+      child.appendMessage(say("PARTIAL SECOND RUN"));
+    });
+    const text = await read();
+    expect(text).toContain("PARTIAL SECOND RUN");
+    expect(text).not.toContain("ANSWER OF THE FIRST RUN");
   });
 });
 

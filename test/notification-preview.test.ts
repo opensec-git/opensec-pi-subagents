@@ -1,4 +1,4 @@
-/** Parent messages carry complete answers even when the UI shows a preview. */
+/** Parent messages carry complete answers, within a size limit per message, even when the UI shows a preview. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as AgentRunnerModule from "../src/agent-runner.js";
 
@@ -9,6 +9,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { RECORD_ENTRY_TYPE } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
+import { MESSAGE_RESULT_CHARS } from "../src/completion-outbox.js";
 import subagentsExtension, { pendingResultsFromEntries } from "../src/index.js";
 import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
 
@@ -113,5 +114,42 @@ describe("complete answers in notifications", () => {
     expect(sentContents(b)).toHaveLength(2);
     expect(sentContents(b)[1]).toEqual(sentContents(b)[0]);
     expect(sentContents(b)[0]).toContain(`<result>${result}</result>`);
+  });
+});
+
+describe("the size limit of one message", () => {
+  const shown = (content: string) => [...content.matchAll(/<result>([\s\S]*?)<\/result>/g)].map(m => m[1]);
+  const x = (n: number) => "x".repeat(n);
+
+  it.each(["async", "group"])("cuts only the long answers of a %s batch, and get_subagent_result returns the rest", async defaultJoinMode => {
+    vi.useFakeTimers();
+    const answers: Record<string, string> = { short: "all of it", long: x(MESSAGE_RESULT_CHARS), longer: x(MESSAGE_RESULT_CHARS * 2) };
+    vi.mocked(runAgent).mockImplementation(async (_c, _t, prompt) => ({
+      responseText: answers[prompt], session: { dispose: vi.fn(), messages: [] } as any, aborted: false, steered: false,
+    }));
+    const b = await boot({ defaultJoinMode });
+    const started = await Promise.all(Object.keys(answers).map(name => spawn(b, b.parentCtx, name)));
+    await vi.advanceTimersByTimeAsync(1_000);
+    turnEnd(b);
+
+    const contents = sentContents(b);
+    expect(contents).toHaveLength(1);
+    const [short, long, longer] = shown(contents[0]);
+    expect(short).toBe("all of it");
+    const share = Math.floor((MESSAGE_RESULT_CHARS - short.length) / 2);
+    for (const [text, name] of [[long, "long"], [longer, "longer"]]) {
+      expect(text).toBe(`${x(share)}\n...(${share} of ${answers[name].length} characters shown; get_subagent_result returns the full answer)`);
+    }
+    const read = await b.tools.get("get_subagent_result").execute("read", { agent_id: started[2].details.agentId }, undefined, undefined, b.parentCtx);
+    expect(read.content[0].text).toContain(answers.longer);
+  });
+
+  it("applies to answers recovered after a restart", async () => {
+    const branch = ["a", "b"].map(id => ({ type: "custom", customType: RECORD_ENTRY_TYPE, data: { id, pending: true, result: x(MESSAGE_RESULT_CHARS) } }));
+    const b = await boot({}, branch);
+    turnEnd(b);
+    const results = shown(sentContents(b)[0]);
+    expect(results).toHaveLength(2);
+    for (const text of results) expect(text).toMatch(new RegExp(`^x{${MESSAGE_RESULT_CHARS / 2}}\\n\\.\\.\\.\\(`));
   });
 });

@@ -16,12 +16,38 @@
  *   queues on Esc — and sent once the run has ended, starting a turn. Claude
  *   Code keeps an agent's completion queued through Esc the same way and runs
  *   it as soon as the interrupted turn stops.
+ *
+ * Answers go out whole while they fit in one message's limit. Past it, the long
+ * ones are cut to an equal share: the parent cannot decline a notification, and
+ * a wide fan-out finishing together could otherwise fill its context at once.
  */
 
 import type { NotificationDetails } from "./types.js";
 
 /** How long an idle parent's notification is held before it is sent. */
 export const NOTIFICATION_HOLD_MS = 200;
+
+/** Result text one message may carry, about what pi lets one of its own tool results return (50 KB). */
+export const MESSAGE_RESULT_CHARS = 50_000;
+
+/** The length to cut results to so that together they fit `budget`: short ones stay whole and leave their rest to the long ones. */
+export function fairShare(lengths: readonly number[], budget: number): number {
+  const sorted = [...lengths].sort((a, b) => a - b);
+  let left = budget;
+  for (let i = 0; i < sorted.length; i++) {
+    const share = Math.floor(left / (sorted.length - i));
+    if (sorted[i] > share) return share;
+    left -= sorted[i];
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+/** The start of a result, with a note of what is missing and where it is. */
+export function cutResult(result: string, limit: number): string {
+  if (result.length <= limit) return result;
+  const shown = result.slice(0, limit).replace(/[\uD800-\uDBFF]$/, ""); // never half a surrogate pair
+  return `${shown}\n...(${shown.length} of ${result.length} characters shown; get_subagent_result returns the full answer)`;
+}
 
 /** Pi's saved message is the receipt. A steer can disappear before it reaches history. */
 export function savedNotifications(entry: unknown): NotificationDetails[] {
@@ -44,7 +70,14 @@ export interface OutboxMessage {
  */
 export interface OutboxItem {
   ids: string[];
-  build(ids: readonly string[]): OutboxMessage;
+  build(ids: readonly string[]): OutboxMessage | OutboxDraft;
+}
+
+/** A message whose results can still be cut: the limit depends on what else goes out with it. */
+export interface OutboxDraft {
+  resultLengths: number[];
+  content(resultLimit: number): string;
+  details: NotificationDetails;
 }
 
 export class CompletionOutbox {
@@ -151,7 +184,9 @@ export class CompletionOutbox {
   }
 
   private handoff(batch: [OutboxItem, string[]][], send: boolean): OutboxMessage | undefined {
-    const message = combine(batch.map(([item, ids]) => item.build(ids)));
+    const built = batch.map(([item, ids]) => item.build(ids));
+    const limit = fairShare(built.flatMap(m => "resultLengths" in m ? m.resultLengths : []), MESSAGE_RESULT_CHARS);
+    const message = combine(built.map(m => "resultLengths" in m ? { content: m.content(limit), details: m.details } : m));
     if (send) {
       try {
         if (this.send(message) === false) return undefined;

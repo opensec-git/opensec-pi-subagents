@@ -3,10 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAvailableTypes, registerAgents, setFallbackSubagent } from "../src/agent-types.js";
+import { MESSAGE_RESULT_CHARS } from "../src/completion-outbox.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
 import { setModelOverrideAllowed } from "../src/invocation-config.js";
 import { setScopeModelsEnabled } from "../src/model-scope.js";
-import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager, setMaxSubagentDepth } from "../src/nested-tools.js";
+import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager, setMaxSubagentDepth } from "../src/nested-tools.js";
 import { encodeCwd } from "../src/output-file.js";
 
 let cwd: string;
@@ -720,6 +721,18 @@ describe("child-safe nested Agent tools", () => {
 // clamp is silent in the worst direction: a negative depth makes the
 // `depth >= maxSubagentDepth` check true everywhere, disabling nested
 // delegation project-wide with no error.
+describe("formatChildCompletions", () => {
+  it("keeps short answers whole and cuts a long one to what the message has left", () => {
+    const child = (id: string, result: string) => ({ id, description: id, status: "completed", result }) as any;
+    const long = child("long", "x".repeat(MESSAGE_RESULT_CHARS));
+    const text = formatChildCompletions([child("short", "all of it"), long]);
+    expect(text).toContain("Agent short (short):\nall of it");
+    const share = MESSAGE_RESULT_CHARS - "all of it".length;
+    expect(text).toContain(`${"x".repeat(share)}\n...(${share} of ${MESSAGE_RESULT_CHARS} characters shown; get_subagent_result returns the full answer)`);
+    expect(long.result).toHaveLength(MESSAGE_RESULT_CHARS);
+  });
+});
+
 describe("setMaxSubagentDepth clamping", () => {
   let previous: number;
   beforeEach(() => { previous = getMaxSubagentDepth(); });

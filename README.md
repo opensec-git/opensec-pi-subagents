@@ -98,7 +98,9 @@ When a background agent (or workflow) finishes, the main session is notified, as
   the same session restores the result. Explicit reads still acknowledge the result immediately.
 - The parent receives each agent’s full answer in `<result>`, including grouped completions. The notification also
   reports the answer’s byte count, model and thinking level when available. The terminal shows a compact preview.
-  An interrupted run includes the available text and its status. Large answers count toward the parent’s context window.
+  An interrupted run includes the available text and its status. Large answers count toward the parent’s context window,
+  so one message carries at most 50,000 characters of answers. When a batch exceeds that, short answers stay whole and
+  the long ones are cut to an equal share, each with a note that `get_subagent_result` returns the rest.
 - A result that lands while another session is open, or that is still waiting for its parent's boundary or its group
   when you switch away or quit, is recorded in its own session and delivered the same way when you return there (see
   [Switching sessions](#switching-sessions)).

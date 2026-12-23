@@ -15,6 +15,7 @@ import {
   resolveEnabledTypeIn,
   resolveTypeIn,
 } from "./agent-types.js";
+import { cutResult, fairShare, MESSAGE_RESULT_CHARS } from "./completion-outbox.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { isModelOverrideAllowed, isolationParam, resolveAgentInvocationConfig } from "./invocation-config.js";
 import { resolveModelDetailed, unresolvedModelNote, unresolvedReason } from "./model-resolver.js";
@@ -176,7 +177,9 @@ export function formatChildCompletions(records: readonly AgentRecord[]): string 
   const header = records.length === 1
     ? "A background nested agent you started finished:"
     : `${records.length} background nested agents you started finished:`;
-  const blocks = records.map(r => `Agent ${r.id} (${r.description}):\n${formatRecord(r, "fetched")}`);
+  const limit = fairShare(records.map(r => r.result?.length ?? 0), MESSAGE_RESULT_CHARS);
+  const blocks = records.map(r =>
+    `Agent ${r.id} (${r.description}):\n${formatRecord({ ...r, result: r.result && cutResult(r.result, limit) }, "fetched")}`);
   return [header, ...blocks].join("\n\n");
 }
 

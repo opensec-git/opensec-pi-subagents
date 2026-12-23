@@ -72,6 +72,23 @@ export function sessionFileProblem(path: string): string | undefined {
   return undefined;
 }
 
+/** The last entry a session file holds, past a line the crash cut short; undefined when there is none to read. */
+export function lastEntryId(path: string): string | undefined {
+  let lines: string[];
+  try {
+    lines = readFileSync(path, "utf-8").trimEnd().split("\n");
+  } catch {
+    return undefined;
+  }
+  for (let i = lines.length - 1; i > 0; i--) { // line 0 is the header
+    try {
+      const { id } = JSON.parse(lines[i]) as { id?: unknown };
+      return typeof id === "string" ? id : undefined;
+    } catch { /* cut short */ }
+  }
+  return undefined;
+}
+
 /** What an agent's saved session says about how its last run ended. */
 export interface SavedResult {
   /** Text of the last assistant message with text since the latest user prompt; "" when none does. */

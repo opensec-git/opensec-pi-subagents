@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CompletionOutbox, NOTIFICATION_HOLD_MS, type OutboxItem } from "../src/completion-outbox.js";
+import { CompletionOutbox, fairShare, NOTIFICATION_HOLD_MS, type OutboxItem } from "../src/completion-outbox.js";
 import type { NotificationDetails } from "../src/types.js";
 
 function details(id: string, others?: NotificationDetails[]): NotificationDetails {
@@ -11,6 +11,17 @@ function details(id: string, others?: NotificationDetails[]): NotificationDetail
 
 const message = (id: string) => ({ content: `<done ${id}>`, details: details(id) });
 const item = (id: string): OutboxItem => ({ ids: [id], build: () => message(id) });
+
+describe("fairShare", () => {
+  it.each([
+    ["everything fits", [10, 20, 70], 100, Number.POSITIVE_INFINITY],
+    ["short ones leave their rest to the long ones", [10, 500, 90, 400], 300, 100],
+    ["all are too long", [500, 500, 500], 300, 100],
+    ["nothing to share", [], 100, Number.POSITIVE_INFINITY],
+  ])("%s", (_name, lengths, budget, limit) => {
+    expect(fairShare(lengths, budget)).toBe(limit);
+  });
+});
 
 describe("CompletionOutbox", () => {
   let running: boolean;
