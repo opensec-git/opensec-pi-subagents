@@ -189,6 +189,55 @@ describe("replay", () => {
     expect(second.calls.map(c => c.prompt)).toEqual(["second"]);
   });
 
+  it("re-runs only the failed agent of a fan-out, and what came after it", async () => {
+    const body = [
+      "const found = await parallel(['a', 'b', 'c'].map(n => () => agent('scan ' + n)));",
+      "return [found, await agent('summarize')];",
+    ].join("\n");
+    const first = recorder();
+    await run(body, { host: stubHost(r => (r.prompt === "scan a" ? { ok: false, error: "boom" } : { ok: true, text: `old ${r.prompt}` })).host, journal: first });
+
+    const second = stubHost(r => ({ ok: true, text: `new ${r.prompt}` }));
+    const again = recorder();
+    const result = await run(body, { host: second.host, journal: { entries: first.entries, append: again.append } });
+
+    expect(second.calls.map(c => c.prompt)).toEqual(["scan a", "summarize"]);
+    expect(result.value).toEqual([["new scan a", "old scan b", "old scan c"], "new summarize"]);
+    expect(result.replayedCount).toBe(2);
+    expect(again.entries.every(e => e.ok)).toBe(true);
+  });
+
+  it("reuses pipeline stages that arrived in another order", async () => {
+    const body = "return await pipeline(['a', 'b', 'c'], n => agent('scan ' + n), (r, n) => agent('check ' + n));";
+    const first = recorder();
+    const slow: Record<string, number> = { "scan a": 60, "scan b": 30, "scan c": 0 };
+    const host = {
+      async spawnAgent(request: WorkflowSpawnRequest) {
+        await new Promise(resolve => setTimeout(resolve, slow[request.prompt] ?? 0));
+        return request.prompt === "check b" ? { ok: false, error: "boom" } : { ok: true, text: request.prompt };
+      },
+      abortAgent() {},
+    };
+    await run(body, { host, journal: first });
+    expect(first.entries.find(e => e.index === 3)?.text).toBe("check c");
+
+    const second = stubHost();
+    const result = await run(body, { host: second.host, journal: { entries: first.entries } });
+    expect(second.calls.map(c => c.prompt)).toEqual(["check b"]);
+    expect(result.value).toEqual(["check a", "live:check b", "check c"]);
+  });
+
+  it("runs a call live that follows one inserted before it, though it is recorded", async () => {
+    const first = recorder();
+    await run(twoAgents, { host: stubHost().host, journal: first });
+
+    const second = stubHost(() => ({ ok: true, text: "fresh" }));
+    const edited = 'const a = await agent("first");\nawait agent("inserted");\nreturn [a, await agent("second")];';
+    const result = await run(edited, { host: second.host, journal: { entries: first.entries } });
+    expect(second.calls.map(c => c.prompt)).toEqual(["inserted", "second"]);
+    expect(result.value).toEqual(["live:first", "fresh"]);
+  });
+
   it("re-records replayed calls, so a resume can itself be resumed", async () => {
     const first = recorder();
     await run(twoAgents, { host: stubHost().host, journal: first });

@@ -492,8 +492,8 @@ Registered only while `workflowsEnabled` is on. The model gets the script API an
 | `script` | string | no | Inline source (at most 512 KiB). Must begin with `export const meta = { name, description }`. |
 | `scriptPath` | string | no | A script file, absolute or relative to the project. Wins over `script` and `name`. |
 | `name` | string | no | A saved workflow, `<name>.js` in `.pi/workflows/`, `.agents/workflows/` or `<agent dir>/workflows/`. Lowest precedence. |
-| `args` | any | no | Passed to the script as the `args` global, verbatim. Must be JSON-shaped. |
-| `resumeFromRunId` | string | no | Replay an earlier run of this session (`wf_…`): its unchanged leading `agent()` calls return their recorded results. |
+| `args` | any | no | The script's `args` global: any JSON value. An object or array sent as JSON text is parsed. |
+| `resumeFromRunId` | string | no | Replay an earlier run of this session (`wf_…`): unchanged `agent()` calls that succeeded return their recorded results. |
 | `title` / `description` | string | no | Accepted and ignored; a workflow is named by its `meta` block. |
 
 At least one of `script`, `scriptPath` or `name` is required.

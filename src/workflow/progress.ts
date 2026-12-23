@@ -53,6 +53,8 @@ export interface WorkflowLogEntry {
    * the next one, so a run carries at most one.
    */
   dropped?: number;
+  /** Set on the line that says why a `parallel()` or `pipeline()` slot is null. */
+  failure?: true;
 }
 
 export interface WorkflowAgentEntry {

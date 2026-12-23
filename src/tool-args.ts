@@ -105,6 +105,19 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
   }
 }
 
+/**
+ * A value of any JSON type that arrived as text: the object or array it spells,
+ * else the value as it came. Models often send such a field as a JSON string.
+ */
+export function parseJsonText(value: unknown): unknown {
+  if (typeof value !== "string" || !/^\s*[{[]/.test(value)) return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
 function knownKeys(shape: ToolArgShape): Set<string> {
   return new Set([...shape.strings, ...(shape.booleans ?? []), ...(shape.numbers ?? [])]);
 }

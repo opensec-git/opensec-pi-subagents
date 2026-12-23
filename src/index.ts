@@ -50,7 +50,7 @@ import { readSavedResult, sessionFileProblem } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
-import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, RESULT_ARG_SHAPE, STEER_ARG_SHAPE, STOP_ARG_SHAPE, WORKFLOW_STOP_ARG_SHAPE } from "./tool-args.js";
+import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, parseJsonText, RESULT_ARG_SHAPE, STEER_ARG_SHAPE, STOP_ARG_SHAPE, WORKFLOW_STOP_ARG_SHAPE } from "./tool-args.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentResumeState, type JoinMode, type NotificationDetails, type SubagentType, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
@@ -4114,14 +4114,14 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       ),
       args: Type.Optional(
         Type.Any({
-          description: "Exposed to the script as the global `args`, verbatim. Must be JSON-shaped.",
+          description: "The script's global `args`: any JSON value.",
         }),
       ),
       resumeFromRunId: Type.Optional(
         Type.String({
           pattern: "^wf_[a-z0-9-]{6,}$",
           description:
-            "Earlier run ID in this session. Reuse unchanged successful calls up to the first changed or failed call, then rerun from there.",
+            "Earlier run ID in this session. Unchanged calls that succeeded are reused; changed or failed ones, and calls started after those finish, run again.",
         }),
       ),
       // Accepted and ignored, as in Claude Code. Models reach for them because
@@ -4226,7 +4226,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         id: runId,
         script: resolved.script,
         scriptPath: resolved.scriptPath ?? savedPath,
-        args: params.args,
+        args: parseJsonText(params.args),
         meta,
         toolCallId,
         ownerSessionId: ctx.sessionManager.getSessionId(),

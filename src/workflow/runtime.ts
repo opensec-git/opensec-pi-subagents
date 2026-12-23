@@ -366,15 +366,8 @@ function boundaryError(what: string, path: string): WorkflowRuntimeError {
 function walk(value: unknown, path: string, seen: Set<object>): void {
   if (value === null) return;
   const kind = typeof value;
-  if (kind === "string" || kind === "boolean") return;
-  if (kind === "number") {
-    if (!Number.isFinite(value)) throw boundaryError("a non-finite number", path);
-    return;
-  }
-  if (kind === "undefined") {
-    if (path === "args") return;
-    throw boundaryError("undefined", path);
-  }
+  // JSON's own rules cover these: undefined is left out, NaN becomes null.
+  if (kind === "string" || kind === "boolean" || kind === "number" || kind === "undefined") return;
   if (kind === "bigint") throw boundaryError("a BigInt", path);
   if (kind === "symbol") throw boundaryError("a symbol", path);
   if (kind === "function") throw boundaryError("a function", path);
@@ -390,7 +383,6 @@ function walk(value: unknown, path: string, seen: Set<object>): void {
 
   if (Array.isArray(object)) {
     for (let i = 0; i < object.length; i++) {
-      if (!Object.hasOwn(object, i)) throw boundaryError("a sparse array", `${path}[${i}]`);
       walk(object[i], `${path}[${i}]`, seen);
     }
     seen.delete(object);
@@ -490,7 +482,7 @@ interface AgentCallPayload {
 }
 
 type WorkerMessage =
-  | { type: "call"; callId: number; method: string; payload: AgentCallPayload }
+  | { type: "call"; callId: number; method: string; payload: AgentCallPayload; afterLive: boolean }
   | { type: "progress"; entries: WorkflowEntry[] }
   | { type: "complete"; resultJson?: string }
   | { type: "error"; message: string; stack?: string };
@@ -702,7 +694,19 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
   // stranding the first `resume` call partway through a run that has already
   // spent its cheap half.
   const journalResumes = journalEntries.some(entry => entry.resumed && entry.ref === undefined);
-  let prefixIntact = journalEntries.length > 0 && !journalResumes;
+  const canReplay = journalEntries.length > 0 && !journalResumes;
+  const recordedAt = new Map<number, WorkflowJournalEntry>();
+  const recordedByKey = new Map<string, WorkflowJournalEntry[]>();
+  if (canReplay) {
+    for (const entry of journalEntries) {
+      recordedAt.set(entry.index, entry);
+      if (!entry.ok) continue;
+      const same = recordedByKey.get(entry.key);
+      if (same === undefined) recordedByKey.set(entry.key, [entry]);
+      else same.push(entry);
+    }
+  }
+  const usedEntries = new Set<WorkflowJournalEntry>();
   let replayedCount = 0;
 
   /* --- live control ---------------------------------------------------- */
@@ -722,6 +726,8 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
     wake?: () => void;
   }
   const liveAgents = new Map<number, LiveAgent>();
+  /** Unanswered calls whose agent runs in this run instead of being replayed. */
+  const liveCalls = new Set<number>();
 
   /**
    * Output tokens this run has spent, mirrored to the script as
@@ -781,14 +787,20 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
     },
   });
 
-  /** The journal entry to reuse at `index`, or undefined to run it live. */
-  function replayAt(index: number, key: string): WorkflowJournalEntry | undefined {
-    if (!prefixIntact) return undefined;
-    const entry = journalEntries[index];
-    if (entry === undefined || entry.index !== index || entry.key !== key || !entry.ok) {
-      prefixIntact = false;
-      return undefined;
-    }
+  /**
+   * The journal entry to reuse for this call, or undefined to run it live. A
+   * call made after the script had a live agent's answer (`afterLive`) runs
+   * live: it may build on that agent's work. Any earlier call cannot. The entry at the same position first, so a call that failed is the one retried;
+   * else an unused one for the same call, since concurrent calls can arrive in
+   * another order.
+   */
+  function takeRecorded(index: number, key: string, afterLive: boolean): WorkflowJournalEntry | undefined {
+    if (!canReplay || afterLive) return undefined;
+    const here = recordedAt.get(index);
+    const entry = here?.key === key && !usedEntries.has(here)
+      ? (here.ok ? here : undefined)
+      : recordedByKey.get(key)?.find(candidate => !usedEntries.has(candidate));
+    if (entry !== undefined) usedEntries.add(entry);
     return entry;
   }
 
@@ -820,7 +832,8 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       if (settled) return;
       // `spent` rides on every response, so the worker's `budget.spent()` is a
       // mirror of this number rather than a second tally of its own.
-      worker.postMessage({ type: "response", callId, ok, value, error, fatal, spent: spentOutputTokens });
+      const live = liveCalls.delete(callId);
+      worker.postMessage({ type: "response", callId, ok, value, error, fatal, live, spent: spentOutputTokens });
     };
 
     const finish = (result: Omit<WorkflowRunResult, "meta" | "progress" | "agentCount" | "replayedCount">) => {
@@ -857,7 +870,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    async function handleAgent(callId: number, payload: AgentCallPayload): Promise<void> {
+    async function handleAgent(callId: number, payload: AgentCallPayload, afterLive: boolean): Promise<void> {
       // Bound now: the optional methods are checked once, up front, so a
       // capability the host lacks fails before an agent is spawned rather than
       // after — a gate that never ran must not be mistaken for a gate that
@@ -959,24 +972,21 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // running, so it must not hold a concurrency slot that a live agent
       // could use. Compute `journalKey` at most once (and skip completely when
       // neither replay nor journal recording is active).
-      const needKey = prefixIntact || recordJournal !== undefined;
+      const needKey = (canReplay && !afterLive) || recordJournal !== undefined;
       const key = needKey
         ? journalKey({
             ...payload,
             schema: serializedSchema,
           })
         : "";
-      let replayed = prefixIntact ? replayAt(index, key) : undefined;
+      let replayed = takeRecorded(index, key, afterLive);
       // A replayed answer still has to satisfy the schema. The key covers a
       // schema that *changed*, but not a journal that was hand-edited, and not
       // the empty text a torn entry leaves behind — either would hand the
       // script a null from an entry the journal claims succeeded.
       if (replayed !== undefined && compiledSchema !== undefined) {
         const recheck = applySchema({ ok: true, text: replayed.text ?? "" }, compiledSchema);
-        if (!recheck.ok) {
-          prefixIntact = false;
-          replayed = undefined;
-        }
+        if (!recheck.ok) replayed = undefined;
       }
       if (replayed !== undefined) {
         replayedCount++;
@@ -1040,6 +1050,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // window in which skip and retry mean anything.
       const live: LiveAgent = { agentId, started: false };
       liveAgents.set(index, live);
+      liveCalls.add(callId);
       // Read through a call, not off the field: `intent` is set from outside
       // this function while it is suspended at an await, so control-flow
       // narrowing across the awaits would be reasoning about a value that has
@@ -1316,7 +1327,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
             respond(message.callId, false, undefined, `Unknown workflow host method "${message.method}".`, true);
             break;
           }
-          void handleAgent(message.callId, message.payload as AgentCallPayload);
+          void handleAgent(message.callId, message.payload as AgentCallPayload, message.afterLive);
           break;
         case "complete": {
           // The script is done, so every launch it made should have been

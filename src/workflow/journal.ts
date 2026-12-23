@@ -6,20 +6,21 @@
  * The documented iteration loop is "edit the persisted script and re-run it".
  * Without a journal that re-pays every agent from scratch, which for a 40-agent
  * audit is the entire cost of the run — to change one line of the last stage.
- * With one, the unchanged prefix comes back from disk and only the edit runs.
+ * With one, the unchanged calls come back from disk and only the edit runs.
  *
- * ## Why a *prefix*, and not a lookup table
+ * ## Which calls are reused
  *
- * Each entry is keyed by both its position in the run and a hash of everything
- * that decides what that agent does. A replay walks positions in order and
- * stops reusing at the first entry that does not match — every call from there
- * on runs live. Reusing later matches out of order would be reusing a result
- * produced under different upstream conditions: the same prompt at position 12
- * of a *different* run is not the same work, because what fed it changed.
+ * Each entry is keyed by a hash of everything that decides what that agent
+ * does. A call whose key has a recorded success gets that answer, until the
+ * first call that had to run live settles: every call started after that runs
+ * live too. It may build on what the live call returned or changed, so an old
+ * answer to the same prompt is not the same work. A call started before then
+ * cannot depend on it, which is what keeps the finished siblings of one failed
+ * agent in a fan-out.
  *
  * A failed agent is journaled as a failure and never replayed as one. Resuming
- * a run that died at agent 5 exists to retry agent 5, so the prefix ends there
- * and 5 onwards run live — the alternative would make a failure permanent.
+ * a run that died at agent 5 exists to retry agent 5 — the alternative would
+ * make a failure permanent.
  *
  * ## Runs that use `agent({ resume })`
  *
@@ -37,10 +38,8 @@
  * ## Ordering under concurrency
  *
  * Positions are assigned as calls arrive, and with `pipeline` that order
- * depends on which agent finished first. A replay usually reproduces it, since
- * cached calls answer in journal order, but it is not guaranteed. That is why
- * the key is checked as well as the position: a run that interleaves
- * differently loses cache hits, it never returns another agent's answer.
+ * depends on which agent finished first. So the key decides, and the position
+ * only picks between entries with the same key.
  *
  * The file is JSON Lines, appended as each agent settles, so a run that is
  * killed mid-flight still leaves everything it had finished.
@@ -54,9 +53,9 @@ import { appendFile as appendFileAsync } from "node:fs/promises";
 export interface WorkflowJournalEntry {
   /** Position in the run — the same counter that names `wf-agent-N`. */
   index: number;
-  /** Hash of the call's payload; a mismatch ends the replayable prefix. */
+  /** Hash of the call's payload: what a later call must match to reuse the entry. */
   key: string;
-  /** Whether the agent succeeded. A failure ends the prefix on replay. */
+  /** Whether the agent succeeded. A failure is run again on replay. */
   ok: boolean;
   /** The agent's answer, when it had one. */
   text?: string;
@@ -143,7 +142,7 @@ export function readJournal(path: string): WorkflowJournalEntry[] {
       entries.push(parsed);
     } catch {
       // A half-written final line, or someone editing the file. Skipping it
-      // keeps what came before, and a shorter prefix is still a useful one.
+      // keeps every other entry.
     }
   }
   entries.sort((a, b) => a.index - b.index);
