@@ -1,6 +1,9 @@
 // Persistence for pi-subagents operational settings.
-// - Global:  ~/.pi/agent/subagents.json (via getAgentDir()) — manual defaults, never written here
-// - Project: <cwd>/.pi/subagents.json — written by /agents → Settings; overrides global on load
+// - Global:  ~/.pi/agent/subagents.json (via getAgentDir()) — machine-wide defaults
+// - Project: <cwd>/.pi/subagents.json — overrides global on load, in a trusted project
+// /agents → Settings writes the project file when one is in use, else the global
+// file, so a change is still there at the next start. Only the changed keys are
+// merged in: every Pi session shares the global file.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -578,19 +581,45 @@ export function loadSettings(cwd: string = process.cwd(), project = true): Subag
   return { ...readSettingsFile(globalPath()), ...(project ? readSettingsFile(projectPath(cwd)) : {}) };
 }
 
+/** Which settings file a save wrote. */
+export type SettingsScope = "global" | "project";
+
 /**
- * Write project-local settings. Global is never touched from code.
- * Returns `true` on success, `false` if the write (or mkdir) failed so the
+ * The keys whose value differs between two snapshots. A key that became unset
+ * is present with `undefined`, which `saveSettings` reads as "remove".
+ */
+function changedSettings(previous: SubagentsSettings, next: SubagentsSettings): SubagentsSettings {
+  const before = previous as Record<string, unknown>;
+  const after = next as Record<string, unknown>;
+  const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+  return Object.fromEntries(changed.map((key) => [key, after[key]]));
+}
+
+/**
+ * Merge changed settings into the project file when one is in use (it exists and
+ * `project` says it is read, see `loadSettings`), else into the global file.
+ * Keys not given stay as they are. A file that is not a JSON object is left
+ * untouched. Returns the file written, or undefined if the write failed so the
  * caller can surface a warning — persistence isn't fatal but isn't silent.
  */
-export function saveSettings(s: SubagentsSettings, cwd: string = process.cwd()): boolean {
-  const path = projectPath(cwd);
+export function saveSettings(
+  changes: SubagentsSettings,
+  cwd: string = process.cwd(),
+  project = true,
+): SettingsScope | undefined {
+  const scope: SettingsScope = project && existsSync(projectPath(cwd)) ? "project" : "global";
+  const path = scope === "project" ? projectPath(cwd) : globalPath();
   try {
+    const stored: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf-8")) : {};
+    if (typeof stored !== "object" || stored === null || Array.isArray(stored)) return undefined;
+    if (Object.keys(changes).length === 0) return scope;
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(s, null, 2), "utf-8");
-    return true;
+    // JSON.stringify drops a key set to undefined: that is how one is removed.
+    writeFileSync(path, JSON.stringify({ ...stored, ...changes }, null, 2), "utf-8");
+    return scope;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -635,10 +664,10 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
  */
 export function persistToastFor(
   successMsg: string,
-  persisted: boolean,
+  scope: SettingsScope | undefined,
 ): { message: string; level: "info" | "warning" } {
-  return persisted
-    ? { message: successMsg, level: "info" }
+  return scope
+    ? { message: `${successMsg} (saved to ${scope} settings)`, level: "info" }
     : { message: `${successMsg} (session only; failed to persist)`, level: "warning" };
 }
 
@@ -660,18 +689,22 @@ export function applyAndEmitLoaded(
 }
 
 /**
- * Persist a settings snapshot, emit the `subagents:settings_changed` event
- * (regardless of persist outcome so listeners see the in-memory change), and
- * return the toast the UI should display. Event payload carries the `persisted`
- * flag so listeners can react to write failures.
+ * Persist what changed since the `previous` snapshot, emit the
+ * `subagents:settings_changed` event (regardless of persist outcome so listeners
+ * see the in-memory change), and return the toast the UI should display. Event
+ * payload carries the full snapshot and the `persisted` flag so listeners can
+ * react to write failures.
  */
 export function saveAndEmitChanged(
   snapshot: SubagentsSettings,
+  previous: SubagentsSettings,
   successMsg: string,
   emit: SettingsEmit,
   cwd: string = process.cwd(),
-): { message: string; level: "info" | "warning" } {
-  const persisted = saveSettings(snapshot, cwd);
+  project = true,
+): { message: string; level: "info" | "warning"; persisted: boolean } {
+  const scope = saveSettings(changedSettings(previous, snapshot), cwd, project);
+  const persisted = scope !== undefined;
   emit("subagents:settings_changed", { settings: snapshot, persisted });
-  return persistToastFor(successMsg, persisted);
+  return { ...persistToastFor(successMsg, scope), persisted };
 }

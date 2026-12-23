@@ -6,20 +6,27 @@
  * The documented iteration loop is "edit the persisted script and re-run it".
  * Without a journal that re-pays every agent from scratch, which for a 40-agent
  * audit is the entire cost of the run — to change one line of the last stage.
- * With one, the unchanged prefix comes back from disk and only the edit runs.
+ * With one, the unchanged calls come back from disk and only the edit runs.
  *
- * ## Why a *prefix*, and not a lookup table
+ * ## Which calls are reused
  *
- * Each entry is keyed by both its position in the run and a hash of everything
- * that decides what that agent does. A replay walks positions in order and
- * stops reusing at the first entry that does not match — every call from there
- * on runs live. Reusing later matches out of order would be reusing a result
- * produced under different upstream conditions: the same prompt at position 12
- * of a *different* run is not the same work, because what fed it changed.
+ * A resume first plays the recorded answers back in the order they came, and
+ * runs agents only after that. A script that did not change then makes the same
+ * calls at the same points. So a call gets a recorded answer when its key
+ * matches and the script has the same answers it had when the call was
+ * recorded, failed agents aside: the same work came before it. A key alone
+ * would not do. The same check before and after a fix is two different answers.
+ *
+ * The playback ends at the first answer whose call the script no longer makes.
+ * What was recorded after it may build on it. Calls made by then keep their
+ * answers and every later one runs.
  *
  * A failed agent is journaled as a failure and never replayed as one. Resuming
- * a run that died at agent 5 exists to retry agent 5, so the prefix ends there
- * and 5 onwards run live — the alternative would make a failure permanent.
+ * a run that died at agent 5 exists to retry agent 5 — the alternative would
+ * make a failure permanent. When its call is made again the playback goes on
+ * without it, so the rest of its fan-out or pipeline is still reused. What the
+ * script calls meanwhile does not wait for that agent, so it does not build on
+ * it either.
  *
  * ## Runs that use `agent({ resume })`
  *
@@ -29,21 +36,15 @@
  * parent session records its resume state, so the host reopens it from there —
  * in the same process or after a restart.
  *
- * An entry without a `ref` (written before it existed, or by an agent with no
- * saved session) cannot be continued. A journal whose `resume` calls lack one
- * declines the whole cache, as before: rather than replay a prefix that strands
- * the first `resume` call, the run pays in full.
+ * An entry without a `ref` cannot be continued. A journal whose `resume` calls
+ * lack one replays nothing: rather than strand the first `resume` call, the run
+ * pays in full.
  *
- * ## Ordering under concurrency
+ * ## The file
  *
- * Positions are assigned as calls arrive, and with `pipeline` that order
- * depends on which agent finished first. A replay usually reproduces it, since
- * cached calls answer in journal order, but it is not guaranteed. That is why
- * the key is checked as well as the position: a run that interleaves
- * differently loses cache hits, it never returns another agent's answer.
- *
- * The file is JSON Lines, appended as each agent settles, so a run that is
- * killed mid-flight still leaves everything it had finished.
+ * JSON Lines, appended as each agent settles and before the script hears of it,
+ * so the lines are in answer order and a run that is killed mid-flight still
+ * leaves everything it had finished.
  */
 
 import { createHash } from "node:crypto";
@@ -54,9 +55,11 @@ import { appendFile as appendFileAsync } from "node:fs/promises";
 export interface WorkflowJournalEntry {
   /** Position in the run — the same counter that names `wf-agent-N`. */
   index: number;
-  /** Hash of the call's payload; a mismatch ends the replayable prefix. */
+  /** Hash of the call's payload: what a later call must match to reuse the entry. */
   key: string;
-  /** Whether the agent succeeded. A failure ends the prefix on replay. */
+  /** How many agents had answered when the script made the call. */
+  after: number;
+  /** Whether the agent succeeded. A failure is run again on replay. */
   ok: boolean;
   /** The agent's answer, when it had one. */
   text?: string;
@@ -120,7 +123,7 @@ export function journalKey(input: JournalKeyInput): string {
 }
 
 /**
- * Read a journal file into position order.
+ * Read a journal file, in the order the answers came.
  *
  * Never throws: a missing, truncated or hand-mangled journal means "nothing to
  * replay", which costs tokens. Refusing to run would cost the whole run.
@@ -143,10 +146,9 @@ export function readJournal(path: string): WorkflowJournalEntry[] {
       entries.push(parsed);
     } catch {
       // A half-written final line, or someone editing the file. Skipping it
-      // keeps what came before, and a shorter prefix is still a useful one.
+      // keeps every other entry.
     }
   }
-  entries.sort((a, b) => a.index - b.index);
   return entries;
 }
 
@@ -209,9 +211,72 @@ function isEntry(value: unknown): value is WorkflowJournalEntry {
     Number.isInteger(entry.index) &&
     (entry.index as number) >= 0 &&
     typeof entry.key === "string" &&
+    Number.isInteger(entry.after) &&
     typeof entry.ok === "boolean" &&
     (entry.text === undefined || typeof entry.text === "string") &&
     (entry.resumed === undefined || entry.resumed === true) &&
     (entry.ref === undefined || typeof entry.ref === "string")
   );
+}
+
+/** An entry of the journal being played back. */
+interface RecordedCall {
+  entry: WorkflowJournalEntry;
+  /** Whether the script has made the call again. */
+  made?: boolean;
+  /** Hands the recorded answer to that call. Unset when the agent has to run again. */
+  give?: (entry: WorkflowJournalEntry) => void;
+}
+
+/** Plays a journal back to a resumed script. See the header for the rule. */
+export class JournalReplay {
+  /** The record, in the order the agents answered. */
+  private readonly answers: readonly RecordedCall[];
+  /** The same in call order, which tells identical calls apart. */
+  private readonly calls: readonly RecordedCall[];
+  /** Calls that need an agent, waiting for the playback to end. */
+  private readonly toRun: Array<(entry: undefined) => void> = [];
+  /** How many of the answers have had their turn. */
+  private played = 0;
+  /** Whether the playback has ended: from then on every call runs. */
+  over: boolean;
+
+  constructor(entries: readonly WorkflowJournalEntry[]) {
+    // A replayed agent without a `ref` leaves nothing for a later `resume`.
+    const stranded = entries.some(entry => entry.resumed && entry.ref === undefined);
+    this.answers = stranded ? [] : entries.map(entry => ({ entry }));
+    this.calls = [...this.answers].sort((a, b) => a.entry.index - b.entry.index);
+    this.over = this.answers.length === 0;
+  }
+
+  /**
+   * The recorded answer for a call the script just made, once its turn comes.
+   * A call without one gets undefined when the playback is over.
+   */
+  take(key: string, usable: (entry: WorkflowJournalEntry) => boolean): Promise<WorkflowJournalEntry | undefined> {
+    const call = this.calls.find(({ entry, made }) => !made && entry.after === this.played && entry.key === key);
+    if (call !== undefined) call.made = true;
+    return new Promise(resolve => {
+      if (call?.entry.ok && usable(call.entry)) call.give = resolve;
+      else this.toRun.push(resolve);
+    });
+  }
+
+  /**
+   * Play the next answer, or end. Called once the script has made every call it
+   * makes on hearing the last one, so a call still missing is not coming.
+   */
+  next(): void {
+    while (this.answers[this.played]?.made) {
+      const { entry, give } = this.answers[this.played++];
+      if (give !== undefined) {
+        give(entry);
+        return;
+      }
+      // An agent that has to run again answers later: its turn passes.
+    }
+    this.over = true;
+    for (const { give, entry } of this.answers.slice(this.played)) give?.(entry);
+    for (const run of this.toRun) run(undefined);
+  }
 }

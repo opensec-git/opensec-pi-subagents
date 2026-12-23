@@ -253,11 +253,16 @@ export function newAgentFileName(input: string): { fileName: string } | { error:
   return { fileName: `${name}.md` };
 }
 
-/** Render a built-in tool list as a `tools:` frontmatter value. */
-function formatToolsField(tools: string[] | undefined): string {
-  if (tools === undefined) return "all";
-  if (tools.length === 0) return "none";
-  return tools.join(", ");
+/**
+ * Render an agent's tools as a `tools:` frontmatter value, `ext:` and `mcp__` entries
+ * included: written without them the copy would have a different tool set.
+ */
+function formatToolsField(cfg: Pick<AgentConfig, "builtinToolNames" | "extSelectors" | "mcpToolPatterns">): string | undefined {
+  const selectors = [...(cfg.extSelectors ?? []), ...(cfg.mcpToolPatterns ?? [])];
+  const tools = cfg.builtinToolNames;
+  if (selectors.length === 0) return tools?.length === 0 ? "none" : tools?.join(", ");
+  // Quoted: a YAML value may not start with `*`.
+  return JSON.stringify([...(tools ?? ["*"]), ...selectors].join(", "));
 }
 
 /** Serialize an AgentConfig to a full .md file (frontmatter + system prompt) for eject. */
@@ -266,10 +271,11 @@ export function serializeAgentFile(cfg: AgentConfig): string {
   fmFields.push(`description: ${JSON.stringify(cfg.description)}`);
   if (cfg.displayName) fmFields.push(`display_name: ${cfg.displayName}`);
   if (cfg.color) fmFields.push(`color: ${JSON.stringify(cfg.color)}`);
-  // Absent means "all built-ins"; an EMPTY list means explicitly zero. Writing
-  // `all` for both would hand a deliberately tool-less agent the whole toolbox
-  // the first time it is ejected.
-  fmFields.push(`tools: ${formatToolsField(cfg.builtinToolNames)}`);
+  // Absent means no `tools:` line, so all built-ins; an EMPTY list means
+  // explicitly zero. Both have to come back as they were: a list overrides the
+  // user's default tools, and `all` for zero would hand out the whole toolbox.
+  const tools = formatToolsField(cfg);
+  if (tools !== undefined) fmFields.push(`tools: ${tools}`);
   if (cfg.model) fmFields.push(`model: ${cfg.model}`);
   if (cfg.thinking) fmFields.push(`thinking: ${cfg.thinking}`);
   if (cfg.maxTurns) fmFields.push(`max_turns: ${cfg.maxTurns}`);

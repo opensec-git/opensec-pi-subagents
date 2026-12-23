@@ -50,6 +50,12 @@ describe("settings persistence", () => {
     writeFileSync(projectFile(), JSON.stringify(obj));
   }
 
+  /** Save with the project file in use, as in a project that has one. */
+  function save(changes: Parameters<typeof saveSettings>[0]) {
+    if (!existsSync(projectFile())) writeProject({});
+    saveSettings(changes, projectDir);
+  }
+
   it("ignores the project file when the project is not trusted", () => {
     writeGlobal({ maxConcurrent: 16 });
     writeProject({ maxConcurrent: 2, worktreeIsolation: false });
@@ -98,26 +104,26 @@ describe("settings persistence", () => {
       schedulingEnabled: false,
       toolDescriptionMode: "compact" as const,
     };
-    saveSettings(settings, projectDir);
+    save(settings);
     expect(loadSettings(projectDir)).toEqual(settings);
   });
 
   it("round-trips schedulingEnabled (true and false), and absence stays absent", () => {
-    saveSettings({ schedulingEnabled: false }, projectDir);
+    save({ schedulingEnabled: false });
     expect(loadSettings(projectDir)).toEqual({ schedulingEnabled: false });
 
-    saveSettings({ schedulingEnabled: true }, projectDir);
+    save({ schedulingEnabled: true });
     expect(loadSettings(projectDir)).toEqual({ schedulingEnabled: true });
 
     // Absence — caller's "use default" signal — must not become a stored false.
-    saveSettings({}, projectDir);
+    save({ schedulingEnabled: undefined });
     expect(loadSettings(projectDir)).toEqual({});
   });
 
   it("round-trips fleetView (true and false); keeps boolean, drops non-boolean", () => {
-    saveSettings({ fleetView: false }, projectDir);
+    save({ fleetView: false });
     expect(loadSettings(projectDir)).toEqual({ fleetView: false });
-    saveSettings({ fleetView: true }, projectDir);
+    save({ fleetView: true });
     expect(loadSettings(projectDir)).toEqual({ fleetView: true });
     writeProject({ fleetView: "on" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
@@ -125,7 +131,7 @@ describe("settings persistence", () => {
 
   it("round-trips agentMentions modes; drops an unknown one", () => {
     for (const mode of ["model", "direct", "off"] as const) {
-      saveSettings({ agentMentions: mode }, projectDir);
+      save({ agentMentions: mode });
       expect(loadSettings(projectDir)).toEqual({ agentMentions: mode });
     }
     writeProject({ agentMentions: "on" } as any);
@@ -143,25 +149,25 @@ describe("settings persistence", () => {
   });
 
   it("round-trips rememberAgents (true and false); keeps boolean, drops non-boolean", () => {
-    saveSettings({ rememberAgents: false }, projectDir);
+    save({ rememberAgents: false });
     expect(loadSettings(projectDir)).toEqual({ rememberAgents: false });
-    saveSettings({ rememberAgents: true }, projectDir);
+    save({ rememberAgents: true });
     expect(loadSettings(projectDir)).toEqual({ rememberAgents: true });
     writeProject({ rememberAgents: "on" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
   });
 
   it("round-trips widgetMode; keeps valid values, drops invalid", () => {
-    saveSettings({ widgetMode: "off" }, projectDir);
+    save({ widgetMode: "off" });
     expect(loadSettings(projectDir)).toEqual({ widgetMode: "off" });
-    saveSettings({ widgetMode: "background" }, projectDir);
+    save({ widgetMode: "background" });
     expect(loadSettings(projectDir)).toEqual({ widgetMode: "background" });
     writeProject({ widgetMode: "sideways" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // invalid value dropped
   });
 
   it("round-trips backgroundKey; normalizes case and drops blank or non-string values", () => {
-    saveSettings({ backgroundKey: "alt+b" }, projectDir);
+    save({ backgroundKey: "alt+b" });
     expect(loadSettings(projectDir)).toEqual({ backgroundKey: "alt+b" });
     writeProject({ backgroundKey: " Ctrl+Shift+B " } as any);
     expect(loadSettings(projectDir)).toEqual({ backgroundKey: "ctrl+shift+b" });
@@ -178,9 +184,9 @@ describe("settings persistence", () => {
   });
 
   it("round-trips outputTranscript; drops non-boolean", () => {
-    saveSettings({ outputTranscript: false }, projectDir);
+    save({ outputTranscript: false });
     expect(loadSettings(projectDir)).toEqual({ outputTranscript: false });
-    saveSettings({ outputTranscript: true }, projectDir);
+    save({ outputTranscript: true });
     expect(loadSettings(projectDir)).toEqual({ outputTranscript: true });
     writeProject({ outputTranscript: "no" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
@@ -190,13 +196,13 @@ describe("settings persistence", () => {
     // `false` is the load-bearing case: it's how a user restores the previous
     // foreground default, so it must survive a save/load rather than being
     // read back as absent and re-defaulting to background.
-    saveSettings({ backgroundByDefault: false }, projectDir);
+    save({ backgroundByDefault: false });
     expect(loadSettings(projectDir)).toEqual({ backgroundByDefault: false });
 
-    saveSettings({ backgroundByDefault: true }, projectDir);
+    save({ backgroundByDefault: true });
     expect(loadSettings(projectDir)).toEqual({ backgroundByDefault: true });
 
-    saveSettings({}, projectDir);
+    save({ backgroundByDefault: undefined });
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -208,18 +214,18 @@ describe("settings persistence", () => {
   });
 
   it("round-trips worktreeIsolation; drops non-boolean", () => {
-    saveSettings({ worktreeIsolation: false }, projectDir);
+    save({ worktreeIsolation: false });
     expect(loadSettings(projectDir)).toEqual({ worktreeIsolation: false });
-    saveSettings({ worktreeIsolation: true }, projectDir);
+    save({ worktreeIsolation: true });
     expect(loadSettings(projectDir)).toEqual({ worktreeIsolation: true });
     writeProject({ worktreeIsolation: "off" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
   });
 
   it("round-trips reportUsage and showCost; drops non-boolean", () => {
-    saveSettings({ reportUsage: true, showCost: true }, projectDir);
+    save({ reportUsage: true, showCost: true });
     expect(loadSettings(projectDir)).toEqual({ reportUsage: true, showCost: true });
-    saveSettings({ reportUsage: false, showCost: false }, projectDir);
+    save({ reportUsage: false, showCost: false });
     expect(loadSettings(projectDir)).toEqual({ reportUsage: false, showCost: false });
     // The sanitizer is an allowlist: a key it does not name is dropped, and the
     // setting silently never applies.
@@ -228,18 +234,18 @@ describe("settings persistence", () => {
   });
 
   it("round-trips showModel; drops non-boolean", () => {
-    saveSettings({ showModel: true }, projectDir);
+    save({ showModel: true });
     expect(loadSettings(projectDir)).toEqual({ showModel: true });
-    saveSettings({ showModel: false }, projectDir);
+    save({ showModel: false });
     expect(loadSettings(projectDir)).toEqual({ showModel: false });
     writeProject({ showModel: "on" } as any);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
   it("round-trips workflowsEnabled; drops non-boolean", () => {
-    saveSettings({ workflowsEnabled: true }, projectDir);
+    save({ workflowsEnabled: true });
     expect(loadSettings(projectDir)).toEqual({ workflowsEnabled: true });
-    saveSettings({ workflowsEnabled: false }, projectDir);
+    save({ workflowsEnabled: false });
     expect(loadSettings(projectDir)).toEqual({ workflowsEnabled: false });
     writeProject({ workflowsEnabled: "on" } as any);
     // Dropped, not coerced — a truthy string must not switch the feature on.
@@ -253,24 +259,50 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({});
   });
 
-  it("saveSettings writes only to the project file; global is untouched", () => {
+  it("saves to the project file when one is in use; global is untouched", () => {
     writeGlobal({ maxConcurrent: 16 });
-    saveSettings({ maxConcurrent: 2 }, projectDir);
+    writeProject({ graceTurns: 2 });
 
-    // Project file contains the new value
-    expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ maxConcurrent: 2 });
-    // Global file unchanged
+    expect(saveSettings({ maxConcurrent: 2 }, projectDir)).toBe("project");
+
+    expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ graceTurns: 2, maxConcurrent: 2 });
     expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ maxConcurrent: 16 });
   });
 
-  it("saveSettings creates <cwd>/.pi/ when missing", () => {
+  it("saves to the global file without a project file, and creates no .pi/", () => {
+    expect(saveSettings({ workflowsEnabled: false }, projectDir)).toBe("global");
+
     expect(existsSync(join(projectDir, ".pi"))).toBe(false);
-    saveSettings({ maxConcurrent: 4 }, projectDir);
-    expect(existsSync(projectFile())).toBe(true);
+    // The next start finds it, whether or not the project is trusted.
+    expect(loadSettings(projectDir, false)).toEqual({ workflowsEnabled: false });
+    expect(loadSettings(projectDir, true)).toEqual({ workflowsEnabled: false });
+  });
+
+  it("saves to the global file when the project's file is not read (untrusted)", () => {
+    writeProject({ workflowsEnabled: true });
+
+    expect(saveSettings({ workflowsEnabled: false }, projectDir, false)).toBe("global");
+
+    expect(loadSettings(projectDir, false)).toEqual({ workflowsEnabled: false });
+    expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ workflowsEnabled: true });
+  });
+
+  it("keeps the keys it was not given, unknown ones too, and removes one set to undefined", () => {
+    writeGlobal({ projectTrust: "full", futureField: 1, fallbackSubagent: "Explore" } as any);
+
+    saveSettings({ showCost: true, fallbackSubagent: undefined }, projectDir);
+
+    expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ projectTrust: "full", futureField: 1, showCost: true });
+  });
+
+  it("leaves a malformed file as it is", () => {
+    writeFileSync(globalFile(), "{ not json");
+    expect(saveSettings({ showCost: true }, projectDir)).toBeUndefined();
+    expect(readFileSync(globalFile(), "utf-8")).toBe("{ not json");
   });
 
   it("round-trips defaultMaxTurns: 0 (unlimited marker)", () => {
-    saveSettings({ defaultMaxTurns: 0 }, projectDir);
+    save({ defaultMaxTurns: 0 });
     expect(loadSettings(projectDir)).toEqual({ defaultMaxTurns: 0 });
   });
 
@@ -501,21 +533,12 @@ describe("settings persistence", () => {
   });
 
   describe("save result + corrupt-file warning", () => {
-    it("saveSettings returns true on success", () => {
-      expect(saveSettings({ maxConcurrent: 2 }, projectDir)).toBe(true);
-      expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ maxConcurrent: 2 });
-    });
-
-    it("saveSettings returns false when the target dir cannot be created", () => {
-      // Place a regular file where the parent of the settings file would go —
-      // mkdirSync + writeFileSync both fail with ENOTDIR / EEXIST.
-      const filePosingAsCwd = join(tmpdir(), `pi-settings-notdir-${Date.now()}`);
-      writeFileSync(filePosingAsCwd, "");
-      try {
-        expect(saveSettings({ maxConcurrent: 1 }, filePosingAsCwd)).toBe(false);
-      } finally {
-        rmSync(filePosingAsCwd, { force: true });
-      }
+    it("saveSettings returns undefined when the target dir cannot be created", () => {
+      // A regular file where the agent dir would go: mkdirSync fails.
+      const filePosingAsDir = join(globalDir, "not-a-dir");
+      writeFileSync(filePosingAsDir, "");
+      process.env.PI_CODING_AGENT_DIR = join(filePosingAsDir, "agent");
+      expect(saveSettings({ maxConcurrent: 1 }, projectDir)).toBeUndefined();
     });
 
     it("warns to console.warn when an existing file is malformed", () => {
@@ -778,15 +801,15 @@ describe("settings persistence", () => {
   });
 
   describe("persistToastFor", () => {
-    it("returns info-level toast with the plain message on success", () => {
-      expect(persistToastFor("Max concurrency set to 7", true)).toEqual({
-        message: "Max concurrency set to 7",
+    it("returns info-level toast naming the file's scope on success", () => {
+      expect(persistToastFor("Max concurrency set to 7", "global")).toEqual({
+        message: "Max concurrency set to 7 (saved to global settings)",
         level: "info",
       });
     });
 
     it("returns warning-level toast with session-only suffix on failure", () => {
-      expect(persistToastFor("Max concurrency set to 7", false)).toEqual({
+      expect(persistToastFor("Max concurrency set to 7", undefined)).toEqual({
         message: "Max concurrency set to 7 (session only; failed to persist)",
         level: "warning",
       });
@@ -859,44 +882,38 @@ describe("settings persistence", () => {
   });
 
   describe("saveAndEmitChanged", () => {
-    it("persists, emits with persisted=true, and returns info toast on success", () => {
+    it("persists only what changed, emits the whole snapshot, and returns an info toast", () => {
       const emit = vi.fn();
+      // Another Pi session wrote this one after ours loaded.
+      writeGlobal({ graceTurns: 9 });
+      const before = { maxConcurrent: 10, graceTurns: 2 };
       const snapshot = { maxConcurrent: 5, graceTurns: 2 };
 
-      const toast = saveAndEmitChanged(snapshot, "Max concurrency set to 5", emit, projectDir);
+      const toast = saveAndEmitChanged(snapshot, before, "Max concurrency set to 5", emit, projectDir);
 
       expect(emit).toHaveBeenCalledTimes(1);
-      expect(emit).toHaveBeenCalledWith("subagents:settings_changed", {
-        settings: snapshot,
+      expect(emit).toHaveBeenCalledWith("subagents:settings_changed", { settings: snapshot, persisted: true });
+      expect(toast).toEqual({
+        message: "Max concurrency set to 5 (saved to global settings)",
+        level: "info",
         persisted: true,
       });
-      expect(toast).toEqual({ message: "Max concurrency set to 5", level: "info" });
-      // File actually written
-      expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual(snapshot);
+      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ graceTurns: 9, maxConcurrent: 5 });
     });
 
     it("emits with persisted=false and returns warning toast on save failure", () => {
-      const filePosingAsCwd = join(tmpdir(), `pi-settings-notdir-${Date.now()}`);
-      writeFileSync(filePosingAsCwd, "");
       const emit = vi.fn();
-      try {
-        const toast = saveAndEmitChanged(
-          { maxConcurrent: 5 },
-          "Max concurrency set to 5",
-          emit,
-          filePosingAsCwd,
-        );
-        expect(emit).toHaveBeenCalledWith("subagents:settings_changed", {
-          settings: { maxConcurrent: 5 },
-          persisted: false,
-        });
-        expect(toast).toEqual({
-          message: "Max concurrency set to 5 (session only; failed to persist)",
-          level: "warning",
-        });
-      } finally {
-        rmSync(filePosingAsCwd, { force: true });
-      }
+      writeFileSync(globalFile(), "[]");
+      const toast = saveAndEmitChanged({ maxConcurrent: 5 }, {}, "Max concurrency set to 5", emit, projectDir);
+      expect(emit).toHaveBeenCalledWith("subagents:settings_changed", {
+        settings: { maxConcurrent: 5 },
+        persisted: false,
+      });
+      expect(toast).toEqual({
+        message: "Max concurrency set to 5 (session only; failed to persist)",
+        level: "warning",
+        persisted: false,
+      });
     });
   });
 });

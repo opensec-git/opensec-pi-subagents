@@ -90,7 +90,8 @@ describe("a steer that arrives after the final turn's queue read (real session)"
     const record = manager.getRecord(id)!;
     expect(delivered).toBe(true);
     expect(record.status).toBe("completed");
-    expect(record.result).toBe("banana");
+    // The first answer is kept; the reply to the steer follows it.
+    expect(record.result).toBe("done\n\nbanana");
     expect(record.session?.getSteeringMessages?.() ?? []).toEqual([]);
   }, 30_000);
 });

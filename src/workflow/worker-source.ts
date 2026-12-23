@@ -49,9 +49,9 @@
  * `globalThis.Math` at its own, as a best effort that covers
  * `new globalThis.Date()` and the like where the realm allows it.
  *
- * Determinism is enforced because a workflow's journal is replayed by prefix on
- * resume: a script that reads the clock produces a different prefix on the
- * second run and the replay silently diverges.
+ * Determinism is enforced because a resume replays the workflow's journal by
+ * making the same calls again: a script that reads the clock makes other calls
+ * on the second run, and nothing recorded matches them.
  */
 
 /**
@@ -120,21 +120,37 @@ const pendingCalls = new Map();
  * agents, and an agent's response is the only thing the script waits on.
  */
 let spentOutput = 0;
+/**
+ * Agents the script has an answer from, mirrored like the tokens. Every call
+ * carries it: what the script knew when it made the call.
+ */
+let answered = 0;
+
+/** Whether the script has made any agent() call. */
+let askedAgent = false;
 
 function callHost(method, payload) {
+  if (method === "agent") askedAgent = true;
   // Drain first, so the phase() that named this agent reaches the host ahead of
   // the agent entry rather than a tick behind it.
   flushProgress();
   return new Promise(function (resolve, reject) {
     const callId = nextCallId++;
     pendingCalls.set(callId, { resolve: resolve, reject: reject });
-    port.postMessage({ type: "call", callId: callId, method: method, payload: payload });
+    port.postMessage({ type: "call", callId: callId, method: method, payload: payload, after: answered });
   });
 }
 
 port.on("message", function (message) {
+  if (message && message.type === "ping") {
+    // The script reacts to a message in the microtasks that follow it, so its
+    // calls are on their way before this.
+    setImmediate(function () { port.postMessage({ type: "pong" }); });
+    return;
+  }
   if (!message || message.type !== "response") return;
   if (typeof message.spent === "number") spentOutput = message.spent;
+  if (typeof message.answered === "number") answered = message.answered;
   const waiter = pendingCalls.get(message.callId);
   if (!waiter) return;
   pendingCalls.delete(message.callId);
@@ -229,10 +245,10 @@ function flushProgress() {
 /* ------------------------------------------------------------------ *
  * The JSON boundary
  *
- * Checked here rather than relying on structured clone, which happily
- * carries cycles, BigInt and Maps that the progress log and the resume
- * journal cannot represent. Rejecting loudly beats writing a journal
- * that will not replay.
+ * What crosses is JSON, by JSON's own rules: an undefined property is left
+ * out, and undefined, NaN or Infinity in a value's place becomes null. What
+ * JSON has no answer for (a cycle, a BigInt, a function) or would turn into
+ * an empty object (a Map) is refused by name.
  * ------------------------------------------------------------------ */
 
 let realmObjectPrototype = null;
@@ -277,15 +293,7 @@ function boundaryError(what, path) {
 function assertBoundary(value, path, seen) {
   if (value === null) return;
   const kind = typeof value;
-  if (kind === "string" || kind === "boolean") return;
-  if (kind === "number") {
-    if (!Number.isFinite(value)) throw boundaryError("a non-finite number", path);
-    return;
-  }
-  if (kind === "undefined") {
-    if (path === "the workflow result") return;
-    throw boundaryError("undefined", path);
-  }
+  if (kind === "string" || kind === "boolean" || kind === "number" || kind === "undefined") return;
   if (kind === "bigint") throw boundaryError("a BigInt", path);
   if (kind === "symbol") throw boundaryError("a symbol", path);
   if (kind === "function") throw boundaryError("a function", path);
@@ -301,11 +309,6 @@ function assertBoundary(value, path, seen) {
   if (Array.isArray(value)) {
     const length = value.length;
     for (let i = 0; i < length; i++) {
-      // A sparse array round-trips through JSON as nulls, which silently
-      // changes the data. Reject instead.
-      if (!Object.prototype.hasOwnProperty.call(value, i)) {
-        throw boundaryError("a sparse array", path + "[" + i + "]");
-      }
       assertBoundary(value[i], path + "[" + i + "]", seen);
     }
     seen.delete(value);
@@ -330,6 +333,18 @@ function assertBoundary(value, path, seen) {
 function checkBoundary(value, path) {
   assertBoundary(value, path, new Set());
   return value;
+}
+
+/** Where a checked value holds something JSON drops or turns into null; undefined when nowhere. */
+function lostValueAt(value, path) {
+  if (value === undefined || (typeof value === "number" && !Number.isFinite(value))) return path;
+  if (value === null || typeof value !== "object") return undefined;
+  const keys = Array.isArray(value) ? Array.from(value.keys()) : Object.keys(value);
+  for (const key of keys) {
+    const found = lostValueAt(value[key], path + (Array.isArray(value) ? "[" + key + "]" : "." + key));
+    if (found !== undefined) return found;
+  }
+  return undefined;
 }
 
 /* ------------------------------------------------------------------ *
@@ -541,7 +556,7 @@ async function agentIn(scope, prompt, opts) {
   const gate = optionalText(options.gate, "agent() opts.gate");
   const resume = optionalText(options.resume, "agent() opts.resume");
   const effort = optionalText(options.effort, "agent() opts.effort");
-  const schema = options.schema;
+  let schema = options.schema;
   if (schema !== undefined) {
     if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
       throw new Error("agent() opts.schema must be a JSON Schema object.");
@@ -549,7 +564,7 @@ async function agentIn(scope, prompt, opts) {
     // Structured clone would happily carry a Map or a cycle that neither the
     // journal key nor the tool's parameters can survive. Same check the return
     // value gets.
-    checkBoundary(schema, "agent() opts.schema");
+    schema = JSON.parse(JSON.stringify(checkBoundary(schema, "agent() opts.schema")));
   }
   if (effort !== undefined && EFFORT_LEVELS.indexOf(effort) === -1) {
     throw new Error("agent() opts.effort must be one of: " + EFFORT_LEVELS.join(", ") + ".");
@@ -623,6 +638,11 @@ async function agentIn(scope, prompt, opts) {
   }
 }
 
+/** Say why a parallel()/pipeline() slot is null: the run's \`<failures>\` lists it. */
+function reportFailure(slot, error) {
+  emit({ type: "workflow_log", message: slot + " failed: " + describe(error), failure: true });
+}
+
 /**
  * A barrier: every thunk starts now, and nothing past the await runs until all
  * of them have settled. A thunk that throws resolves to null rather than
@@ -636,11 +656,12 @@ async function parallel(thunks) {
     }
   }
   const settled = await Promise.all(
-    list.map(async function (thunk) {
+    list.map(async function (thunk, index) {
       try {
         return await thunk();
       } catch (error) {
         if (isFatal(error)) throw error;
+        reportFailure("parallel[" + index + "]", error);
         return null;
       }
     })
@@ -657,8 +678,8 @@ async function parallel(thunks) {
  * A stage that throws drops that item to null and skips its remaining stages.
  * A stage that returns null ends the item's chain too, as does a null item: the
  * next stage would otherwise spend an agent on "verify null", and a failed
- * agent() is exactly what hands a stage that null. Every stage sees
- * (previousResult, originalItem, index).
+ * agent() is exactly what hands a stage that null. An item that is a promise is
+ * awaited first. Every stage sees (previousResult, originalItem, index).
  */
 async function pipeline(items, ...stages) {
   const list = toList(items, "pipeline(items, ...stages)");
@@ -668,17 +689,19 @@ async function pipeline(items, ...stages) {
     }
   }
   const settled = await Promise.all(
-    list.map(async function (item, index) {
-      let value = item;
-      for (let s = 0; s < stages.length && value !== null; s++) {
-        try {
+    list.map(async function (entry, index) {
+      try {
+        const item = await entry;
+        let value = item;
+        for (let s = 0; s < stages.length && value !== null; s++) {
           value = await stages[s](value, item, index);
-        } catch (error) {
-          if (isFatal(error)) throw error;
-          return null;
         }
+        return value;
+      } catch (error) {
+        if (isFatal(error)) throw error;
+        reportFailure("pipeline[" + index + "]", error);
+        return null;
       }
-      return value;
     })
   );
   return toRealmArray(settled);
@@ -849,6 +872,15 @@ async function main() {
 
   const value = await script.runInContext(context);
   checkBoundary(value, "the workflow result");
+  // A result with a gap and no agent behind it is a script that never made its
+  // calls. No agent's work is lost by failing here, and the caller learns why.
+  const gap = askedAgent || value === undefined ? undefined : lostValueAt(value, "the workflow result");
+  if (gap !== undefined) {
+    throw new Error(
+      "No agent() call ran, and there is no value at " + gap +
+      ". Promise.all() does not call functions; use parallel() for a list of them."
+    );
+  }
   flushProgress();
   port.postMessage({
     type: "complete",

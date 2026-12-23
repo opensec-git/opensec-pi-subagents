@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Turn limits.** The agent wizard's generation run has no turn limit, and the `max_turns` description says agents run until they finish by default.
+- **Settings menu.** `/agents → Settings` saves the changed setting to the project file when there is one in use, and to the global file otherwise.
+- **Headless waits.** A main-session `bash` call is refused while agents run only when it does nothing but sleep, or polls for what `PI_SUBAGENTS_HOLD_POLL_PATTERN` names. Commands that do work run, however long they wait.
+- **Session tools in subagents.** Tools turned off by flag or by an extension at `session_start`, and default tools dropped by the `defaultTools` setting, are off in subagents too. Extensions that handle `tool_call` load in all of them.
+- **MCP tools per agent.** `mcp__` entries in an agent file's `tools:` select MCP tools.
+
+### Fixed
+
+- **Turn limits.** An agent that reaches its limit returns the report it wrote.
+- **Nested answers.** A parent agent's report is kept when a nested result arrives after it.
+- **Worktrees.** An interrupted and resumed agent keeps its work on one branch. Links to ignored folders stay out of it.
+- **Print mode.** A saved result goes in with the next prompt, and that prompt's answer is the one printed.
+- **Workflow results.** Values JSON cannot represent no longer fail a finished workflow. A stopped workflow reports the answers it has.
+- **Workflow resume.** A failed agent runs again without its whole fan-out or pipeline. An edited script reuses an answer only when the same agents answered before it.
+- **Workflow arguments.** `args` sent as a JSON string is read as the object it holds.
+- **Nested agent types.** An agent file written during a run applies to the nested agent it names.
+
 ## [0.23.0] - 2026-12-23
 
 This release brings the orchestration changes to users upgrading from public 0.21.1, including the

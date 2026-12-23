@@ -47,6 +47,8 @@ const {
 
 vi.mock("@earendil-works/pi-coding-agent", () => ({
   createAgentSession,
+  // Pi's flag parser: these tests start no session with tool flags.
+  parseArgs: () => ({}),
   // The runner forwards these to the child loader's `extensionFactories`. Stubbed
   // to the shape pi returns: a factory that registers nothing.
   createMcpExtension: () => () => {},
@@ -89,6 +91,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 
 vi.mock("../src/agent-types.js", () => ({
   BUILTIN_TOOL_NAMES: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+  POWERSHELL_TOOL_NAME: "powershell",
   getConfig: vi.fn(() => ({
     displayName: "Explore",
     description: "Explore",
@@ -530,6 +533,32 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
     expect(clearQueue).not.toHaveBeenCalled();
   });
 
+  describe("an agent prompted again after its report", () => {
+    const say = (text: string, stopReason = "stop") => ({ role: "assistant", content: text ? [{ type: "text", text }] : [], stopReason });
+    const toolTurn = (text: string) => ({ role: "assistant", content: [{ type: "text", text }, { type: "toolCall", id: "1", name: "read", arguments: {} }], stopReason: "toolUse" });
+    async function runMessages(...messages: any[]) {
+      const { session, listeners } = createSession("");
+      session.prompt = vi.fn(async () => {
+        for (const message of messages) for (const l of [...listeners]) l({ type: "message_end", message } as any);
+      }) as any;
+      createAgentSession.mockResolvedValue({ session });
+      return await runAgent(ctx, "Explore", "go", { pi });
+    }
+
+    it("returns the report and the later reply, without the narration between tools", async () => {
+      const result = await runMessages(toolTurn("Let me look."), say("FULL REPORT"), say("Noted, the sub-check is clean."));
+      expect(result.responseText).toBe("FULL REPORT\n\nNoted, the sub-check is clean.");
+    });
+
+    it("keeps the report when the later reply is empty, fails or is cut off", async () => {
+      expect((await runMessages(say("FULL REPORT"), say(""))).responseText).toBe("FULL REPORT");
+      const failed = await runMessages(say("FULL REPORT"), { ...say("", "error"), errorMessage: "boom" });
+      expect(failed.failure).toBe("boom");
+      expect(failed.responseText).toBe("FULL REPORT");
+      expect((await runMessages(say("FULL REPORT"), say("half a th", "aborted"))).responseText).toBe("FULL REPORT\n\nhalf a th");
+    });
+  });
+
   const errorFinal = {
     role: "assistant",
     content: [],
@@ -612,7 +641,8 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
     const result = await runAgent(ctx, "Explore", "go", { pi });
 
     expect(result.failure).toBeUndefined();
-    expect(result.responseText).toBe("did the work"); // walk-back fallback preserved
+    // The earlier text is kept, and said not to be the final message.
+    expect(result.responseText).toMatch(/final message was empty.*\ndid the work$/);
   });
 
   it("resumeAgent applies the same rule", async () => {
@@ -1916,7 +1946,7 @@ describe("agent-runner master tool allowlist", () => {
     const opts = createAgentSession.mock.calls[0][0];
     expect(opts.tools).toBeUndefined();
     expect(new Set(opts.excludeTools)).toEqual(
-      new Set([...Object.values(SUBAGENT_TOOL_NAMES), "bash"]),
+      new Set([...Object.values(SUBAGENT_TOOL_NAMES), "bash", "powershell"]),
     );
 
     // The active set is repaired AFTER bindExtensions (tools may register during
@@ -3102,7 +3132,7 @@ describe("agent-runner turn limits", () => {
     const { session, listeners } = createSession("OK");
     session.prompt.mockImplementation(async () => {
       for (let i = 0; i < turns; i++) {
-        for (const l of [...listeners]) l({ type: "turn_end" });
+        for (const l of [...listeners]) l({ type: "turn_end", toolResults: [{ role: "toolResult" }] });
       }
       session.messages.push({ role: "assistant", content: [{ type: "text", text: "OK" }] });
     });
@@ -3177,6 +3207,25 @@ describe("agent-runner turn limits", () => {
     setGraceTurns(5);
     const { session } = await runWithTurns(4, { maxTurns: 10 });
     expect(session.steer).not.toHaveBeenCalled();
+  });
+
+  it("leaves an agent alone that answers on its limit turn, or on its last grace turn", async () => {
+    for (const [toolTurns, grace] of [[4, 5], [6, 2]]) {
+      setGraceTurns(grace);
+      vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+      const { session, listeners } = createSession("OK");
+      session.prompt.mockImplementation(async () => {
+        const fire = (e: unknown) => { for (const l of [...listeners]) l(e as any); };
+        for (let i = 0; i < toolTurns; i++) fire({ type: "turn_end", toolResults: [{ role: "toolResult" }] });
+        fire({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "REPORT" }], stopReason: "stop" } });
+        fire({ type: "turn_end", toolResults: [] });
+      });
+      createAgentSession.mockResolvedValue({ session });
+      const result = await runAgent(ctx, "Explore", "go", { pi, maxTurns: 5 });
+      expect(result.responseText).toBe("REPORT");
+      expect(result.aborted).toBe(false);
+      expect(session.steer).toHaveBeenCalledTimes(toolTurns > 4 ? 1 : 0);
+    }
   });
 
   it("reports each turn to the caller's counter", async () => {

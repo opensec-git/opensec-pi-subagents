@@ -503,8 +503,6 @@ describe("the JSON boundary", () => {
     ["a BigInt", "return { n: 1n };", "a BigInt"],
     ["a function", "return () => 1;", "a function"],
     ["a Map", "return new Map();", "a non-plain object"],
-    ["a sparse array", "const a = []; a[2] = 1; return a;", "a sparse array"],
-    ["NaN", "return { n: 0 / 0 };", "a non-finite number"],
   ];
 
   for (const [name, body, expected] of cases) {
@@ -516,6 +514,69 @@ describe("the JSON boundary", () => {
       expect(result.error).toContain("across the workflow VM boundary");
     });
   }
+
+  it("applies JSON's rules to undefined, NaN and holes instead of failing the run", async () => {
+    const { host } = stubHost();
+    const result = await run(
+      "await agent('q'); const holes = []; holes[1] = 1; return { gone: undefined, nested: { gone: undefined, kept: 1 }, list: [undefined, 1 / 0], ratio: 0 / 0, holes };",
+      { host },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.value).toEqual({ nested: { kept: 1 }, list: [null, null], ratio: null, holes: [null, 1] });
+    expect(result.value).not.toHaveProperty("gone");
+  });
+
+  it("fails a run whose result has a gap because no agent() call was made", async () => {
+    const { host } = stubHost();
+    const thunks = await run(
+      "const r = await Promise.all(['a', 'b'].map(f => () => agent(f))); return { counts: r.map(x => ({ count: x.count })) };",
+      { host },
+    );
+    expect(thunks.status).toBe("failed");
+    expect(thunks.error).toContain("No agent() call ran, and there is no value at the workflow result.counts[0].count");
+    expect(thunks.error).toContain("parallel()");
+    expect((await run("return [1, 0 / 0];", { host })).error).toContain("the workflow result[1]");
+  });
+
+  it("completes a script that needs no agents", async () => {
+    const { host } = stubHost();
+    expect(await run("return { sum: [1, 2, 3].reduce((a, b) => a + b), none: null };", { host })).toMatchObject({ status: "completed", value: { sum: 6, none: null } });
+    expect(await run("log('done');", { host })).toMatchObject({ status: "completed" });
+  });
+
+  it("takes an undefined property in a schema as absent", async () => {
+    const stub = stubHost(() => ({ ok: true, text: '{"a":"x"}' }));
+    const result = await run(
+      'return await agent("q", { schema: { type: "object", description: undefined, properties: { a: { type: "string", minLength: undefined } }, required: ["a"] } });',
+      { host: stub.host },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.value).toEqual({ a: "x" });
+  });
+
+  it("says why a parallel() or pipeline() slot is null", async () => {
+    const { host } = stubHost();
+    const result = await run(
+      [
+        "const p = await parallel([() => 1, () => { throw new Error('bad thunk'); }]);",
+        "const q = await pipeline([1, 2], x => x, x => { if (x === 2) throw new TypeError('bad stage'); return x; });",
+        "return { p, q };",
+      ].join("\n"),
+      { host },
+    );
+    expect(result.value).toEqual({ p: [1, null], q: [1, null] });
+    expect(result.progress.filter(e => e.type === "workflow_log" && e.failure).map(e => (e as { message: string }).message))
+      .toEqual(["parallel[1] failed: bad thunk", "pipeline[1] failed: bad stage"]);
+  });
+
+  it("awaits promise items of pipeline(), for the stages' original item too", async () => {
+    const { host } = stubHost((request: { prompt: string }) => ({ ok: true, text: `<${request.prompt}>` }));
+    const result = await run(
+      "return await pipeline([agent('a'), Promise.reject(new Error('lost')), 'plain'], (x, item) => [x, item]);",
+      { host },
+    );
+    expect(result.value).toEqual([["<a>", "<a>"], null, ["plain", "plain"]]);
+  });
 
   it("rejects args that cannot cross, before the worker starts", async () => {
     const { host } = stubHost();

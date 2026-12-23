@@ -121,17 +121,16 @@ message another extension queued for the main agent also ends the hold when pi e
 
 Known limit: a message another extension steers into the main agent *during* the hold (pi-second-opinion's review advice) sits in pi's own queue, which extensions cannot see; it is delivered with the next completion.
 
-- While agents run, a main-session `bash` call that would wait 60 s or more (a long `sleep`, a sleep loop, `tail -f`)
-  is refused with a reason saying the run is held, not ended; the main agent ends its turn and the next notification
-  starts the next one.
+- While agents run, a main-session `bash` call that only sleeps for 60 s or more is refused with a reason saying the
+  run is held, not ended; the main agent ends its turn and the next notification starts the next one. Commands that
+  do other work run, however long they wait (`gh run watch`, a loop until a server answers).
 - When a result is already queued, the headless parent skips a standalone delay such as `sleep 20; echo waited`
-  so it can receive the result at the end of the tool batch. Commands that perform other work, such as
-  `sleep 2 && make test`, keep the usual wait limits.
+  so it can receive the result at the end of the tool batch.
 - A safety valve gives up after 6 h of time the process actually ran (a frozen container's pause is not counted).
 - Environment: `PI_SUBAGENTS_HOLD=0` switches it off; `PI_SUBAGENTS_HOLD_MAX_MS`, `PI_SUBAGENTS_HOLD_POLL_MS`,
   `PI_SUBAGENTS_HOLD_GRACE_MS`, `PI_SUBAGENTS_HOLD_FREEZE_SLACK_MS`, `PI_SUBAGENTS_MAIN_WAIT_LIMIT_SECONDS`,
   `PI_SUBAGENTS_MAIN_TURN_WAIT_LIMIT_SECONDS`; `PI_SUBAGENTS_HOLD_WAITFOR_PATTERN` (a regex: a `wait-for.cjs` call matching it is refused; defaults to the poll pattern); `PI_SUBAGENTS_HOLD_POLL_PATTERN` (a regex: commands matching it count as
-  polling for subagents, so their short waits add up) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
+  polling for subagents: their sleeps add up, and a loop or `tail -f` on it is refused) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
   refusal). The `VAB_HOLD_*` / `VAB_MAIN_*` names of the OpenSec scan runtime keep working.
 
 ### Failed runs
@@ -339,7 +338,9 @@ Code; `isolated:` from the file still applies), and an agent reopened from its s
 
 `tools:` limits built-in tools only. Tools registered by extensions stay available unless the file sets
 `extensions: false` (or names the extensions to load), or lists `ext:` selectors in `tools:`, which turns extension
-tools into an allowlist. The built-in `Explore` and `Plan` agents get `read`, `grep`, `find` and `ls` and no extension
+tools into an allowlist. `mcp__` entries in `tools:` limit MCP tools: with `tools: read, mcp__gh__get_issue` the agent
+gets that one MCP tool, whichever extension serves it. `mcp__gh` means every tool of the server and `*` matches any
+text (`mcp__*__search`). The `codemode` and `tool_search` bridges that reach MCP tools stay available. The built-in `Explore` and `Plan` agents get `read`, `grep`, `find` and `ls` and no extension
 tools, so they cannot write files or run commands; a file named `Explore.md` or `Plan.md` replaces them if you want
 them to have more.
 
@@ -353,9 +354,18 @@ extension (address them by the full `builtin:` name), and off for everyone with 
 setting or `--no-extensions`. Pi's built-in MCP (`builtin:mcp`) is the exception: subagents do not load it, so no
 child starts its own set of `mcp.json` servers, unless the agent file names it, e.g. `extensions: ["*", builtin:mcp]`
 (`--no-mcp` still keeps it out). MCP tools are reached through codemode or `tool_search`, so an `ext:` allowlist must
-name that bridge too: `tools: "read, ext:builtin:codemode, ext:builtin:mcp/mcp__srv__search"`. A bare
-`mcp__<server>__<tool>` name in `tools:` is reported as an unknown built-in (`tools-error:`); name MCP tools with
-`ext:builtin:mcp/<tool>`.
+name that bridge too: `tools: "read, ext:builtin:codemode, ext:builtin:mcp/mcp__srv__search"`. An `mcp__` entry keeps
+the bridges by itself.
+
+Tools turned off for the session are off in subagents: tools named by `--exclude-tools` or `--tools -name`, built-ins
+left out of `--tools`, default tools (`read`, `bash`, `edit`, `write`) dropped by Pi's `defaultTools` setting, and tools
+an extension deactivates at `session_start`. An agent file with a `tools:` line overrides `--tools -name` and the
+setting. A parent whose `--tools` leaves out every built-in, or that only deactivated them, still gives its agents
+theirs. When the parent's shell is `powershell`, agents with `bash` get `powershell` too.
+
+Extensions that handle `tool_call` (guards that can block a call) also load in agents that load no extensions:
+`Explore`, `Plan`, `extensions: false` and `isolated: true`. Their own tools are not added. `exclude_extensions:` leaves
+one out.
 
 A subagent activates only the tools Pi itself would declare to the model: `direct` and `model-only` tools, minus those
 registered with `defaultActive: false` unless the agent names them (`ext:foo/bar`). `codemode` and `deferred` tools
@@ -492,8 +502,8 @@ Registered only while `workflowsEnabled` is on. The model gets the script API an
 | `script` | string | no | Inline source (at most 512 KiB). Must begin with `export const meta = { name, description }`. |
 | `scriptPath` | string | no | A script file, absolute or relative to the project. Wins over `script` and `name`. |
 | `name` | string | no | A saved workflow, `<name>.js` in `.pi/workflows/`, `.agents/workflows/` or `<agent dir>/workflows/`. Lowest precedence. |
-| `args` | any | no | Passed to the script as the `args` global, verbatim. Must be JSON-shaped. |
-| `resumeFromRunId` | string | no | Replay an earlier run of this session (`wf_…`): its unchanged leading `agent()` calls return their recorded results. |
+| `args` | any | no | The script's `args` global: any JSON value. An object or array sent as JSON text is parsed. |
+| `resumeFromRunId` | string | no | Replay an earlier run of this session (`wf_…`): unchanged `agent()` calls that succeeded return their recorded results. Changed and failed ones run again, and so do calls that followed a changed or removed one or waited for a failed one. |
 | `title` / `description` | string | no | Accepted and ignored; a workflow is named by its `meta` block. |
 
 At least one of `script`, `scriptPath` or `name` is required.
@@ -508,7 +518,7 @@ At least one of `script`, `scriptPath` or `name` is required.
 
 Settings are read from the global `~/.pi/agent/subagents.json` and the project's `.pi/subagents.json` (the project file
 wins, and is read only in a trusted project; see [Project trust](#project-trust)). `/agents → Settings` writes the
-project file.
+changed setting to the project file when there is one in use, and to the global file otherwise.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -573,7 +583,7 @@ missing `enabledModels`, or one with no usable entry, turns the check off.
   agent ran are reported too, since they are not on the branch.
 - A running agent's worktree is locked (`git worktree lock`) with its process id. When pi starts in a repository, a
   worktree whose process is gone (pi was killed or crashed) has its uncommitted work committed to
-  `pi-agent-<id>-recovered` and is removed unless it holds work a branch cannot carry; you are told either way.
+  `pi-agent-<id>` and is removed unless it holds work a branch cannot carry; you are told either way.
   Worktrees of agents running in another pi are left alone, and unlocked agent worktrees that still hold changes or
   ignored files are only reported. At the same start, `pi-agent-*` branches already merged into `HEAD` whose last
   commit is more than 7 days old are deleted (`git branch -d`); resuming such an agent afterwards is refused.
