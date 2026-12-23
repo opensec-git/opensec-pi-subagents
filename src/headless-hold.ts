@@ -143,6 +143,12 @@ function sleepArg(a: string): number {
   return 0; // a bare word after "sleep" is prose ("sleep on it", "sleep while"), not a duration
 }
 
+/** A standalone delay, optionally followed by a literal marker. Leave commands that do work alone. */
+export function isIdleSleep(command: string): boolean {
+  const match = /^(?:\/(?:usr\/)?bin\/)?sleep[ \t]+(\d*\.?\d+[smhd]?|inf(?:inity)?)(?:[ \t]*(?:;|&&)[ \t]*echo[ \t]+[\w.-]+)?;?$/.exec(command.trim());
+  return !!match && sleepArg(match[1]) > 0;
+}
+
 /**
  * Seconds a shell command makes the caller wait (ported unchanged from the scan
  * runtime, reviewed 2026-11-20). Heredoc bodies that write a file and comments

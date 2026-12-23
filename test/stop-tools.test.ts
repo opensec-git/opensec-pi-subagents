@@ -89,6 +89,17 @@ describe("workflow_stop", () => {
     await call(tools, "workflow_stop", { task_id: runId });
   });
 
+  it("distinguishes active and pending workflows on an empty agent list without consuming the result", async () => {
+    const { tools, lifecycle, runId, pi } = await startRun();
+    const list = async () => textOf(await call(tools, "list_subagents", {}));
+    expect(await list()).toBe("No top-level agents. Workflow active. Results arrive automatically.");
+    await call(tools, "workflow_stop", { task_id: runId });
+    expect(await list()).toBe("No top-level agents. Workflow result pending delivery.");
+    lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "toolUse" } });
+    expect(pi.sendMessage).toHaveBeenCalledOnce();
+    expect(await list()).toBe("No agents in this session.");
+  });
+
   it("is not registered when workflows are off", () => {
     hermetic.restore();
     hermetic = hermeticDir({ settings: { workflowsEnabled: false } });

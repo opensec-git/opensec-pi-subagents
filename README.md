@@ -123,6 +123,9 @@ Known limit: a message another extension steers into the main agent *during* the
 - While agents run, a main-session `bash` call that would wait 60 s or more (a long `sleep`, a sleep loop, `tail -f`)
   is refused with a reason saying the run is held, not ended; the main agent ends its turn and the next notification
   starts the next one.
+- When a result is already queued, the headless parent skips a standalone delay such as `sleep 20; echo waited`
+  so it can receive the result at the end of the tool batch. Commands that perform other work, such as
+  `sleep 2 && make test`, keep the usual wait limits.
 - A safety valve gives up after 6 h of time the process actually ran (a frozen container's pause is not counted).
 - Environment: `PI_SUBAGENTS_HOLD=0` switches it off; `PI_SUBAGENTS_HOLD_MAX_MS`, `PI_SUBAGENTS_HOLD_POLL_MS`,
   `PI_SUBAGENTS_HOLD_GRACE_MS`, `PI_SUBAGENTS_HOLD_FREEZE_SLACK_MS`, `PI_SUBAGENTS_MAIN_WAIT_LIMIT_SECONDS`,
@@ -465,6 +468,8 @@ checks the branch or base commit without checking it out. Resuming still revalid
 
 The list puts active jobs and pending results first. When there are more results, repeat with the displayed
 `offset` and the same filter. A status filter also applies to active and pending rows.
+If there are no top-level agents, the empty list indicates whether a workflow is active or its result is
+pending delivery. Workflow children stay private to their workflow.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

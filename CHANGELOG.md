@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Pending notifications.** Skip standalone sleeps in a headless parent when an answer is already queued. An empty `list_subagents` response identifies active workflows and pending workflow results.
 - **Result delivery.** Failed sends retain the full answer. Saved sessions recover pending agent and workflow results until handoff or explicit read. Notifications list the transcript path once.
 - **Interrupted work.** Recovery distinguishes interrupted workflows, queued jobs without checkpoints and deliberate stops. User stops no longer suggest continuation.
 - **Context inheritance.** Use Pi’s active conversation after compaction so discarded text stays out of new agents.

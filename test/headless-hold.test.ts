@@ -20,11 +20,22 @@ vi.mock("../src/agent-runner.js", async () => {
 });
 
 import { runAgent } from "../src/agent-runner.js";
-import { type HoldConfig, readHoldConfig, refusal, runClock, waitSeconds } from "../src/headless-hold.js";
+import { type HoldConfig, isIdleSleep, readHoldConfig, refusal, runClock, waitSeconds } from "../src/headless-hold.js";
 import subagentsExtension from "../src/index.js";
 import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
+
+describe("idle sleeps", () => {
+  it.each(["sleep 20", "sleep 20; echo waited", "/bin/sleep 1s && echo done"])("recognizes %s", cmd => {
+    expect(isIdleSleep(cmd)).toBe(true);
+  });
+
+  it.each(["sleep 0", "sleep 2 && make test", "sleep 2; curl localhost", "sleep 1; echo ok > flag",
+    "sleep 1; echo $(date)", "sleep 1 &", "echo sleep 20"])("preserves %s", cmd => {
+    expect(isIdleSleep(cmd)).toBe(false);
+  });
+});
 
 describe("waitSeconds", () => {
   it.each([
@@ -332,6 +343,23 @@ describe("the main-session wait refusal", () => {
     expect(refused.reason).toContain("Then merge what returned.");
     expect(bash(b, b.parentCtx, "sleep 5")).toBeUndefined();
     runs.settle("alpha");
+  });
+
+  it("skips an idle delay only while a report awaits delivery in the headless parent", async () => {
+    const runs = controllableRuns();
+    const b = await boot("json");
+    const cmd = "sleep 20; echo waited";
+    await spawn(b, b.parentCtx, "alpha");
+    expect(bash(b, b.parentCtx, cmd)).toBeUndefined();
+    runs.settle("alpha");
+    await new Promise(resolve => setImmediate(resolve));
+    expect(bash(b, b.parentCtx, cmd)).toMatchObject({ block: true, terminate: true });
+    expect(bash(b, b.parentCtx, "sleep 2 && make test")).toBeUndefined();
+    for (const mode of ["tui", "rpc"]) expect(bash(b, ctx({ mode }), cmd)).toBeUndefined();
+    expect(bash(b, ctx({ mode: "print", sessionManager: { getHeader: () => ({ parentSession: "parent" }) } }), cmd)).toBeUndefined();
+    b.lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "toolUse" } });
+    expect(b.pi.sendMessage).toHaveBeenCalledOnce();
+    expect(bash(b, b.parentCtx, cmd)).toBeUndefined();
   });
 
   it("never refuses in the TUI", async () => {

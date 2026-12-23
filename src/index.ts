@@ -32,7 +32,7 @@ import { loadCustomAgents, projectAgentNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS, READ_ONLY_TOOLS } from "./default-agents.js";
 import { useTreeKillingExec } from "./exec-tree.js";
 import { GroupJoinManager } from "./group-join.js";
-import { refusal as holdRefusal, runClock as holdRunClock, readHoldConfig } from "./headless-hold.js";
+import { refusal as holdRefusal, runClock as holdRunClock, isIdleSleep, readHoldConfig } from "./headless-hold.js";
 import { isModelOverrideAllowed, isolationParam, resolveAgentInvocationConfig, resolveJoinMode, setModelOverrideAllowed } from "./invocation-config.js";
 import { agentPage, DEFAULT_LIST_LIMIT, formatAgentList, isRunningEntry, LIST_FILTERS, type ListedAgent, type ListFilter, listSignature, MAX_LIST_LIMIT } from "./list-subagents.js";
 import { agentMentionReminder, describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
@@ -90,7 +90,7 @@ import { elapsedMs } from "./workflow/progress.js";
 import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
 import { readWorkflowScriptFile } from "./workflow/script-file.js";
-import { checkWorkflowOwner, completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, isWorkflowLive, pruneSettledWorkflowTasks, resolveResumeTarget, resolveWorkflowAgent, skipWorkflowAgent, stopWorkflowTask, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId, workflowStoppedNotice } from "./workflow/task.js";
+import { checkWorkflowOwner, completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, isWorkflowLive, pruneSettledWorkflowTasks, resolveResumeTarget, resolveWorkflowAgent, skipWorkflowAgent, stopWorkflowTask, updateWorkflowProgressBatch, WORKFLOW_RUN_ID, type WorkflowTask, workflowResultText, workflowRunId, workflowStoppedNotice } from "./workflow/task.js";
 import { workflowToolDescription } from "./workflow/tool-description.js";
 import { isWorktreeIsolationEnabled, MERGED_BRANCH_MAX_AGE_DAYS, pruneMergedAgentBranches, recoverLeftoverWorktrees, setWorktreeIsolationEnabled, worktreeResumeTarget } from "./worktree.js";
 import { escapeXml } from "./xml.js";
@@ -2526,12 +2526,15 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  /** A main-session command that would wait a long time while agents run is refused: the run is held, not ended. */
+  /** A ready result reaches the parent after this tool batch, so an idle sleep only delays it. */
   function holdToolCall(event: any, ctx: any) {
     if (event?.toolName !== "bash" || !holdApplies(ctx)) return undefined;
+    const cmd = typeof event.input?.command === "string" ? event.input.command : "";
+    if (isIdleSleep(cmd) && outbox.pendingIds().length > 0) {
+      return { block: true, terminate: true, reason: "Skipped idle wait. A background result is ready for delivery." };
+    }
     const running = holdRunning().length;
     if (running === 0) return undefined;
-    const cmd = typeof event.input?.command === "string" ? event.input.command : "";
     const verdict = holdRefusal(cmd, holdWaited, running, holdCfg);
     if (!verdict.refuse) {
       holdWaited += verdict.addWaited;
@@ -4878,6 +4881,14 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       const raw = (params as { status?: unknown }).status;
       const filter: ListFilter = typeof raw === "string" && (LIST_FILTERS as readonly string[]).includes(raw) ? (raw as ListFilter) : "all";
       const agents = listedAgents();
+      if (!agents.length) {
+        if ([...workflowTasks.values()].some(isWorkflowLive)) {
+          return textResult("No top-level agents. Workflow active. Results arrive automatically.");
+        }
+        if (outbox.pendingIds().some(id => WORKFLOW_RUN_ID.test(id))) {
+          return textResult("No top-level agents. Workflow result pending delivery.");
+        }
+      }
       const options = {
         filter,
         limit: typeof params.limit === "number" && Number.isFinite(params.limit) ? params.limit : undefined,
