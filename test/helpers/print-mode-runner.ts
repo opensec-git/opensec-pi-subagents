@@ -172,6 +172,11 @@ export interface RunPrintModeOptions {
    * workflows only once the user trusted it.
    */
   trustRecorded?: boolean;
+  /** The parent session's tool allowlist and denylist, as `--tools` and `--exclude-tools` set them. */
+  tools?: string[];
+  excludeTools?: string[];
+  /** Faux mode: the parent session's `defaultTools` setting. Children read theirs from the settings files. */
+  defaultTools?: string[];
   /** Faux mode: whether the faux model supports reasoning, so thinking levels are not clamped to "off". */
   reasoning?: boolean;
   /** The parent session's thinking level. Default: Pi's (from settings). */
@@ -404,7 +409,11 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   const trust = options.projectTrusted === undefined ? undefined : { projectTrusted: options.projectTrusted };
   const settingsManager = live
     ? SettingsManager.create(cwd, agentDir, trust)
-    : SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }, trust);
+    : SettingsManager.inMemory({
+        compaction: { enabled: false },
+        retry: { enabled: false },
+        ...(options.defaultTools ? { defaultTools: options.defaultTools } : {}),
+      }, trust);
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -432,6 +441,8 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     resourceLoader: loader,
     sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
     settingsManager,
+    ...(options.tools ? { tools: options.tools } : {}),
+    ...(options.excludeTools ? { excludeTools: options.excludeTools } : {}),
     ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
   });
   session.setSessionName("print-mode-host");

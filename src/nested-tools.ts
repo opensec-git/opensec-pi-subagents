@@ -56,6 +56,8 @@ interface NestedSpawnOptions {
   model?: Model<any>;
   maxTurns?: number;
   isolated?: boolean;
+  /** Resolved here, so the run uses the definition this call saw. */
+  agentConfig?: AgentConfig;
   inheritContext?: boolean;
   thinkingLevel?: ThinkingLevel;
   isBackground?: boolean;
@@ -106,6 +108,7 @@ export interface NestedAgentManager {
       description?: string;
       pi?: ExtensionAPI;
       ctx?: ExtensionContext;
+      agentConfigFor?: (type: string) => AgentConfig | undefined;
       onAssistantUsage?: (usage: { input: number; output: number; cacheWrite: number }) => void;
     },
   ): Promise<AgentRecord | undefined>;
@@ -269,6 +272,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
             description: params.description,
             pi: context.pi,
             ctx,
+            agentConfigFor: type => getAgentConfigIn(loadRegistry(), type),
             onAssistantUsage: bookIntoAncestors,
           });
         } catch (err) {
@@ -358,6 +362,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         model,
         maxTurns: invocation.maxTurns,
         isolated: invocation.isolated,
+        agentConfig: config,
         inheritContext: invocation.inheritContext,
         thinkingLevel: invocation.thinking,
         isolation: invocation.isolation,

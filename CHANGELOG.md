@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Subagent orchestration and recovery.** Startup delivers pending results with the prompt. Agents keep earlier reports and answers on the final allowed turn. Workflow resume reuses independent successes and reads older journals. Stopped workflows include full finished answers. Child tool selection, project settings and isolated checkout recovery now respect their original scope ([#28](https://github.com/opensec-git/opensec-pi-subagents/pull/28) — thanks [@Kushalkhemka](https://github.com/Kushalkhemka)).
+
 ## [0.23.0] - 2026-12-23
 
 This release brings the orchestration changes to users upgrading from public 0.21.1, including the

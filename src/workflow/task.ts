@@ -16,7 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import { escapeXml } from "../xml.js";
-import type { WorkflowJournalEntry } from "./journal.js";
+import { readJournal, type WorkflowJournalEntry } from "./journal.js";
 import type { WorkflowMeta } from "./meta.js";
 import {
   appendProgress,
@@ -456,6 +456,22 @@ export function resolveResumeTarget(
   };
 }
 
+/** Preserve complete answers even when the script did not return a value. */
+function finishedAnswers(task: WorkflowTask, agents: readonly WorkflowAgentEntry[]): string {
+  if (task.status === "completed") return "";
+  const done = task.journalPath ? readJournal(task.journalPath).filter(entry => entry.ok).sort((a, b) => a.index - b.index) : [];
+  const labels = new Map(agents.map(agent => [agent.index, agent.label]));
+  const answers = done.map(({ index, text = "" }) => {
+    const label = labels.get(index) ?? `#${index + 1}`;
+    labels.delete(index);
+    return `[${label}] ${text}`;
+  });
+  if (agents.some(agent => agent.state === "done" && labels.has(agent.index))) {
+    answers.push("Some finished answers are missing from the workflow journal.");
+  }
+  return answers.join("\n\n");
+}
+
 /** `<task-notification>`, in the same shape a finished background agent sends. */
 export function formatWorkflowNotification(task: WorkflowTask, now = Date.now()): string {
   const totals = stats(task.workflowProgress, task.agentCount);
@@ -466,7 +482,8 @@ export function formatWorkflowNotification(task: WorkflowTask, now = Date.now())
   const result = workflowResultText(task);
   // Isolated children's branches and kept worktrees, whatever the script
   // returned: the script's value may well not mention them.
-  const worktrees = collapse(task.workflowProgress).agents
+  const { agents } = collapse(task.workflowProgress);
+  const worktrees = agents
     .filter((agent) => agent.branch !== undefined || agent.worktreePath !== undefined)
     .map((agent) => [
       `${agent.label}:`,
@@ -476,20 +493,25 @@ export function formatWorkflowNotification(task: WorkflowTask, now = Date.now())
   // Why each null the script got was a null, which neither the summary's count
   // nor the script's value says. Skips are the user's doing and stay out.
   // Bound the combined failure log independently of the script’s return value.
-  const failures = collapse(task.workflowProgress).agents
-    .filter((agent) => agent.state === "error" && agent.skipped !== true)
-    .map((agent) => `[${agent.label}] failed: ${agent.error ?? "Agent failed."}`)
-    .join("\n");
+  const failures = [
+    ...agents
+      .filter((agent) => agent.state === "error" && agent.skipped !== true)
+      .map((agent) => `[${agent.label}] failed: ${agent.error ?? "Agent failed."}`),
+    ...task.workflowProgress.flatMap((entry) => entry.type === "workflow_log" && entry.failure ? [entry.message] : []),
+  ].join("\n");
+  const finished = finishedAnswers(task, agents);
   return [
     `<task-notification>`,
     `<task-id>${task.id}</task-id>`,
     task.toolCallId ? `<tool-use-id>${escapeXml(task.toolCallId)}</tool-use-id>` : null,
     task.scriptPath ? `<script>${escapeXml(task.scriptPath)}</script>` : null,
+    task.journalPath ? `<journal>${escapeXml(task.journalPath)}</journal>` : null,
     `<status>${escapeXml(status)}</status>`,
     `<summary>Workflow "${escapeXml(task.workflowName ?? task.id)}" ${task.status} — ${totals.done}/${totals.total} agents${
       task.replayedCount > 0 ? `, ${task.replayedCount} replayed from ${escapeXml(task.resumedFrom ?? "an earlier run")}` : ""
     }</summary>`,
     `<result>${escapeXml(result)}</result>`,
+    finished ? `<finished-agents>\n${escapeXml(finished)}\n</finished-agents>` : null,
     worktrees.length > 0 ? `<worktrees>\n${escapeXml(worktrees.join("\n"))}\n</worktrees>` : null,
     failures.length > 0
       ? `<failures>\n${escapeXml(failures.length > 4000 ? `${failures.slice(0, 4000)}\n...(truncated)` : failures)}\n</failures>`

@@ -50,7 +50,7 @@ import { readSavedResult, sessionFileProblem } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
-import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, RESULT_ARG_SHAPE, STEER_ARG_SHAPE, STOP_ARG_SHAPE, WORKFLOW_STOP_ARG_SHAPE } from "./tool-args.js";
+import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, parseJsonText, RESULT_ARG_SHAPE, STEER_ARG_SHAPE, STOP_ARG_SHAPE, WORKFLOW_STOP_ARG_SHAPE } from "./tool-args.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentResumeState, type JoinMode, type NotificationDetails, type SubagentType, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
@@ -1287,6 +1287,9 @@ export default function (pi: ExtensionAPI) {
     // Internal too: a forged value would hide an RPC-spawned agent inside
     // someone else's workflow, and take it out of the concurrency pool with it.
     delete safeOptions.workflowId;
+    // The definition comes from the agent files, never from a caller.
+    delete safeOptions.agentConfig;
+    delete safeOptions.agentConfigFor;
     delete safeOptions.depth;
     delete safeOptions.maxSubagentDepth;
     delete safeOptions.configCwd;
@@ -1387,7 +1390,7 @@ export default function (pi: ExtensionAPI) {
   // Capture ctx from session_start for RPC spawn handler + start the scheduler.
   // This also wires the RPC handlers and broadcasts readiness — on the first
   // bound session_start, so a filtered-out activation never advertises (#142).
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     disposed = false;
     currentCtx = ctx;
     currentSession = sessionFileOf(ctx);
@@ -1458,6 +1461,9 @@ export default function (pi: ExtensionAPI) {
       if (message) outbox.add({ ids: [run.id], build: () => message });
       else interruptedWorkflows.push(run);
     }
+    // `pi -p` starts with a prompt: that run takes these along
+    // (before_agent_start). A turn of their own would race the prompt.
+    if (event?.reason === "startup" && holdIsPrint(ctx)) outbox.disarm();
     // Agents the last end of this session interrupted, named once to the next
     // run so it resumes them rather than starting fresh ones. Not those whose
     // result is about to be delivered, nor any running again (a /reload).
@@ -2437,6 +2443,13 @@ export default function (pi: ExtensionAPI) {
   });
   // Keeps the raw output of every call a codemode script makes; see codemode-guard.ts.
   pi.on("tool_result", (event) => codemodeAudit.onToolResult(event));
+
+  // Results still waiting when a prompt starts a run go in with it, so the
+  // answer covers both and no second turn follows for them.
+  pi.on("before_agent_start", () => {
+    const message = disposed ? undefined : outbox.take();
+    if (message) return { message: { customType: "subagent-notification", display: true, ...message } };
+  });
 
   // The first run after a restart learns, once, which agents the session's end
   // interrupted, so it resumes them instead of launching fresh ones.
@@ -4104,14 +4117,14 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       ),
       args: Type.Optional(
         Type.Any({
-          description: "Exposed to the script as the global `args`, verbatim. Must be JSON-shaped.",
+          description: "The script's global `args`: any JSON value.",
         }),
       ),
       resumeFromRunId: Type.Optional(
         Type.String({
           pattern: "^wf_[a-z0-9-]{6,}$",
           description:
-            "Earlier run ID in this session. Reuse unchanged successful calls up to the first changed or failed call, then rerun from there.",
+            "Earlier run ID in this session. Reuse matching successes and retry failed calls.",
         }),
       ),
       // Accepted and ignored, as in Claude Code. Models reach for them because
@@ -4192,6 +4205,15 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         return errorResult(err instanceof Error ? err.message : String(err));
       }
 
+      let replay: WorkflowJournalEntry[] | undefined;
+      if (resumeFrom) {
+        try {
+          replay = readJournal(resumeFrom.journalPath, "resume");
+        } catch {
+          return errorResult("Cannot safely resume this workflow. Check its journal or omit resumeFromRunId to run from scratch.");
+        }
+      }
+
       const runId = workflowRunId();
       // Every invocation lands on disk next to the agent transcripts, so
       // iterating is edit-the-file-then-rerun-with-scriptPath rather than
@@ -4210,13 +4232,11 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         console.warn(`[pi-subagents] could not persist workflow script: ${err instanceof Error ? err.message : String(err)}`);
       }
 
-      const replay = resumeFrom !== undefined ? readJournal(resumeFrom.journalPath) : undefined;
-
       const task = createWorkflowTask({
         id: runId,
         script: resolved.script,
         scriptPath: resolved.scriptPath ?? savedPath,
-        args: params.args,
+        args: parseJsonText(params.args),
         meta,
         toolCallId,
         ownerSessionId: ctx.sessionManager.getSessionId(),
@@ -5074,6 +5094,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     } else if (choice === "Create new agent") {
       await showCreateWizard(ctx);
     } else if (choice === "Settings") {
+      savedSettings = snapshotSettings();
       await showSettings(ctx);
       await showAgentsMenu(ctx);
     }
@@ -5561,9 +5582,8 @@ Write the file using the write tool. Only write the file, nothing else.`;
   }
 
   /**
-   * Every settings mutation writes this WHOLE object back to disk, so a field
-   * missing here is erased from the user's subagents.json the next time they
-   * toggle something unrelated. `SubagentsSettings` has every field optional,
+   * A settings change is saved by comparing two of these, so a field missing
+   * here would never be saved. `SubagentsSettings` has every field optional,
    * so a `: SubagentsSettings` return annotation would let a newly-added setting
    * be forgotten here and still type-check. `satisfies` instead: it still checks
    * each value's type and rejects a mistyped key, but leaves the return type
@@ -5603,10 +5623,9 @@ Write the file using the write tool. Only write the file, nothing else.`;
       // `fallbackSubagent` below.
       workflowsEnabled: isWorkflowsPinned() ? isWorkflowsEnabled() : undefined,
       maxSubagentDepth: getMaxSubagentDepth(),
-      // Deliberately NOT `?? "general-purpose"`: every settings change writes the
-      // whole snapshot, and materializing the implicit default would turn it into
-      // explicit configuration — which then fails loudly if general-purpose later
-      // goes away. undefined is dropped by JSON.stringify.
+      // Deliberately NOT `?? "general-purpose"`: that would turn the implicit
+      // default into explicit configuration, which then fails loudly if
+      // general-purpose later goes away.
       fallbackSubagent: getFallbackSubagent(),
       reportUsage: isReportUsageEnabled(),
       showCost: isShowCostEnabled(),
@@ -5619,7 +5638,7 @@ Write the file using the write tool. Only write the file, nothing else.`;
 
   // Compile-time completeness guard for snapshotSettings(). If a field is added
   // to SubagentsSettings and not mirrored above, this Exclude is non-empty and
-  // fails to satisfy `never` — turning a silent settings-erasure bug into a
+  // fails to satisfy `never` — turning a setting that is never saved into a
   // typecheck error. `npm run typecheck` runs in CI. (`projectTrust` is read from the
   // global file only, so it is never part of the project snapshot.)
   type _NoMissingSettingsKeys =
@@ -5632,6 +5651,9 @@ Write the file using the write tool. Only write the file, nothing else.`;
   const NUMERIC_IDS = new Set([
     "maxConcurrent", "maxConcurrentForeground", "defaultMaxTurns", "graceTurns", "toolTimeoutSeconds", "maxSubagentDepth",
   ]);
+
+  /** The settings as last written, or as they were when the menu opened: a save writes what differs. */
+  let savedSettings: SubagentsSettings = {};
 
   async function showSettings(ctx: ExtensionCommandContext) {
     function buildItems(): SettingItem[] {
@@ -6030,7 +6052,7 @@ Write the file using the write tool. Only write the file, nothing else.`;
       );
 
       const container = new Container();
-      container.addChild(new Text("⚙  Subagent Settings", 0, 0));
+      container.addChild(new Text(projectTrusted ? "⚙  Subagent Settings (.pi/subagents.json)" : "⚙  Subagent Settings (session only)", 0, 0));
       container.addChild(new Spacer(1));
       container.addChild(list);
 
@@ -6098,16 +6120,21 @@ Write the file using the write tool. Only write the file, nothing else.`;
     }
   }
 
-  // Persist the current snapshot, emit `subagents:settings_changed`, and surface
+  // Persist what changed, emit `subagents:settings_changed`, and surface
   // the right toast. Successful saves show info; persistence failures downgrade
   // to warning so users aren't silently reverted on restart. Event fires regardless
   // of outcome so listeners see the in-memory change.
   function notifyApplied(ctx: ExtensionCommandContext, successMsg: string) {
+    const snapshot = snapshotSettings();
     const { message, level } = saveAndEmitChanged(
-      snapshotSettings(),
+      snapshot,
       successMsg,
       (event, payload) => pi.events.emit(event, payload),
+      process.cwd(),
+      savedSettings,
+      projectTrusted,
     );
+    if (level === "info") savedSettings = snapshot;
     ctx.ui.notify(message, level);
   }
 

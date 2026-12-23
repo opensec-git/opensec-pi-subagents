@@ -63,11 +63,11 @@ function runUntilAborted(file: string) {
   }) as any);
 }
 
-async function bootSession(branch: unknown[] = [], parentFile?: string) {
+async function bootSession(branch: unknown[] = [], parentFile?: string, mode = "tui") {
   const b = makePi();
   subagentsExtension(b.pi);
   booted.push(b.lifecycle);
-  await b.lifecycle.get("session_start")?.({}, ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => branch, getSessionFile: () => parentFile } }));
+  await b.lifecycle.get("session_start")?.({ reason: "startup" }, ctx({ mode, sessionManager: { getSessionId: () => "s1", getBranch: () => branch, getSessionFile: () => parentFile } }));
   return b;
 }
 
@@ -131,6 +131,22 @@ describe("interrupted workflow recovery", () => {
     expect(notice.message.details.ids).toEqual([id]);
     expect(notice.message.content).toContain("No complete replay checkpoint");
     expect(notice.message.content).not.toContain("resumeFromRunId");
+  });
+
+  it.each(["print", "json"])("hands a saved result to the prompt %s mode was started with, not to a turn of its own", async mode => {
+    vi.useFakeTimers();
+    try {
+      const b = await bootSession([run({ status: "finished", message: { content: "SAVED", details: { id } } })], undefined, mode);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(b.pi.sendMessage).not.toHaveBeenCalled();
+      const start = async () => (await Promise.all(b.pi.on.mock.calls
+        .filter(([event]: [string]) => event === "before_agent_start")
+        .map(([, handler]: [string, any]) => handler({}, ctx({ mode }))))).filter(Boolean);
+      expect(await start()).toEqual([{ message: expect.objectContaining({ customType: "subagent-notification", content: "SAVED", details: { id } }) }]);
+      expect(await start()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("restores the full result of a settled workflow after a failed send without rerunning it", async () => {

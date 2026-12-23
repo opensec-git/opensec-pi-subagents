@@ -48,10 +48,14 @@ export interface AgentConfig {
   /** Claude Code-compatible name color (named color or #RRGGBB). */
   color?: string;
   description: string;
+  /** The built-ins in the agent's `tools:`. Undefined without that line: all of them. */
   builtinToolNames?: string[];
   /** Raw `ext:` selector entries from the `tools:` CSV, e.g. ["ext:foo", "ext:bar/x"].
    * Presence of any entry flips extension tools to an explicit allowlist. */
   extSelectors?: string[];
+  /** `mcp__` entries from the `tools:` CSV (exact names or `*` patterns), as in Pi's
+   * `--tools`: only the matching MCP tools stay. */
+  mcpToolPatterns?: string[];
   /** Tool denylist — these tools are removed even if `builtinToolNames` or extensions include them. */
   disallowedTools?: string[];
   /** true = inherit all, string[] = only listed, false = none */

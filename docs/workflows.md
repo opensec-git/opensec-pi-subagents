@@ -31,7 +31,7 @@ You do not have to say "workflow" — the model picks the tool — but saying it
 
 ### 2. Read what came back
 
-The tool returns immediately. The run continues in the background. Its completion notification gives the parent the script’s full return value in `<result>`. For large batches, return only the data the parent needs. The separate `<failures>` log is capped at 4,000 characters.
+The tool returns immediately. The run continues in the background. Its completion notification gives the parent the script’s full return value in `<result>`. For large batches, return only the data the parent needs. The separate `<failures>` log is capped at 4,000 characters. A run that failed or was stopped lists what its agents had already answered in `<finished-agents>`. `<journal>` is the path of the file with every recorded answer in full.
 
 Before the next model request, Pi gives newly launched workflows up to 25 ms **per batch** to finish. A workflow leaves the wait when it starts a child or queues its result. If a notification is already waiting, Pi delivers it immediately. Workflows still running after the deadline continue in the background and deliver their results as usual.
 
@@ -115,18 +115,23 @@ A run's own agents are not listed separately in the fleet list, the widget, the 
 
 Open the path from the `Script:` line, change it, and ask the model to run it again with `scriptPath`. That is the whole loop, and it is why the script is written to disk at all: iterating means editing a file, not asking the model to re-emit source it already produced.
 
-Re-running normally re-pays for every agent. `resumeFromRunId` avoids that:
+Re-running normally re-pays for every agent. `resumeFromRunId` avoids that.
 
-> Its unchanged leading `agent()` calls return their recorded results instantly; the first changed or failed call, and everything after it, runs live.
+Every run journals each settled `agent()` call beside its script as `<run id>.workflow.jsonl`. A resume plays those answers back first, in the order they came. An unchanged call gets its recorded answer when the script has the same answers it had the first time, apart from agents that failed. The playback ends at the first recorded call the script does not make, and calls made from then on run again, because what was recorded later may build on it.
 
-Every run journals each settled `agent()` call beside its script as `<run id>.workflow.jsonl`, and the resume replays the **unchanged prefix** of that journal. It is a prefix and not a lookup table on purpose: a later call that still matches came from a run whose earlier stages no longer exist, so its recorded answer was produced downstream of work that has changed.
+A failed agent runs again once the playback is over. Until then the playback goes on with what the script does without its answer, such as the other items of a fan-out or pipeline. Calls that wait for the failed agent run after it.
+
+Older journals lack the answer order needed to replay independent calls. They reuse consecutive matching
+successes up to the first changed, missing or failed call. A resume writes the new format. If a journal mixes
+formats or has damaged records, inspect it before deciding to run from scratch. Replay compares calls and
+answers and cannot detect external changes to files or services.
 
 Four things it will not do:
 
 - **Cross sessions.** The journal is keyed to the session that wrote it; another session gets `No workflow run "<id>" in this session.` A restart, `/resume` or `/reload` of the same session keeps it: the run is found by its journal and saved script in the session's task directory.
 - **Resume a live run.** Stop it first (`workflow_stop`, or `x` in `/agents → Workflows`); while it is running you get `Workflow "<id>" is still running.`
-- **Replay a failure.** A journaled failure ends the prefix, so resuming a run that died at agent 5 retries exactly agent 5. That is the point.
-- **Replay a run whose `agent({ resume })` calls cannot be continued.** A replayed agent is text from a file rather than a live child. Each journal entry records the agent that produced it (`ref`), and the parent session records that agent's resume state, so a later `resume` of a replayed child reopens its conversation from its session file — also after a restart. A journal written before `ref` existed is declined whole if it used `resume`.
+- **Replay a failure.** A failed agent runs again.
+- **Replay a run whose `agent({ resume })` calls cannot be continued.** A replayed agent is text from a file rather than a live child. Each journal entry records the agent that produced it (`ref`), and the parent session records that agent's resume state, so a later `resume` of a replayed child reopens its conversation from its session file — also after a restart. The child then has the whole conversation, including steps that are no longer in the script.
 
 The card and inspector mark replayed rows `from resume journal`. The completion notification counts them. With no new script, `resumeFromRunId` uses the saved script. Pass the original `args` again if the script needs them. Changed inputs can cause calls to run again.
 
@@ -163,7 +168,8 @@ const root = args?.root ?? 'src/'
 const listing = await agent(`List every file under ${root}. One path per line, nothing else.`)
 ```
 
-`args` is whatever was passed to the tool, verbatim, and it must be JSON-shaped. Now *"run the audit workflow against src/api"* and *"…against src/admin"* are the same workflow.
+`args` is the JSON value passed to the tool. An object or array sent as JSON text is parsed. To pass literal
+JSON text, wrap it in an object such as `{"raw":"[1,2]"}` and read `args.raw`.
 
 ## A worked example
 
@@ -233,7 +239,7 @@ export const meta = {
 
 **The body is an async function body.** Top-level `await` and a bare top-level `return` are both allowed — the runtime wraps it. (This is also why a workflow script is not valid standalone JavaScript, and why your editor may complain about the `return`.)
 
-**What you `return` crosses a JSON boundary.** It is checked for cycles, non-finite numbers, sparse arrays, symbol keys and exotic prototypes. Return something useful on its own — the caller sees your return value, not the individual agent outputs.
+**What you `return` crosses a JSON boundary.** An `undefined` property is omitted. Array entries containing `undefined`, `NaN` or `Infinity` become `null`. Cycles, functions, BigInt, symbol keys and class instances such as `Map` or `Date` fail the run. Return something useful on its own because the parent sees the script's return value.
 
 ## Reference
 
@@ -244,7 +250,7 @@ export const meta = {
 | `script` | string | Inline source. Must begin with `export const meta = { name, description }` |
 | `scriptPath` | string | A script file, absolute or project-relative. **Takes precedence over `script`** — this is how an edited workflow is re-run |
 | `name` | string | A saved workflow — `<name>.js` in one of the three directories above. Lowest precedence |
-| `args` | any | Handed to the script as the `args` global, verbatim. Must be JSON-shaped |
+| `args` | any | The script's `args` global: any JSON value. An object or array sent as JSON text is parsed |
 | `resumeFromRunId` | string | Replay an earlier run in this session. Matches `^wf_[a-z0-9-]{6,}$` |
 | `title` / `description` | string | Accepted and ignored — for Claude Code parity, so a ported call does not fail. A workflow is named by its `meta` block |
 
@@ -254,7 +260,7 @@ At least one of `script` / `scriptPath` / `name` is required; `scriptPath` wins 
 
 Spawns one subagent and resolves to its final text — or, with `schema`, to a validated object.
 
-**Returns `null` if the agent failed terminally *or* if you skipped it from the inspector**, indistinguishably. Filter with `.filter(Boolean)` when a `null` would break a later stage, and be careful with in-script retry loops: retrying on `null` will re-run something you deliberately skipped. The run's completion notification lists why each agent failed under `<failures>`, one `[label] failed: …` line per agent; skipped agents are not listed.
+**Returns `null` if the agent failed terminally *or* if you skipped it from the inspector**, indistinguishably. Filter with `.filter(Boolean)` when a `null` would break a later stage, and be careful with in-script retry loops: retrying on `null` will re-run something you deliberately skipped. The run's completion notification lists why each agent failed under `<failures>`, one `[label] failed: …` line per agent, and one `parallel[i] failed: …` or `pipeline[i] failed: …` line per item whose code threw; skipped agents are not listed.
 
 | Option | Type | Notes |
 |---|---|---|
@@ -299,7 +305,7 @@ The child runs in the *same* worker and vm context under its own globals, so it 
 
 - **`phase(title)`** — start a new progress group; subsequent `agent()` calls are grouped under it. Inside `pipeline`/`parallel` stages use the `phase` *option* instead, since the ambient phase races.
 - **`log(message)`** — a progress line under the tree, for you to read.
-- **`args`** — whatever was passed as the tool's `args`, verbatim; `undefined` if none.
+- **`args`** — the JSON value passed as the tool's `args`; `undefined` if none.
 - **`budget`** — `{ total, spent(), remaining() }`. **`total` is always `null` here**: it comes from a token-target directive pi does not have. That is deliberate rather than broken — Claude Code scripts guard on it (`while (budget.total && budget.remaining() > 50_000)`), and those guards correctly do not fire instead of throwing on a missing global. `remaining()` is `Infinity` with no target. `spent()` is real, and counts output tokens this run's agents have used.
 
 ### Where files live

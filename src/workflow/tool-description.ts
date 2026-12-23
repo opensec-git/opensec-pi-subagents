@@ -43,7 +43,7 @@ Example calls inside a workflow
   await agent('Explain the evidence', {resume: 'check'})
   await agent('Fix the failing test', {label: 'fix', gate: 'npm test'})
 
-To replay a finished run in this session, pass its resumeFromRunId with the scriptPath and original args. Calls reuse the unchanged successful prefix. The first changed or failed call and all following calls run again. Inspect <run id>.workflow.jsonl beside the script for recorded results.`;
+To replay a finished run in this session, pass its resumeFromRunId with the scriptPath and original args. Changed or failed calls and work that depends on them run again. See <run id>.workflow.jsonl beside the script for recorded results.`;
 }
 
 export const fullWorkflowToolDescription = describe(true);
