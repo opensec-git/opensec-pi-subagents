@@ -69,7 +69,7 @@ Agent({ subagent_type: "Explore", prompt: "Find authentication code", descriptio
 | Tool | What it does |
 |---|---|
 | `Agent` | Starts an agent. A background run returns an ID and notifies the main session when it finishes; set `run_in_background: false` when the next step must wait for its result. Also accepts session-scoped cron, interval, and one-shot schedules. |
-| `get_subagent_result` | Returns the full result of a finished agent, even after its record was released from memory. Wait for the completion notification before requesting details. With other jobs active, a headless parent may receive a notification even with `wait: true`. |
+| `get_subagent_result` | Recovers a finished agent’s answer when it is no longer in context. Use `verbose` for the conversation. With other jobs active, a headless parent may receive a notification even with `wait: true`. |
 | `steer_subagent` | Redirects a running agent. With `workflow_id`, redirects one running agent of a `SubagentWorkflow` run instead, named by its label, its agent ID or `#N`. |
 | `stop_subagent` | Stops a running or queued agent the session started with `Agent`, by ID or handle — the same stop as the `/agents` panel and `subagents:rpc:stop`. A stopped run can continue if it created a usable session. Refuses a workflow's agent (pointing to `workflow_stop`) and a nested agent (its parent owns it). |
 | `list_subagents` | Lists top-level agents of this session by ID, type, status and latest task. Rows flag pending notifications and unavailable conversations. |
@@ -93,9 +93,9 @@ When a background agent (or workflow) finishes, the main session is notified, as
 - If you interrupt the parent (`Esc`), what was waiting is kept and delivered once the interrupted turn has stopped,
   starting a turn.
 - Reading a result with `get_subagent_result` (or the RPC `consume`) before the notification is sent suppresses it.
-- A notification carries the first 10 lines of the result (at most 500 characters, 300 per agent in a group), the
-  full result's size in `<result_bytes>`, the model and thinking level the run used (`<model>`, `<thinking>`), and,
-  when anything was cut, how many lines and bytes were left out. `get_subagent_result` returns the rest.
+- The parent receives each agent’s full answer in `<result>`, including grouped completions. The notification also
+  reports the answer’s byte count, model and thinking level when available. The terminal shows a compact preview.
+  An interrupted run includes the available text and its status. Large answers count toward the parent’s context window.
 - A result that lands while another session is open, or that is still waiting for its parent's boundary or its group
   when you switch away or quit, is recorded in its own session and delivered the same way when you return there (see
   [Switching sessions](#switching-sessions)).

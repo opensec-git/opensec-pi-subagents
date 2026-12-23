@@ -134,6 +134,13 @@ describe("settling a run", () => {
 });
 
 describe("the completion notification", () => {
+  it("delivers the entire structured return value past 4,000 characters", () => {
+    const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
+    const value = { report: "x".repeat(5_000), conclusion: "A & B" };
+    completeWorkflowTask(task, { status: "completed", value, meta: { name: "w", description: "d" }, progress: [], agentCount: 0, replayedCount: 0 });
+    expect(formatWorkflowNotification(task)).toContain(`<result>${JSON.stringify(value, null, 2).replace("&", "&amp;")}</result>`);
+  });
+
   it("lists isolated children's branches and kept worktrees, whatever the script returned", () => {
     const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
     task.workflowProgress.push(
@@ -165,7 +172,7 @@ describe("the completion notification's failures", () => {
     expect(text).not.toContain("Skipped by user");
   });
 
-  it("caps the failures block like the result", () => {
+  it("bounds the separate diagnostic block for a failed fan-out", () => {
     const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
     for (let index = 0; index < 50; index++) {
       task.workflowProgress.push({ type: "workflow_agent", index, label: `a${index}`, state: "error", error: "x".repeat(1_000) });

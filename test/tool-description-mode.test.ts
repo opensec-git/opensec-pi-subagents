@@ -142,7 +142,7 @@ describe("toolDescriptionMode", () => {
     expect(agent.promptGuidelines.join(" ")).toContain("Verify claimed changes");
     expect(agent.promptGuidelines.join(" ")).toContain("supporting evidence even when the user wants a terse answer");
     expect(agent.promptGuidelines.join(" ")).toContain("Do NOT sleep, poll, or proactively check on its progress.");
-    expect(agent.promptGuidelines.join(" ")).toContain("get_subagent_result after notification");
+    expect(agent.promptGuidelines.join(" ")).toContain("full answer");
     expect(agent.promptGuidelines.join(" ")).toContain("Do NOT predict");
     expect(agent.description).toContain("in the same message");
     expect(tools.get("list_subagents").promptSnippet).toContain("top-level");

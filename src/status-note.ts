@@ -38,16 +38,9 @@ export function getStatusNote(status: string, stopCause?: StopCause): string {
 }
 
 /**
- * Foreground variant of `getStatusNote`. A foreground caller is in a different
- * position from a background one, so it needs different text:
- *
- *   - It already holds the agent's ENTIRE output inline, whereas the background
- *     notification carries a 500-char preview. So only here can we truthfully
- *     say there is nothing more to fetch — which is the whole point, because
- *   - a parent that reads "output may be partial" as "truncated, go retrieve
- *     the rest" calls `get_subagent_result` for nothing (#174). The result does
- *     carry the agent id now (`agentIdLine`), but only so the agent can be
- *     resumed; there is still nothing more to fetch.
+ * Foreground results and background notifications both carry all available
+ * text. “Partial” describes the work left unfinished, not missing output.
+ * The foreground note makes this explicit to avoid redundant fetches (#174).
  *
  * Only the lead clause varies between the three, and each variation carries
  * information: `wrapped up` vs `aborted` tells the parent whether the output is

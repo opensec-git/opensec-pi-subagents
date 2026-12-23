@@ -226,10 +226,7 @@ describe("status note reaches the parent through the real handlers", () => {
     expect(out).toContain("the task was NOT finished");
     expect(out).not.toContain("Done"); // not surfaced as a normal completion
 
-    // The background/retrieval path keeps getStatusNote, NOT the foreground
-    // note. Its caller holds a 500-char preview and a real agent id, so
-    // "everything the agent produced is above" would be a lie here. Folding the
-    // two functions back together is exactly the regression this guards.
+    // Retrieval uses the status note, not the inline foreground wording.
     expect(out).not.toContain("everything the agent produced is above");
   });
 });

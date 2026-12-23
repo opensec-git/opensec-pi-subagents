@@ -127,14 +127,9 @@ export function renderRunningAgentStatus(
   return container;
 }
 
-/**
- * What a background spawn or resume tells the model about the result. The
- * notification is the signal: get_subagent_result is for the full text after
- * it, and calling it before only invites a polling loop.
- */
 const BACKGROUND_FOLLOW_UP =
-  "Continue other work or end your turn. You will be notified when this agent finishes. Do NOT poll or wait with get_subagent_result.\n" +
-  "Fetch the full result only if the notification lacks detail. Use steer_subagent to redirect work.";
+  "Continue other work or end your turn. The full answer arrives by notification. Do NOT poll or wait with get_subagent_result. " +
+  "Use steer_subagent to redirect work.";
 
 /** What get_subagent_result says of an agent whose run is not over yet. */
 function stillRunningText(state: "running" | "queued" | "stopping"): string {
@@ -240,39 +235,8 @@ function getStatusLabel(status: string, error?: string): string {
   }
 }
 
-/** Lines of a result a completion notification carries; get_subagent_result has the rest. */
-const NOTIFICATION_PREVIEW_LINES = 10;
-
-/**
- * The head of a result for a notification: its first `maxLines` lines, cut at
- * `maxLen` characters as well so one huge line cannot flood the parent's
- * context. When anything is left out, a note says how much and where the rest
- * is.
- */
-export function previewResult(result: string, maxLen: number, maxLines: number): string {
-  const lines = result.split("\n");
-  let head = lines.slice(0, maxLines).join("\n");
-  if (head.length > maxLen) head = head.slice(0, maxLen);
-  if (head.length === result.length) return result;
-  // A line cut part-way counts as not shown: its end is missing.
-  const headLines = head.split("\n").length;
-  const fullLines = result[head.length] === "\n" ? headLines : headLines - 1;
-  const totalBytes = Buffer.byteLength(result, "utf8");
-  const missingBytes = totalBytes - Buffer.byteLength(head, "utf8");
-  return `${head}\n...(truncated: ${lines.length - fullLines} of ${lines.length} lines and ${missingBytes} of ${totalBytes} bytes ` +
-    "not shown; use get_subagent_result for the full output)";
-}
-
-/**
- * Format a structured task notification matching Claude Code's <task-notification> XML.
- * The result is previewed by lines (`maxLines`) within `resultMaxLen` characters.
- */
-function formatTaskNotification(
-  record: AgentRecord,
-  resultMaxLen: number,
-  showCost = false,
-  maxLines = NOTIFICATION_PREVIEW_LINES,
-): string {
+/** The parent receives the full answer. Only the UI uses resultPreview. */
+function formatTaskNotification(record: AgentRecord, showCost = false): string {
   const status = getStatusLabel(record.status, record.error);
   const durationMs = record.completedAt ? record.completedAt - record.startedAt : 0;
   const totalTokens = getLifetimeTotal(record.lifetimeUsage);
@@ -284,8 +248,6 @@ function formatTaskNotification(
   const cost = showCost ? getLifetimeCost(record.lifetimeUsage) : 0;
   const costXml = cost > 0 ? `<estimated_cost_usd>${cost.toFixed(4)}</estimated_cost_usd>` : "";
 
-  const resultPreview = record.result ? previewResult(record.result, resultMaxLen, maxLines) : "No output.";
-  // The whole result's size, so the parent can judge whether fetching the rest is worth it.
   const resultBytes = record.result ? `<result_bytes>${Buffer.byteLength(record.result, "utf8")}</result_bytes>` : null;
 
   return [
@@ -304,7 +266,7 @@ function formatTaskNotification(
     `<summary>Agent "${escapeXml(record.description)}" ${record.status}${getStatusNote(record.status, record.stopCause)}</summary>`,
     // A run that did not finish keeps its context: name the id to resume it with.
     resumeHintXml(record),
-    `<result>${escapeXml(resultPreview)}</result>`,
+    `<result>${escapeXml(record.result || "No output.")}</result>`,
     resultBytes,
     `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}${costXml}<duration_ms>${durationMs}</duration_ms></usage>`,
     `</task-notification>`,
@@ -928,7 +890,7 @@ export default function (pi: ExtensionAPI) {
     try {
       const footer = record.outputFile ? `\nFull transcript available at: ${record.outputFile}` : '';
       const message = {
-        content: formatTaskNotification(record, 500, showCost) + footer,
+        content: formatTaskNotification(record, showCost) + footer,
         details: buildNotificationDetails(record, 500, activity),
       };
       outbox.add({ ids: [record.id], build: () => message });
@@ -941,7 +903,7 @@ export default function (pi: ExtensionAPI) {
     (records, partial) => {
       const members = records.filter(r => !r.resultConsumed).flatMap(r => {
         try {
-          return [{ id: r.id, text: formatTaskNotification(r, 300, showCost), details: buildNotificationDetails(r, 300, agentActivity.get(r.id)) }];
+          return [{ id: r.id, text: formatTaskNotification(r, showCost), details: buildNotificationDetails(r, 300, agentActivity.get(r.id)) }];
         } catch { return []; /* as in sendIndividualNudge */ }
       });
       for (const r of records) { agentActivity.delete(r.id); widget.markFinished(r.id); fleet.onAgentFinished(r.id); }
@@ -959,7 +921,7 @@ export default function (pi: ExtensionAPI) {
             const details = first.details;
             if (rest.length > 0) details.others = rest.map(m => m.details);
             return {
-              content: `Background agent group completed: ${label}\n\n${notifications}\n\nUse get_subagent_result for full output.`,
+              content: `Background agent group completed: ${label}\n\n${notifications}`,
               details,
             };
           },
@@ -1849,11 +1811,6 @@ export default function (pi: ExtensionAPI) {
     // Through the completion outbox, like every other completion: delivered at
     // this session's next boundary (a turn when idle), coalesced with anything
     // else that finished, and cancelled per agent by get_subagent_result.
-    // An entry is all there is of an evicted agent's record, so its whole
-    // result goes in (up to 20 000 characters), not a preview: its saved
-    // session holds the agent's text, but not what the record added to it,
-    // such as the note naming its worktree branch.
-    const live = (r: AgentRecord) => manager.getRecord(r.id) === r;
     for (const r of records) {
       agentActivity.delete(r.id);
       widget.markFinished(r.id);
@@ -1861,10 +1818,7 @@ export default function (pi: ExtensionAPI) {
     }
     const parts = records.flatMap(r => {
       try {
-        const text = live(r)
-          ? formatTaskNotification(r, 500, showCost)
-          : formatTaskNotification(r, 20_000, showCost, Number.POSITIVE_INFINITY);
-        return [{ id: r.id, text, details: buildNotificationDetails(r, 300) }];
+        return [{ id: r.id, text: formatTaskNotification(r, showCost), details: buildNotificationDetails(r, 300) }];
       } catch { return []; /* as in sendIndividualNudge */ }
     });
     if (parts.length > 0) {
@@ -2941,7 +2895,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     getAgentConfig("Explore") === DEFAULT_AGENTS.get("Explore") && getAvailableTypes().includes("Explore")
       ? "For broad codebase exploration or delegated read-only work, prefer Explore. Its tools cannot edit or run commands. Direct tools suit a known lookup."
       : "For broad codebase exploration, choose a role with suitable tools. Direct tools suit a known lookup.",
-    "A background agent notifies you when it finishes. Do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead. Do NOT predict pending results. Use get_subagent_result after notification if the preview is insufficient.",
+    "A background agent sends its full answer on completion. Do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead. Do NOT predict pending results.",
     "The user's constraints apply to both parent and child. Ask for supporting evidence even when the user wants a terse answer. Check derived answers against the source values. Verify claimed changes against the actual edits within those limits.",
   ];
 
@@ -4505,9 +4459,9 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     name: SUBAGENT_TOOL_NAMES.GET_RESULT,
     label: "Get Agent Result",
     description:
-      "Retrieve the full result if a completion notification lacks detail. Do NOT use this to check progress. " +
+      "Recover a finished agent’s answer if it is no longer in context, or request its transcript. Do NOT use this to check progress. " +
       "Accepts agent IDs only. Workflow results arrive directly by notification.",
-    promptSnippet: "Retrieve a finished background agent's full result",
+    promptSnippet: "Recover a finished agent’s answer or transcript",
     parameters: Type.Object({
       agent_id: Type.String({
         description: "Copy the ID from Agent or list_subagents.",

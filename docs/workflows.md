@@ -31,14 +31,14 @@ You do not have to say "workflow" — the model picks the tool — but saying it
 
 ### 2. Read what came back
 
-The tool returns immediately. The run continues in the background and notifies you when it is done.
+The tool returns immediately. The run continues in the background. Its completion notification gives the parent the script’s full return value in `<result>`. For large batches, return only the data the parent needs. The separate `<failures>` log is capped at 4,000 characters.
 
 ```text
 Workflow "auth-audit" started in the background.
 Task ID: wf_9f3ab21c04de
 Script: /var/folders/xy/…/pi-subagents-501/Users-me-project/<session>/tasks/wf_9f3ab21c04de.workflow.js
 
-You will be notified when it finishes — do NOT poll or sleep waiting for it.
+The result arrives by notification. Do NOT poll or sleep. get_subagent_result cannot read workflow IDs.
 Stop it with workflow_stop({task_id: "wf_9f3ab21c04de"}) — not bg_stop, which does not know workflow runs.
 To iterate, edit the script file and call SubagentWorkflow again with scriptPath.
 ```

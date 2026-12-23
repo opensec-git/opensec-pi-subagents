@@ -475,7 +475,7 @@ export function formatWorkflowNotification(task: WorkflowTask, now = Date.now())
     ].filter(Boolean).join(" "));
   // Why each null the script got was a null, which neither the summary's count
   // nor the script's value says. Skips are the user's doing and stay out.
-  // Capped like the result: a failed fan-out would otherwise send every error.
+  // Bound the combined failure log independently of the script’s return value.
   const failures = collapse(task.workflowProgress).agents
     .filter((agent) => agent.state === "error" && agent.skipped !== true)
     .map((agent) => `[${agent.label}] failed: ${agent.error ?? "Agent failed."}`)
@@ -489,7 +489,7 @@ export function formatWorkflowNotification(task: WorkflowTask, now = Date.now())
     `<summary>Workflow "${escapeXml(task.workflowName ?? task.id)}" ${task.status} — ${totals.done}/${totals.total} agents${
       task.replayedCount > 0 ? `, ${task.replayedCount} replayed from ${escapeXml(task.resumedFrom ?? "an earlier run")}` : ""
     }</summary>`,
-    `<result>${escapeXml(result.length > 4000 ? `${result.slice(0, 4000)}\n...(truncated)` : result)}</result>`,
+    `<result>${escapeXml(result)}</result>`,
     worktrees.length > 0 ? `<worktrees>\n${escapeXml(worktrees.join("\n"))}\n</worktrees>` : null,
     failures.length > 0
       ? `<failures>\n${escapeXml(failures.length > 4000 ? `${failures.slice(0, 4000)}\n...(truncated)` : failures)}\n</failures>`
