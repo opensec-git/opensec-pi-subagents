@@ -114,6 +114,8 @@ describe("toolDescriptionMode", () => {
     const desc: string = tools.get("Agent").description;
     expect(desc).toContain("## Usage notes");
     expect(desc).toContain("## Writing the prompt");
+    expect(desc).toContain("For a known fix, state the intended behavior and how to verify it.");
+    expect(desc).toContain("Leave implementation choices to the agent.");
     // Full mode includes capabilities beyond the compact role summary.
     expect(desc).toContain("without running commands or editing");
   });

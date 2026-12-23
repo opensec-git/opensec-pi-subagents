@@ -2967,7 +2967,7 @@ Custom roles come from .pi/agents/ or ${getAgentDir()}/agents/. A project role c
 ${modelGuideline}- Use inherit_context to share the parent conversation.${isolationGuideline}${scheduleGuideline}
 
 ## Writing the prompt
-Give a new agent a self-contained goal, relevant context and constraints. Say whether you want investigation or changes. On resume, a follow-up prompt is enough. An optional description updates the task label.`;
+Give a new agent a self-contained goal, relevant context and constraints. For a known fix, state the intended behavior and how to verify it. Leave implementation choices to the agent. On resume, a follow-up prompt is enough. An optional description updates the task label.`;
 
   // `toolDescriptionMode: "custom"` — user-authored description with live
   // dynamic parts. Project file wins over global; missing/empty falls back to
