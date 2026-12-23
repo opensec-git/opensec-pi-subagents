@@ -121,17 +121,16 @@ message another extension queued for the main agent also ends the hold when pi e
 
 Known limit: a message another extension steers into the main agent *during* the hold (pi-second-opinion's review advice) sits in pi's own queue, which extensions cannot see; it is delivered with the next completion.
 
-- While agents run, a main-session `bash` call that would wait 60 s or more (a long `sleep`, a sleep loop, `tail -f`)
-  is refused with a reason saying the run is held, not ended; the main agent ends its turn and the next notification
-  starts the next one.
+- While agents run, a main-session `bash` call that only sleeps for 60 s or more is refused with a reason saying the
+  run is held, not ended; the main agent ends its turn and the next notification starts the next one. Commands that
+  do other work run, however long they wait (`gh run watch`, a loop until a server answers).
 - When a result is already queued, the headless parent skips a standalone delay such as `sleep 20; echo waited`
-  so it can receive the result at the end of the tool batch. Commands that perform other work, such as
-  `sleep 2 && make test`, keep the usual wait limits.
+  so it can receive the result at the end of the tool batch.
 - A safety valve gives up after 6 h of time the process actually ran (a frozen container's pause is not counted).
 - Environment: `PI_SUBAGENTS_HOLD=0` switches it off; `PI_SUBAGENTS_HOLD_MAX_MS`, `PI_SUBAGENTS_HOLD_POLL_MS`,
   `PI_SUBAGENTS_HOLD_GRACE_MS`, `PI_SUBAGENTS_HOLD_FREEZE_SLACK_MS`, `PI_SUBAGENTS_MAIN_WAIT_LIMIT_SECONDS`,
   `PI_SUBAGENTS_MAIN_TURN_WAIT_LIMIT_SECONDS`; `PI_SUBAGENTS_HOLD_WAITFOR_PATTERN` (a regex: a `wait-for.cjs` call matching it is refused; defaults to the poll pattern); `PI_SUBAGENTS_HOLD_POLL_PATTERN` (a regex: commands matching it count as
-  polling for subagents, so their short waits add up) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
+  polling for subagents: their sleeps add up, and a loop or `tail -f` on it is refused) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
   refusal). The `VAB_HOLD_*` / `VAB_MAIN_*` names of the OpenSec scan runtime keep working.
 
 ### Failed runs

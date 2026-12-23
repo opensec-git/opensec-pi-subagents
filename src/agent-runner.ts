@@ -1691,10 +1691,10 @@ export async function runAgent(
   // `extensions: false` and `isolated` withhold tools, not the user's guards. The
   // allowlist below keeps the guards' own tools out of the session.
   const deniedGuards = new Set((config.excludeExtensions ?? []).map((n) => n.toLowerCase()));
-  const guardPaths = noExtensions && createRuntimeFn !== undefined && !process.argv.some((a) => a === "--no-extensions" || a === "-ne")
-    ? (await findGuardExtensions(loaderCwd, agentDir, settingsManager, projectTrusted))
-      .filter((path) => !extensionCanonicalNames(path).some((n) => deniedGuards.has(n)))
+  const guards = noExtensions && createRuntimeFn !== undefined && !process.argv.some((a) => a === "--no-extensions" || a === "-ne")
+    ? await findGuardExtensions(loaderCwd, agentDir, settingsManager, projectTrusted)
     : [];
+  const guardPaths = guards.filter((path) => !extensionCanonicalNames(path).some((n) => deniedGuards.has(n)));
   let loader: ResourceLoader;
   if (noExtensions && createRuntimeFn !== undefined && guardPaths.length === 0) {
     const skillsResult = noSkills
@@ -1756,9 +1756,8 @@ export async function runAgent(
   //   - `tools: ext:foo` but foo isn't in the loaded set (because `extensions:`
   //     didn't include it). Since v0.9, `ext:` no longer pulls extensions in;
   //     loading is `extensions:`-authoritative.
-  // An exclude_extensions: alongside extensions: false is contradictory — nothing
-  // loads, so there is nothing to exclude.
-  if (hasExcludes && noExtensions) {
+  // An exclude_extensions: alongside extensions: false only matters when it leaves out a guard.
+  if (hasExcludes && noExtensions && guardPaths.length === guards.length) {
     options.onToolActivity?.({
       type: "end",
       toolName: `extension-error:exclude_extensions has no effect for agent "${type}" — extensions: false loads nothing`,

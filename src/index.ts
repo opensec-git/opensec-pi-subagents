@@ -3053,7 +3053,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       ...modelParams,
       max_turns: Type.Optional(
         Type.Number({
-          description: "Maximum turns for this run. Omit to use the configured limit.",
+          description: "Turn limit for this run. Omit it: agents run until they finish, unless the user has set a limit.",
           minimum: 1,
         }),
       ),
@@ -5463,7 +5463,6 @@ Write the file using the write tool. Only write the file, nothing else.`;
 
     const { record } = await manager.spawnAndWait(pi, ctx, "general-purpose", generatePrompt, {
       description: `Generate ${name} agent`,
-      maxTurns: 5,
       // Exempt from maxConcurrentForeground. This runs from a modal wizard, not
       // a tool call: it passes no signal, and Esc in `ctx.ui` never reaches the
       // manager — so a user waiting behind a full pool would have no way to

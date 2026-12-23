@@ -127,7 +127,11 @@ let spentOutput = 0;
  */
 let hasLiveAnswer = false;
 
+/** Whether the script has made any agent() call. */
+let askedAgent = false;
+
 function callHost(method, payload) {
+  if (method === "agent") askedAgent = true;
   // Drain first, so the phase() that named this agent reaches the host ahead of
   // the agent entry rather than a tick behind it.
   flushProgress();
@@ -324,6 +328,18 @@ function assertBoundary(value, path, seen) {
 function checkBoundary(value, path) {
   assertBoundary(value, path, new Set());
   return value;
+}
+
+/** Where a checked value holds something JSON drops or turns into null; undefined when nowhere. */
+function lostValueAt(value, path) {
+  if (value === undefined || (typeof value === "number" && !Number.isFinite(value))) return path;
+  if (value === null || typeof value !== "object") return undefined;
+  const keys = Array.isArray(value) ? Array.from(value.keys()) : Object.keys(value);
+  for (const key of keys) {
+    const found = lostValueAt(value[key], path + (Array.isArray(value) ? "[" + key + "]" : "." + key));
+    if (found !== undefined) return found;
+  }
+  return undefined;
 }
 
 /* ------------------------------------------------------------------ *
@@ -851,6 +867,15 @@ async function main() {
 
   const value = await script.runInContext(context);
   checkBoundary(value, "the workflow result");
+  // A result with a gap and no agent behind it is a script that never made its
+  // calls. No agent's work is lost by failing here, and the caller learns why.
+  const gap = askedAgent || value === undefined ? undefined : lostValueAt(value, "the workflow result");
+  if (gap !== undefined) {
+    throw new Error(
+      "No agent() call ran, and there is no value at " + gap +
+      ". Promise.all() does not call functions; use parallel() for a list of them."
+    );
+  }
   flushProgress();
   port.postMessage({
     type: "complete",

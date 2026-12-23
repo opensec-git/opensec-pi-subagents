@@ -518,12 +518,30 @@ describe("the JSON boundary", () => {
   it("applies JSON's rules to undefined, NaN and holes instead of failing the run", async () => {
     const { host } = stubHost();
     const result = await run(
-      "const holes = []; holes[1] = 1; return { gone: undefined, nested: { gone: undefined, kept: 1 }, list: [undefined, 1 / 0], ratio: 0 / 0, holes };",
+      "await agent('q'); const holes = []; holes[1] = 1; return { gone: undefined, nested: { gone: undefined, kept: 1 }, list: [undefined, 1 / 0], ratio: 0 / 0, holes };",
       { host },
     );
     expect(result.error).toBeUndefined();
     expect(result.value).toEqual({ nested: { kept: 1 }, list: [null, null], ratio: null, holes: [null, 1] });
     expect(result.value).not.toHaveProperty("gone");
+  });
+
+  it("fails a run whose result has a gap because no agent() call was made", async () => {
+    const { host } = stubHost();
+    const thunks = await run(
+      "const r = await Promise.all(['a', 'b'].map(f => () => agent(f))); return { counts: r.map(x => ({ count: x.count })) };",
+      { host },
+    );
+    expect(thunks.status).toBe("failed");
+    expect(thunks.error).toContain("No agent() call ran, and there is no value at the workflow result.counts[0].count");
+    expect(thunks.error).toContain("parallel()");
+    expect((await run("return [1, 0 / 0];", { host })).error).toContain("the workflow result[1]");
+  });
+
+  it("completes a script that needs no agents", async () => {
+    const { host } = stubHost();
+    expect(await run("return { sum: [1, 2, 3].reduce((a, b) => a + b), none: null };", { host })).toMatchObject({ status: "completed", value: { sum: 6, none: null } });
+    expect(await run("log('done');", { host })).toMatchObject({ status: "completed" });
   });
 
   it("takes an undefined property in a schema as absent", async () => {

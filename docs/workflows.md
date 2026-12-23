@@ -233,7 +233,7 @@ export const meta = {
 
 **The body is an async function body.** Top-level `await` and a bare top-level `return` are both allowed — the runtime wraps it. (This is also why a workflow script is not valid standalone JavaScript, and why your editor may complain about the `return`.)
 
-**What you `return` crosses a JSON boundary.** JSON's rules apply: an `undefined` property is left out, and `undefined` in an array, `NaN` and `Infinity` become `null`. Cycles, functions, BigInt, symbol keys and class instances such as `Map` or `Date` fail the run. Return something useful on its own — the caller sees your return value, not the individual agent outputs.
+**What you `return` crosses a JSON boundary.** JSON's rules apply: an `undefined` property is left out, and `undefined` in an array, `NaN` and `Infinity` become `null`. A script that made no `agent()` call fails when its result has such a value. Cycles, functions, BigInt, symbol keys and class instances such as `Map` or `Date` fail the run. Return something useful on its own — the caller sees your return value, not the individual agent outputs.
 
 ## Reference
 
