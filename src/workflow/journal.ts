@@ -128,12 +128,13 @@ export function journalKey(input: JournalKeyInput): string {
  * Notices can show partial results. On explicit resume, never silently drop
  * a damaged record and repeat work that may have side effects.
  */
-export function readJournal(path: string, mode: "display" | "resume" = "display"): WorkflowJournalEntry[] {
+export function readJournal(path: string, mode: "display" | "resume" = "display", expectedDone?: number): WorkflowJournalEntry[] {
   let raw: string;
   try {
     raw = readFileSync(path, "utf-8");
   } catch (error) {
-    if (mode === "resume" && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // A run without children never creates a journal.
+    if (mode === "resume" && (expectedDone !== 0 || (error as NodeJS.ErrnoException).code !== "ENOENT")) throw error;
     return [];
   }
 
@@ -149,6 +150,10 @@ export function readJournal(path: string, mode: "display" | "resume" = "display"
     }
   }
   if (mode === "resume") {
+    // Losing a whole line leaves valid JSON. Failed calls are retried, so only count successes.
+    if (expectedDone === undefined ? !entries.length : entries.filter(entry => entry.ok).length !== expectedDone) {
+      throw new Error("Incomplete workflow journal");
+    }
     const legacy = entries[0]?.after === undefined;
     if (entries.some((entry, i) => (entry.after === undefined) !== legacy || (entry.after ?? 0) > i)
       || new Set(entries.map(entry => entry.index)).size !== entries.length) {
@@ -219,7 +224,7 @@ function isEntry(value: unknown): value is WorkflowJournalEntry {
     typeof entry.key === "string" &&
     (entry.after === undefined || (Number.isSafeInteger(entry.after) && (entry.after as number) >= 0)) &&
     typeof entry.ok === "boolean" &&
-    (entry.text === undefined || typeof entry.text === "string") &&
+    (typeof entry.text === "string" || (!entry.ok && entry.text === undefined)) &&
     (entry.resumed === undefined || entry.resumed === true) &&
     (entry.ref === undefined || typeof entry.ref === "string")
   );

@@ -122,9 +122,13 @@ Every run journals each settled `agent()` call beside its script as `<run id>.wo
 A failed agent runs again once the playback is over. Until then the playback goes on with what the script does without its answer, such as the other items of a fan-out or pipeline. Calls that wait for the failed agent run after it.
 
 Older journals lack the answer order needed to replay independent calls. They reuse consecutive matching
-successes up to the first changed, missing or failed call. A resume writes the new format. If a journal mixes
-formats or has damaged records, inspect it before deciding to run from scratch. Replay compares calls and
-answers and cannot detect external changes to files or services.
+successes up to the first changed, missing or failed call. A resume writes the new format.
+
+Pi checks the journal before launching a resume. It refuses damaged records, including a successful call
+with no answer field. An intentionally empty answer is valid. For newly settled runs, Pi also saves the
+number of successful calls in the session, so it can detect a missing answer even after a restart.
+Older and interrupted runs may lack this count. Check prior work before starting over without
+`resumeFromRunId`. Replay cannot detect external changes to files or services.
 
 Four things it will not do:
 

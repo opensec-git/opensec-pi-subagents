@@ -2461,7 +2461,12 @@ export default function (pi: ExtensionAPI) {
     const notices = agents.length ? [formatInterruptedNotice(agents)] : [];
     for (const run of runs) {
       const files = currentCtx && savedWorkflow(currentCtx, run.id);
-      const action = files?.scriptPath && readJournal(files.journalPath).length
+      let canResume = false;
+      if (files?.scriptPath) {
+        try { canResume = readJournal(files.journalPath, "resume").length > 0; }
+        catch { /* No usable checkpoint. */ }
+      }
+      const action = canResume
         ? `Resume with SubagentWorkflow using resumeFromRunId: "${run.id}"${run.hasArgs ? " and the original args" : ""}.`
         : "No complete replay checkpoint. Check prior work before starting again.";
       notices.push(`Workflow ${run.id} (${run.name}) interrupted. ${action}`);
@@ -3949,12 +3954,25 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
     try {
       const dir = sessionTaskDir(ctx.cwd, ctx.sessionManager.getSessionId());
       const journalPath = join(dir, `${id}.workflow.jsonl`);
-      if (!existsSync(journalPath)) return undefined;
       const script = join(dir, `${id}.workflow.js`);
-      return { journalPath, ...(existsSync(script) ? { scriptPath: script } : {}) };
+      if (existsSync(script)) return { journalPath, scriptPath: script };
+      return existsSync(journalPath) ? { journalPath } : undefined;
     } catch {
       return undefined;
     }
+  }
+
+  function workflowDoneCount(ctx: ExtensionContext, id: string): number | undefined {
+    const task = workflowTasks.get(id);
+    if (task) return task.doneCount;
+    const entries = ctx.sessionManager.getEntries();
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.type !== "custom" || entry.customType !== WORKFLOW_RUN_ENTRY) continue;
+      const run = entry.data as WorkflowRunEntry | undefined;
+      if (run?.id === id && run.owner === ctx.sessionManager.getSessionId()) return run.doneCount;
+    }
+    return undefined;
   }
 
   function recordWorkflow(task: WorkflowTask, status: WorkflowRunEntry["status"], message?: WorkflowRunEntry["message"]) {
@@ -3962,6 +3980,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
     writeEntry(currentSession, WORKFLOW_RUN_ENTRY, {
       id: task.id, owner: task.ownerSessionId, name: task.workflowName ?? task.id,
       writer: selfIdentity(), hasArgs: task.args !== undefined, status, message,
+      ...(status === "finished" ? { doneCount: task.doneCount } : {}),
     } satisfies WorkflowRunEntry);
   }
 
@@ -4208,7 +4227,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
       let replay: WorkflowJournalEntry[] | undefined;
       if (resumeFrom) {
         try {
-          replay = readJournal(resumeFrom.journalPath, "resume");
+          replay = readJournal(resumeFrom.journalPath, "resume", workflowDoneCount(ctx, resumeFrom.runId));
         } catch {
           return errorResult("Cannot safely resume this workflow. Check its journal or omit resumeFromRunId to run from scratch.");
         }

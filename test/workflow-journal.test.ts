@@ -96,6 +96,27 @@ describe("journal files", () => {
     expect(readJournal(join(dir, "nope.jsonl"))).toEqual([]);
   });
 
+  it("refuses missing, empty and shortened journals when completed answers are known", () => {
+    const path = join(dir, "lost.jsonl");
+    expect(readJournal(path, "resume", 0)).toEqual([]);
+    expect(() => readJournal(path, "resume", 1)).toThrow();
+    writeFileSync(path, "");
+    expect(() => readJournal(path, "resume", 1)).toThrow();
+    appendJournal(path, { index: 0, key: "a", after: 0, ok: true, text: "" });
+    appendJournal(path, { index: 1, key: "b", after: 0, ok: false });
+    expect(readJournal(path, "resume", 1)).toHaveLength(2);
+    expect(() => readJournal(path, "resume", 2)).toThrow();
+  });
+
+  it("distinguishes an empty answer from a lost answer", () => {
+    const path = join(dir, "lost-answer.jsonl");
+    const entry = { index: 0, key: "a", after: 0, ok: true };
+    appendJournal(path, entry);
+    expect(() => readJournal(path, "resume")).toThrow();
+    writeFileSync(path, JSON.stringify({ ...entry, text: "" }));
+    expect(readJournal(path, "resume")[0].text).toBe("");
+  });
+
   it("keeps the entries before a truncated final line", () => {
     // The file is appended to while agents settle, so a killed run routinely
     // leaves a half-written line. Everything before it is still good.
@@ -115,10 +136,10 @@ describe("journal files", () => {
 
   it("does not silently replay mixed or incomplete records", () => {
     const path = join(dir, "mixed.jsonl");
-    const first = { index: 0, key: "k", ok: true };
+    const first = { index: 0, key: "k", ok: true, text: "a" };
     appendJournal(path, first);
     expect(readJournal(path, "resume")).toEqual([first]);
-    appendJournal(path, { index: 1, key: "b", after: 1, ok: true });
+    appendJournal(path, { index: 1, key: "b", after: 1, ok: true, text: "b" });
     expect(() => readJournal(path, "resume")).toThrow();
     writeFileSync(path, JSON.stringify(first) + "\n{");
     expect(() => readJournal(path, "resume")).toThrow();

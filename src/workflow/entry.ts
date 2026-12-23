@@ -29,6 +29,8 @@ export interface WorkflowRunEntry {
   writer: ProcessIdentity;
   hasArgs: boolean;
   status: "running" | "stopped" | "finished";
+  /** Saved independently of the journal so a missing final answer is detectable after reload. */
+  doneCount?: number;
   message?: OutboxMessage;
 }
 

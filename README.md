@@ -269,7 +269,8 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
 - In workflows, `agent(prompt, { resume: label })` continues a child of the same run the same way, also after its record
   was evicted. `resumeFromRunId` finds a run of the same session after a restart or `/resume` by its files, and a child
   it replays from the journal can still be continued with `agent({ resume })`: the journal records which agent
-  produced each answer.
+  produced each answer. Resume stops before launch if the journal is damaged or missing a known successful
+  answer. Check prior work before [starting the workflow again](docs/workflows.md).
 
 ### Switching sessions
 

@@ -7,14 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **Delegation guidance.** The full `Agent` description asks the parent to specify the intended behavior and how to verify a known fix. The child chooses the implementation.
-
-### Fixed
-
-- **Subagent orchestration and recovery.** Startup delivers pending results with the prompt. Agents keep earlier reports and answers on the final allowed turn. Workflow resume reuses independent successes and reads older journals. Stopped workflows include full finished answers. Child tool selection, project settings and isolated checkout recovery now respect their original scope ([#28](https://github.com/opensec-git/opensec-pi-subagents/pull/28) — thanks [@Kushalkhemka](https://github.com/Kushalkhemka)).
-
 ## [0.23.0] - 2026-12-23
 
 This release brings the orchestration changes to users upgrading from public 0.21.1, including the
@@ -29,7 +21,7 @@ four fields per agent and separate lines for active and pending workflows.
 
 - **Fast workflow results.** The parent allows up to 25 ms per launch batch for quick scripts to deliver their results before its next model request. Starting a child ends the wait for that workflow.
 - **Full answers in completion notifications.** Parents receive complete background answers, including grouped and restored results, and full workflow return values. Terminal previews stay compact. Use `get_subagent_result` to recover a prior answer or inspect its transcript.
-- **Delegation guidance.** The parent can choose between reusing a conversation and seeking an independent result. User constraints also apply to retries. Workflow launch messages direct the parent to rely on completion notifications and avoid rerunning a workflow to wait. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
+- **Delegation guidance.** The parent can reuse a conversation or seek an independent result. For a known fix, it specifies the intended behavior and how to verify it. The child chooses the implementation. User constraints also apply to retries. Workflow launch messages direct the parent to rely on completion notifications and avoid rerunning a workflow to wait. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
 - **Workflow reference.** The tool includes a runnable example, the script API and a pointer to the installed guide for longer recipes. Workflow guidance consistently asks for explicit opt-in.
 - **Compact agent listing.** Each row shows ID, type, status and latest task. Supplied descriptions retain their full length. Pending notifications and unavailable sessions are marked inline. Consumers parsing the old prose should switch to the four pipe-separated fields.
 
@@ -37,6 +29,8 @@ four fields per agent and separate lines for active and pending workflows.
 
 ### Fixed
 
+- **Workflow resume.** A missing or incomplete journal can no longer silently repeat known successful calls. Pi checks saved success counts even after a restart and rejects records missing an answer. Failed calls remain eligible for retry.
+- **Subagent orchestration and recovery.** Startup delivers pending results with the prompt. Agents keep earlier reports and answers on the final allowed turn. Workflow resume reuses independent successes and reads older journals. Stopped workflows include full finished answers. Child tool selection, project settings and isolated checkout recovery now respect their original scope ([#28](https://github.com/opensec-git/opensec-pi-subagents/pull/28) — thanks [@Kushalkhemka](https://github.com/Kushalkhemka)).
 - **Child prompts.** Append-mode agents use their own skills, model and working directory once. Parent instructions and trailing policy sections are preserved ([upstream #502](https://github.com/tintinweb/pi-subagents/pull/502) — thanks [@tintinweb](https://github.com/tintinweb)).
 - **Provider registrations.** Loading child extensions no longer replaces an existing parent provider or virtual model. Registrations from excluded extensions are discarded ([upstream #492](https://github.com/tintinweb/pi-subagents/pull/492) — thanks [@Anatidaephobic](https://github.com/Anatidaephobic)).
 - **Result tracking.** `get_subagent_result` returns the internal agent ID and status in `details` for live and saved records so hosts can track completion after a direct read ([upstream #489](https://github.com/tintinweb/pi-subagents/pull/489) — thanks [@tjedrowald](https://github.com/tjedrowald)).

@@ -124,6 +124,16 @@ describe("interrupted workflow recovery", () => {
     expect(await c.lifecycle.get("before_agent_start")({}, ctx())).toBeUndefined();
   });
 
+  it("does not suggest replay when a valid answer is followed by a broken record", async () => {
+    const dir = sessionTaskDir(ctx().cwd, "s1");
+    writeFileSync(join(dir, id + ".workflow.js"), "return args;");
+    writeFileSync(join(dir, id + ".workflow.jsonl"), '{"index":0,"key":"q","ok":true,"text":"answer"}\n{');
+    const b = await bootSession([run()]);
+    const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
+    expect(notice.message.content).toContain("No complete replay checkpoint");
+    expect(notice.message.content).not.toContain("resumeFromRunId");
+  });
+
   it("does not suggest replay without a journal, or wake a stopped or foreign workflow", async () => {
     const b = await bootSession([run(), run({ id: "wf_111111111111", owner: "other" }),
       run({ id: "wf_222222222222" }), run({ id: "wf_222222222222", status: "stopped" })]);
