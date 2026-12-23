@@ -59,7 +59,7 @@ export const NESTED_AGENT_ARG_SHAPE: ToolArgShape = {
   multiline: ["prompt"],
   booleans: ["run_in_background", "isolated", "inherit_context"],
   numbers: ["max_turns"],
-  required: ["prompt", "description", "subagent_type"],
+  required: ["prompt"],
 };
 
 export const RESULT_ARG_SHAPE: ToolArgShape = {

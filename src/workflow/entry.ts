@@ -13,9 +13,43 @@
  * session file stores does not depend on the code that draws it.
  */
 
+import type { OutboxMessage } from "../completion-outbox.js";
+import { isOtherLiveProcess, type ProcessIdentity } from "../process-identity.js";
 import type { WorkflowMeta } from "./meta.js";
 import type { WorkflowEntry, WorkflowRunStatus } from "./progress.js";
-import type { WorkflowTask } from "./task.js";
+import { WORKFLOW_RUN_ID, type WorkflowTask } from "./task.js";
+
+/** Separate from the UI card. Keep only what the owning parent needs after restart. */
+export const WORKFLOW_RUN_ENTRY = "subagents:workflow-run";
+
+export interface WorkflowRunEntry {
+  id: string;
+  owner: string;
+  name: string;
+  writer: ProcessIdentity;
+  hasArgs: boolean;
+  status: "running" | "stopped" | "finished";
+  message?: OutboxMessage;
+}
+
+export function pendingWorkflowRuns(entries: readonly unknown[], owner: string): WorkflowRunEntry[] {
+  const pending = new Map<string, WorkflowRunEntry>();
+  for (const entry of entries) {
+    const e = entry as { type?: string; customType?: string; data?: { ids?: unknown } } | null;
+    if (e?.type !== "custom" || !e.data) continue;
+    if (e.customType === WORKFLOW_RUN_ENTRY) {
+      const run = e.data as WorkflowRunEntry;
+      if (run.owner !== owner || typeof run.id !== "string" || !WORKFLOW_RUN_ID.test(run.id)) continue;
+      pending.delete(run.id);
+      if (run.status === "running" || (run.status === "finished" && typeof run.message?.content === "string" && run.message.details?.id === run.id)) {
+        pending.set(run.id, run);
+      }
+    } else if (e.customType === "subagents:delivered" && Array.isArray(e.data.ids)) {
+      for (const id of e.data.ids) pending.delete(id);
+    }
+  }
+  return [...pending.values()].filter(run => !isOtherLiveProcess(run.writer));
+}
 
 /** `customType` of the session entry a flag-launched workflow renders through. */
 export const WORKFLOW_ENTRY_TYPE = "subagents:workflow";

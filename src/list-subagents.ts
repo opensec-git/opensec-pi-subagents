@@ -102,8 +102,9 @@ function cell(value: string): string {
 function row(a: ListedAgent): string {
   let status = a.stopping ? "stopping" : a.status;
   if (!isRunningEntry(a)) {
-    if (a.status === "stopped" && a.stopCause === "session-end") status = "interrupted";
-    if (a.status === "stopped" && a.stopCause === "parent") status = "stopped by parent";
+    if (a.status === "stopped") {
+      status = a.stopCause === "session-end" ? "interrupted" : a.stopCause === "parent" ? "stopped by parent" : "stopped by user";
+    }
     if (a.status === "steered") status = "finished at turn limit";
     if (a.status === "aborted") status = "aborted at turn limit";
     if (a.resumable === false) status += " (no resume)";

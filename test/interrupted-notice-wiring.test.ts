@@ -15,6 +15,7 @@ vi.mock("../src/mention-clone.js", () => ({ runMentionClone: vi.fn() }));
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension, { crashedAgentsFromEntries, formatInterruptedNotice, interruptedAgentsFromEntries } from "../src/index.js";
+import { sessionTaskDir } from "../src/output-file.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
@@ -101,6 +102,53 @@ async function quit(b: any) {
   booted.splice(booted.indexOf(b.lifecycle), 1);
   delete (globalThis as any)[MANAGER_KEY];
 }
+
+describe("interrupted workflow recovery", () => {
+  const id = "wf_0123456789ab";
+  const run = (data: object = {}) => ({
+    type: "custom", customType: "subagents:workflow-run",
+    data: { id, owner: "s1", name: "audit", status: "running", hasArgs: true, ...data },
+  });
+
+  it("names the interrupted run only once and reminds the parent to provide inputs", async () => {
+    const dir = sessionTaskDir(ctx().cwd, "s1");
+    writeFileSync(join(dir, id + ".workflow.js"), "return args;");
+    writeFileSync(join(dir, id + ".workflow.jsonl"), JSON.stringify({ index: 0, key: "q", ok: true, text: "answer" }));
+    const entries = [run()];
+    const b = await bootSession(entries);
+    const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
+    expect(notice.message.content).toContain(`resumeFromRunId: "${id}" and the original args`);
+    expect(runAgent).not.toHaveBeenCalled();
+    crash(b);
+    const c = await bootSession([...entries, ...entriesOf(b.pi)]);
+    expect(await c.lifecycle.get("before_agent_start")({}, ctx())).toBeUndefined();
+  });
+
+  it("does not suggest replay without a journal, or wake a stopped or foreign workflow", async () => {
+    const b = await bootSession([run(), run({ id: "wf_111111111111", owner: "other" }),
+      run({ id: "wf_222222222222" }), run({ id: "wf_222222222222", status: "stopped" })]);
+    const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
+    expect(notice.message.details.ids).toEqual([id]);
+    expect(notice.message.content).toContain("No complete replay checkpoint");
+    expect(notice.message.content).not.toContain("resumeFromRunId");
+  });
+
+  it("restores the full result of a settled workflow after a failed send without rerunning it", async () => {
+    const content = "answer".repeat(4000);
+    const branch = [run(), run({ status: "finished", message: { content, details: { id } } })];
+    const b = await bootSession(branch);
+    const end = { message: { role: "assistant", stopReason: "stop" } };
+    b.pi.sendMessage.mockImplementationOnce(() => { throw new Error("busy"); });
+    await b.lifecycle.get("turn_end")(end);
+    crash(b);
+    const c = await bootSession([...branch, ...entriesOf(b.pi)]);
+    expect(await c.lifecycle.get("before_agent_start")({}, ctx())).toBeUndefined();
+    await c.lifecycle.get("turn_end")(end);
+    expect(c.pi.sendMessage.mock.calls[0][0].content).toBe(content);
+    expect(c.pi.appendEntry).toHaveBeenCalledWith("subagents:delivered", expect.objectContaining({ ids: [id] }));
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+});
 
 describe("an agent interrupted by its session's end", () => {
   it("is recorded with stopCause session-end, on the record and in its resume state", async () => {
@@ -189,6 +237,25 @@ describe("an agent the process died under (0.20.10)", () => {
   const parent = () => join(process.cwd(), "parent-session.jsonl");
   /** The main session's ctx, as Pi hands it to a tool: it names the session file. */
   const pctx = () => ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => [], getSessionFile: () => parent() } });
+
+  it("names an interrupted queued job without inventing a checkpoint", async () => {
+    hermetic?.restore();
+    hermetic = hermeticDir({ settings: { outputTranscript: false, maxConcurrent: 1 } });
+    runUntilAborted(sessionPath());
+    const first = await bootSession([], parent());
+    await spawn(first, "busy", pctx());
+    const id = await spawn(first, "audit", pctx());
+    const branch = entriesOf(first.pi);
+    const queued = branch.find((e: any) => e.customType === "subagents:running" && e.data.id === id) as any;
+    expect(queued.data.queued).toBe(true);
+    crash(first);
+    vi.mocked(runAgent).mockClear();
+    const b = await bootSession(branch, parent());
+    const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
+    expect(notice.message.content).toContain(`${queued.data.shortId} (Explore, no checkpoint, cannot resume)`);
+    expect(notice.message.content).toContain("resume with Agent");
+    expect(runAgent).not.toHaveBeenCalled();
+  });
 
   it("is named once to the next start, recorded as interrupted, and resumable by its id", async () => {
     const file = sessionPath();
@@ -350,7 +417,7 @@ describe("the texts the parent reads", () => {
     expect(agent.parameters.properties.resume.description).toContain("Finished, stopped and failed agents stay resumable, with their context");
   });
 
-  it("a background notification of a stopped run carries the resume hint", async () => {
+  it("a user stop still reports the outcome without prompting a resume", async () => {
     const file = sessionPath();
     runUntilAborted(file);
     const b = await bootSession();
@@ -360,6 +427,7 @@ describe("the texts the parent reads", () => {
     b.lifecycle.get("turn_end")?.({ type: "turn_end", message: { role: "assistant", stopReason: "stop" } });
     await new Promise((r) => setTimeout(r, 300)); // past the notification hold
     const sent: string[] = b.pi.sendMessage.mock.calls.map((c: any[]) => String(c[0]?.content ?? ""));
-    expect(sent.join("\n")).toContain(`<resume>It keeps its context: pass river1 as \`resume\``);
+    expect(sent.join("\n")).toContain("STOPPED BY THE USER");
+    expect(sent.join("\n")).not.toContain("<resume>");
   });
 });

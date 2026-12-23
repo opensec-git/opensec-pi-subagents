@@ -93,6 +93,8 @@ When a background agent (or workflow) finishes, the main session is notified, as
 - If you interrupt the parent (`Esc`), what was waiting is kept and delivered once the interrupted turn has stopped,
   starting a turn.
 - Reading a result with `get_subagent_result` (or the RPC `consume`) before the notification is sent suppresses it.
+- A failed send stays pending until the next delivery boundary. Reopening the same saved session restores
+  unacknowledged results. If Pi exits between accepting a message and saving its receipt, the message can repeat.
 - The parent receives each agent’s full answer in `<result>`, including grouped completions. The notification also
   reports the answer’s byte count, model and thinking level when available. The terminal shows a compact preview.
   An interrupted run includes the available text and its status. Large answers count toward the parent’s context window.
@@ -140,8 +142,8 @@ as an error result (`isError`), not as a completed task: the foreground `Agent` 
 - A run the user stopped says so (`Agent was stopped by the user …`, `STOPPED BY THE USER`). A run the end of the parent
   session interrupted (quit, `pi -p` exiting after a provider error, SIGTERM) says that instead (`interrupted when the
   parent session ended`, recorded as `stopCause: "session-end"`), and that the agent can be resumed.
-- Background notifications of failed, stopped and aborted runs end with `<resume>`, naming the id to pass as `resume`:
-  the agent keeps its context, so it is resumed rather than replaced. Only for agents with a saved session.
+- A failed, turn-limited or interrupted agent with a saved session can include a `<resume>` hint.
+  A deliberate stop suppresses that suggestion. Manual resume stays available when a session exists.
 - Weak models' malformed tool arguments are repaired before Pi validates them: the arguments object sent as a JSON
   string or stuffed into one field, arrays for strings, `null` optional fields, `"true"` or `"5"` for booleans and
   numbers, and a missing `subagent_type` (the default type, under the `fallbackSubagent` policy). A missing prompt is
@@ -255,9 +257,10 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
 - What survives a restart, `/resume`, `/fork` or `/reload`: finished, stopped and failed agents of that session (on its
   branch, for a fork) stay resumable by the model and by `@handle`. Agents still running when the session ended are
   named once, by id, in a notice ahead of the first prompt of the next start of that session (`pi -p --session-id`,
-  `/resume`), which says to resume them with `Agent({ resume })`; a `subagents:interrupted-notice` entry records it. That holds after a crash too: each run writes a `subagents:running` entry, and one no final record answers is recorded as interrupted at the next start. `/new` starts with none. Nested agents and workflow children are
+  `/resume`). A queued task that never acquired a checkpoint is identified as unavailable for resume.
+  The notice also covers crashes. Recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
   rebuilt too (their resume state is written to the parent session as `subagents:resume` entries, one small entry per
-  settled child): a nested agent stays resumable by the agent that owns it, once that agent is resumed under its id.
+  settled child). Only the owning agent can continue its nested child, using just `resume` and `prompt`.
 - In workflows, `agent(prompt, { resume: label })` continues a child of the same run the same way, also after its record
   was evicted. `resumeFromRunId` finds a run of the same session after a restart or `/resume` by its files, and a child
   it replays from the journal can still be continued with `agent({ resume })`: the journal records which agent
@@ -418,7 +421,7 @@ Top-level follow-ups accept just `Agent({ resume, prompt })`. Nested calls still
 | `run_in_background` | boolean | no | Defaults to `true` (`backgroundByDefault`); `false` blocks and returns the result inline. |
 | `resume` | string | no | Id or handle of an earlier agent to continue (see [Resuming agents](#resuming-agents)). |
 | `isolated` | boolean | no | No extension or MCP tools, skills or nested agents. Not a sandbox. |
-| `inherit_context` | boolean | no | Fork the parent conversation into the agent. Default `false`. |
+| `inherit_context` | boolean | no | Share the active summary and retained user and assistant text, excluding tool output. Default `false`. |
 | `model` | string | conditional (`allowModelOverride`) | `provider/modelId` or a short name such as `haiku`. |
 | `thinking` | string | conditional (`allowModelOverride`) | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. |
 | `isolation` | `"off"` \| `"worktree"` | conditional (`worktreeIsolation`) | `worktree` runs the agent in a temporary git worktree; `off` (the default) does not. |

@@ -7,7 +7,7 @@
  * getBranch() call the function actually reads.
  */
 
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { buildParentContext, extractText } from "../src/context.js";
 
@@ -48,6 +48,24 @@ describe("extractText", () => {
 });
 
 describe("buildParentContext", () => {
+  it("inherits only the active summary and retained turns after multiple compactions and a branch change", () => {
+    const sessionManager = SessionManager.inMemory();
+    const add = (content: string) => sessionManager.appendMessage({ role: "user", content, timestamp: Date.now() });
+    add("x".repeat(20_000));
+    const old = add("old turn");
+    sessionManager.appendCompaction("obsolete summary", old, 5000);
+    const kept = add("still relevant");
+    const tip = sessionManager.appendCompaction("current decisions", kept, 5000);
+    add("other branch");
+    sessionManager.branch(tip);
+    add("current goal");
+    const text = buildParentContext({ sessionManager } as unknown as ExtensionContext);
+    expect(text).toContain("[Summary]: current decisions");
+    expect(text).toContain("[User]: still relevant");
+    expect(text).toContain("[User]: current goal");
+    expect(text).not.toMatch(/xxxx|obsolete summary|other branch|old turn/);
+  });
+
   it("returns empty string for an empty branch", () => {
     expect(buildParentContext(makeCtx([]))).toBe("");
   });

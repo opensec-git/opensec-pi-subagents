@@ -362,7 +362,8 @@ describe("child-safe nested Agent tools", () => {
     vi.mocked(manager.resume).mockResolvedValue({ id: "gone-own", status: "completed", result: "again" } as any);
     const [agent] = tools();
 
-    const own = await execute(agent, { resume: "gone-own", subagent_type: "scout", description: "r", prompt: "Continue" });
+    expect(agent.parameters.required).toEqual(["prompt"]);
+    const own = await execute(agent, { resume: "gone-own", prompt: "Continue" });
     expect(own.isError).toBe(false);
     expect(own.content[0].text).toContain("again");
     expect(manager.resume).toHaveBeenCalledWith(
@@ -370,9 +371,17 @@ describe("child-safe nested Agent tools", () => {
     );
 
     vi.mocked(manager.resume).mockClear();
-    const foreign = await execute(agent, { resume: "gone-foreign", subagent_type: "scout", description: "r", prompt: "Continue" });
+    const foreign = await execute(agent, { resume: "gone-foreign", prompt: "Continue" });
     expect(foreign.isError).toBe(true);
     expect(manager.resume).not.toHaveBeenCalled();
+  });
+
+  it("still requires a type and label for a new child", async () => {
+    const [agent] = tools();
+    const result = await execute(agent, { prompt: "Check" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("description and subagent_type");
+    expect(manager.spawn).not.toHaveBeenCalled();
   });
 
   it("reports why a resume was refused", async () => {

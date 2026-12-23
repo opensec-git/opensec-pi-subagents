@@ -45,9 +45,10 @@ export class CompletionOutbox {
 
   constructor(
     /** Delivers one message as a steer that triggers a turn when the parent is idle. */
-    private send: (message: OutboxMessage) => void,
+    private send: (message: OutboxMessage) => undefined | false,
     /** Whether the parent has a run in flight, so a `turn_end` is coming. */
     private parentRunning: () => boolean,
+    private accepted?: (ids: string[]) => void,
   ) {}
 
   /** A newer completion of the same agent (a resume) replaces its pending one. */
@@ -70,16 +71,11 @@ export class CompletionOutbox {
     if (stopReason !== "aborted" && stopReason !== "error") this.flush();
   }
 
-  /** The agent's result was read: it must not also be notified. */
-  /** Deliver just the previous run before its id is reused by a resume. */
-  deliverPending(id: string): void {
+  /** Do not let a resume overwrite a completion the parent could not accept. */
+  deliverPending(id: string): boolean {
     const item = this.idToItem.get(id);
-    if (!item) return;
-    const message = item.build([id]);
-    try {
-      this.send(message);
-      this.cancel(id);
-    } catch { /* leave it pending for the next flush */ }
+    if (!item) return true;
+    return this.handoff([[item, [id]]], true) !== undefined;
   }
 
   cancel(id: string): void {
@@ -136,22 +132,33 @@ export class CompletionOutbox {
    * (from upstream pi-subagents 0.26.3, #452).
    */
   take(): OutboxMessage | undefined {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
-    if (this.items.length === 0) return;
-    const items = this.items;
-    this.items = [];
-    this.idToItem.clear();
-    const messages = items.map(item => item.build(item.ids));
-    return messages.length > 0 ? combine(messages) : undefined;
+    return this.flush(false);
   }
 
-  private flush(): void {
-    const message = this.take();
-    if (!message) return;
-    // A send from a timer can outlive the session it was meant for (pi -p
-    // tearing down): pi throws on the stale context, and nothing is left to tell.
-    try { this.send(message); } catch { /* stale context */ }
+  private flush(send = true): OutboxMessage | undefined {
+    this.disarm();
+    if (!this.items.length) return undefined;
+    return this.handoff(this.items.map(item => [item, [...item.ids]]), send);
+  }
+
+  private handoff(batch: [OutboxItem, string[]][], send: boolean): OutboxMessage | undefined {
+    const message = combine(batch.map(([item, ids]) => item.build(ids)));
+    if (send) {
+      try {
+        if (this.send(message) === false) return undefined;
+      } catch { return undefined; } // Retry at the next boundary, never in a loop.
+    }
+    // The host can enqueue a newer run synchronously during send.
+    const delivered: string[] = [];
+    for (const [item, ids] of batch) {
+      for (const id of ids) {
+        if (this.idToItem.get(id) !== item) continue;
+        this.cancel(id);
+        delivered.push(id);
+      }
+    }
+    if (delivered.length) this.accepted?.(delivered);
+    return message;
   }
 }
 

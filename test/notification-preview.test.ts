@@ -68,13 +68,15 @@ describe("complete answers in notifications", () => {
   it("sends the full escaped answer and keeps the UI preview small", async () => {
     vi.useFakeTimers();
     mockAnswers();
-    const b = await boot();
+    const b = await boot({ outputTranscript: true });
     await spawn(b, b.parentCtx, "alpha");
     await vi.advanceTimersByTimeAsync(1_000);
     turnEnd(b);
 
     const [content] = sentContents(b);
     expectAnswer(content, "alpha");
+    expect(content).toContain("<output-file>");
+    expect(content).not.toContain("Full transcript available at:");
     expect(b.pi.sendMessage.mock.calls[0][0].details.resultPreview).toBe(answer("alpha").slice(0, 500) + "…");
   });
 
@@ -97,7 +99,16 @@ describe("complete answers in notifications", () => {
     const result = "x".repeat(25_000) + "\nfinal finding";
     const entry = { type: "custom", customType: RECORD_ENTRY_TYPE, data: { id: "saved", pending: true, result } };
     const b = await boot({}, [entry]);
+    const receipts = () => b.pi.appendEntry.mock.calls.filter(([key]) => key === "subagents:delivered");
+    expect(receipts()).toHaveLength(0);
+    b.pi.sendMessage.mockImplementationOnce(() => { throw new Error("busy"); });
     turnEnd(b);
+    expect(receipts()).toHaveLength(0);
+    turnEnd(b);
+    expect(receipts()).toHaveLength(1);
+    turnEnd(b);
+    expect(sentContents(b)).toHaveLength(2);
+    expect(sentContents(b)[1]).toEqual(sentContents(b)[0]);
     expect(sentContents(b)[0]).toContain(`<result>${result}</result>`);
   });
 });

@@ -229,8 +229,8 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       "Only use agent types allowed by this parent agent; nesting is depth-limited. Background children report back before you return, so wait for their results before giving a final answer.",
     parameters: Type.Object({
       prompt: Type.String({ description: "Self-contained task for the nested agent." }),
-      description: Type.String({ description: "A concise label that distinguishes this assignment." }),
-      subagent_type: Type.String({ description: `Allowed nested agent type. Available: ${availableIn(loadRegistry()).join(", ") || "none"}.` }),
+      description: Type.Optional(Type.String({ description: "Task label for a new child." })),
+      subagent_type: Type.Optional(Type.String({ description: `New child type. Available: ${availableIn(loadRegistry()).join(", ") || "none"}.` })),
       // Offered only under `allowModelOverride`; otherwise a nested child runs
       // on its parent agent's model and thinking level, or its agent file's.
       ...(isModelOverrideAllowed()
@@ -245,7 +245,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true to run it alongside your work. Unread results return to you before your run ends.",
         }),
       ),
-      resume: Type.Optional(Type.String({ description: "Continue this parent’s finished child by ID. Nested calls still require description and subagent_type." })),
+      resume: Type.Optional(Type.String({ description: "Continue this parent’s finished child with just its ID and prompt." })),
       isolated: Type.Optional(Type.Boolean()),
       inherit_context: Type.Optional(Type.Boolean()),
       ...isolationParam(isWorktreeIsolationEnabled()),
@@ -279,6 +279,9 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           : textResult(`Nested agent "${params.resume}" is still running — it can only be resumed once its current run finishes.`, true);
       }
 
+      if (!params.description?.trim() || !params.subagent_type?.trim()) {
+        return textResult("A new nested agent requires description and subagent_type. To continue a child, use resume and prompt.", true);
+      }
       if (context.depth >= context.maxSubagentDepth) {
         return textResult(
           `Nested subagent call blocked (depth=${context.depth}, max=${context.maxSubagentDepth}). Complete the task directly.`,

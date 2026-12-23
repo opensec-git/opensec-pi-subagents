@@ -22,7 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Top-level resumes.** The tool schema accepts just `resume` and `prompt`. Starting a new agent still requires a description.
+- **Result delivery.** Failed sends retain the full answer. Saved sessions recover pending agent and workflow results until handoff or explicit read. Notifications list the transcript path once.
+- **Interrupted work.** Recovery distinguishes interrupted workflows, queued jobs without checkpoints and deliberate stops. User stops no longer suggest continuation.
+- **Context inheritance.** Use Pi’s active conversation after compaction so discarded text stays out of new agents.
+- **Follow-ups.** Both top-level agents and owned nested children accept just `resume` and `prompt`. Failed steers and workflow result lookups explain the appropriate next action.
 - **Read-only preset.** The manual wizard excludes Bash and disables extensions for new read-only agents. The generation prompt recommends the same settings.
 - **Orchestration guidance.** Clarify when to wait for notifications, how to launch parallel calls, which jobs count as running and where workflow replay stops after a failure.
 - **Resume labels and queue timing.** An omitted description picks up the new assignment. A queued resume counts time from the new request.

@@ -82,7 +82,7 @@ import { renderWorkflowCard, renderWorkflowEntryCard } from "./ui/workflow-card.
 import { openWorkflowFromFleet, showWorkflowsMenu, type WorkflowMenuDeps } from "./ui/workflow-menu.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, PendingUsagePool, toReportedUsage } from "./usage.js";
 import { decideWorkflowCollision, FOREIGN_WORKFLOW_TOOL_NAMES } from "./workflow/collisions.js";
-import { WORKFLOW_ENTRY_TYPE, type WorkflowEntryData, workflowEntryData } from "./workflow/entry.js";
+import { pendingWorkflowRuns, WORKFLOW_ENTRY_TYPE, WORKFLOW_RUN_ENTRY, type WorkflowEntryData, type WorkflowRunEntry, workflowEntryData } from "./workflow/entry.js";
 import { createWorkflowHost } from "./workflow/host.js";
 import { appendJournal, readJournal, type WorkflowJournalEntry } from "./workflow/journal.js";
 import { extractMeta, type WorkflowMeta, workflowCallName } from "./workflow/meta.js";
@@ -330,7 +330,7 @@ const DELIVERED_ENTRY_TYPE = "subagents:delivered";
 
 /**
  * A top-level agent's `subagents:record` entry. `pending`: its session has not
- * been notified yet — it finished while another session was open — and
+ * accepted the notification yet and
  * delivers the notification when it starts; the extra figures let it render
  * one from the entry alone.
  */
@@ -338,11 +338,12 @@ function recordEntryData(record: AgentRecord, pending = false): Record<string, u
   return {
     id: record.id, shortId: record.shortId, type: record.type, description: record.description,
     status: record.status, result: record.result, error: record.error,
+    ...(record.stopCause === "session-end" && !record.sessionFile ? { noCheckpoint: true } : {}),
     ...(record.status === "stopped" && record.stopCause ? { stopCause: record.stopCause } : {}),
     startedAt: record.startedAt, completedAt: record.completedAt,
     resume: resumeStateOf(record),
     ...(pending
-      ? { pending: true, handle: record.handle, alias: record.alias, toolUses: record.toolUses, lifetimeUsage: { ...record.lifetimeUsage }, outputFile: record.outputFile, toolCallId: record.toolCallId }
+      ? { pending: true, owner: record.ownerSession, handle: record.handle, alias: record.alias, toolUses: record.toolUses, lifetimeUsage: { ...record.lifetimeUsage }, outputFile: record.outputFile, toolCallId: record.toolCallId }
       : {}),
   };
 }
@@ -358,12 +359,16 @@ function resumeEntryData(record: AgentRecord): { resume: ReturnType<typeof resum
  * `subagents:delivered` entry covers, in order, as record-shaped objects a
  * notification can be rendered from.
  */
-export function pendingResultsFromEntries(entries: readonly unknown[]): AgentRecord[] {
+export function pendingResultsFromEntries(entries: readonly unknown[], owner?: string): AgentRecord[] {
   const pending = new Map<string, AgentRecord>();
   for (const entry of entries) {
     const e = entry as { type?: unknown; customType?: unknown; data?: Record<string, unknown> } | null;
     if (e?.type !== "custom" || !e.data) continue;
-    if (e.customType === RECORD_ENTRY_TYPE && e.data.pending === true && typeof e.data.id === "string") {
+    if (e.customType === RECORD_ENTRY_TYPE && typeof e.data.id === "string") {
+      if (e.data.pending !== true || (owner && e.data.owner && owner !== e.data.owner)) {
+        pending.delete(e.data.id);
+        continue;
+      }
       const d = e.data;
       pending.set(d.id as string, {
         id: d.id as string,
@@ -386,7 +391,12 @@ export function pendingResultsFromEntries(entries: readonly unknown[]): AgentRec
         toolCallId: typeof d.toolCallId === "string" ? d.toolCallId : undefined,
       });
     } else if (e.customType === DELIVERED_ENTRY_TYPE && Array.isArray(e.data.ids)) {
-      for (const id of e.data.ids) if (typeof id === "string") pending.delete(id);
+      const starts = e.data.starts as Record<string, unknown> | undefined;
+      for (const id of e.data.ids) {
+        if (typeof id !== "string") continue;
+        // Legacy receipts only carried IDs. A delayed receipt must not clear a newer run.
+        if (starts?.[id] === undefined || starts[id] === pending.get(id)?.startedAt) pending.delete(id);
+      }
     }
   }
   return [...pending.values()];
@@ -397,6 +407,7 @@ const INTERRUPTED_NOTICE_ENTRY_TYPE = "subagents:interrupted-notice";
 
 /** An agent the parent session's end interrupted, as the restart notice names it. */
 export interface InterruptedAgent {
+  noCheckpoint?: boolean;
   id: string;
   shortId?: string;
   type: string;
@@ -421,7 +432,9 @@ export function interruptedAgentsFromEntries(entries: readonly unknown[]): Inter
       const cause = d.stopCause ?? resume?.stopCause;
       interrupted.delete(d.id as string);
       if (d.status === "stopped" && cause === "session-end" && typeof resume?.sessionFile === "string") {
-        interrupted.set(d.id as string, { id: d.id as string, shortId: validShortId(resume.shortId), type: String(d.type ?? ""), description: String(d.description ?? "") });
+        interrupted.set(e.data.id, { id: e.data.id, shortId: validShortId(resume.shortId), type: String(d.type ?? ""), description: String(d.description ?? "") });
+      } else if (d.noCheckpoint === true && cause === "session-end" && d.status === "stopped") {
+        interrupted.set(e.data.id, { id: e.data.id, shortId: validShortId(d.shortId), type: String(d.type ?? ""), description: String(d.description ?? ""), noCheckpoint: true });
       }
     } else if (e.customType === INTERRUPTED_NOTICE_ENTRY_TYPE && Array.isArray(e.data.ids)) {
       for (const id of e.data.ids) if (typeof id === "string") interrupted.delete(id);
@@ -464,12 +477,15 @@ export function crashedAgentsFromEntries(
     if (e?.type !== "custom" || !e.data || typeof e.data.id !== "string") continue;
     if (e.customType === RECORD_ENTRY_TYPE) running.delete(e.data.id);
     else if (e.customType === RUNNING_ENTRY_TYPE && e.data.owner === owner
-      && typeof (e.data.resume as { sessionFile?: unknown } | undefined)?.sessionFile === "string") {
+      && (e.data.queued === true || typeof (e.data.resume as { sessionFile?: unknown } | undefined)?.sessionFile === "string")) {
       if (writerAlive(e.data.writer)) running.delete(e.data.id);
       else running.set(e.data.id, e.data);
     }
   }
   return [...running.values()].map((d) => {
+    if (d.queued && !d.resume) {
+      return { id: d.id, shortId: d.shortId, type: d.type, description: d.description, status: "stopped", stopCause: "session-end", noCheckpoint: true };
+    }
     const resume = d.resume as { sessionFile: string };
     let completedAt = typeof d.startedAt === "number" ? d.startedAt : 0;
     try { completedAt = Math.max(completedAt, statSync(resume.sessionFile).mtimeMs); } catch { /* gone: keep the start */ }
@@ -486,6 +502,11 @@ export function crashedAgentsFromEntries(
  * agents the session's end interrupted, and that they are resumed, not replaced.
  */
 export function formatInterruptedNotice(agents: readonly InterruptedAgent[]): string {
+  if (agents.some(a => a.noCheckpoint)) {
+    return ["<interrupted-agents>", "Session interrupted. Only agents with a checkpoint can resume.",
+      ...agents.map(a => `- ${a.shortId ?? a.id} (${a.type}${a.noCheckpoint ? ", no checkpoint, cannot resume" : ", resume with Agent({resume, prompt})"}): ${a.description}`),
+      "</interrupted-agents>"].join("\n");
+  }
   const lines = agents.map((a) => `- ${a.shortId ?? a.id} (${a.type}): ${a.description}`);
   return [
     `<interrupted-agents>`,
@@ -852,8 +873,7 @@ export default function (pi: ExtensionAPI) {
   // the result (get_subagent_result, rpc consume) cancels it before it is sent.
   const outbox = new CompletionOutbox(
     (message) => {
-      // A torn-down session cannot take a message (`pi` is stale).
-      if (disposed) return;
+      if (disposed) return false;
       pi.sendMessage<NotificationDetails>({
         customType: "subagent-notification",
         content: message.content,
@@ -864,7 +884,23 @@ export default function (pi: ExtensionAPI) {
     // While the headless hold waits at the run's last boundary the run is over (no signal), but the hold
     // takes what is pending itself: a timer send would land in a queue it cannot see (headless-hold.ts).
     () => holdActive || parentTurnActive(),
+    acknowledge,
   );
+
+  // An explicit read can also consume a result held for a group.
+  const awaitingDelivery = new Map<string, number | undefined>();
+  function acknowledge(ids: string[]): void {
+    const delivered = ids.filter(id => awaitingDelivery.has(id));
+    if (!delivered.length) return;
+    const starts = Object.fromEntries(delivered.map(id => [id, awaitingDelivery.get(id)]));
+    for (const id of delivered) awaitingDelivery.delete(id);
+    writeEntry(currentSession, DELIVERED_ENTRY_TYPE, { ids: delivered, starts });
+  }
+
+  function consumeNotice(id: string): void {
+    outbox.cancel(id);
+    acknowledge([id]);
+  }
   /** Set while the headless hold waits at `agent_before_settle`. */
   let holdActive = false;
 
@@ -888,9 +924,8 @@ export default function (pi: ExtensionAPI) {
     // Built now, so a resume before the send cannot rewrite it. A record that
     // cannot be formatted is skipped, as a failed send always was.
     try {
-      const footer = record.outputFile ? `\nFull transcript available at: ${record.outputFile}` : '';
       const message = {
-        content: formatTaskNotification(record, showCost) + footer,
+        content: formatTaskNotification(record, showCost),
         details: buildNotificationDetails(record, 500, activity),
       };
       outbox.add({ ids: [record.id], build: () => message });
@@ -918,7 +953,7 @@ export default function (pi: ExtensionAPI) {
               : `${unread.length} agent(s) finished`;
 
             const [first, ...rest] = unread;
-            const details = first.details;
+            const details = { ...first.details };
             if (rest.length > 0) details.others = rest.map(m => m.details);
             return {
               content: `Background agent group completed: ${label}\n\n${notifications}`,
@@ -979,6 +1014,7 @@ export default function (pi: ExtensionAPI) {
   let currentSession: string | undefined;
   /** Agents the last end of the current session interrupted, for the next run's notice (see `before_agent_start`). */
   let interruptedNotice: InterruptedAgent[] = [];
+  let interruptedWorkflows: WorkflowRunEntry[] = [];
   const ownedHere = (record: Pick<AgentRecord, "ownerSession">): boolean => record.ownerSession === currentSession;
 
   /**
@@ -1083,7 +1119,8 @@ export default function (pi: ExtensionAPI) {
 
     // Persist final record for cross-extension history reconstruction, and the
     // state needed to resume the agent after a restart or session switch.
-    appendRecordEntry(record);
+    if (!record.resultConsumed) awaitingDelivery.set(record.id, record.startedAt);
+    appendRecordEntry(record, !record.resultConsumed);
 
     // Skip notification if result was already consumed via get_subagent_result
     if (record.resultConsumed) {
@@ -1163,6 +1200,14 @@ export default function (pi: ExtensionAPI) {
     onComplete: onAgentComplete,
     onReference: record => {
       writeEntry(record.ownerSession, REFERENCE_ENTRY, { shortId: record.shortId });
+    },
+    onQueued: record => {
+      if (isTopLevelAgent(record) && record.ownerSession && record.isBackground !== false) {
+        writeEntry(record.ownerSession, RUNNING_ENTRY_TYPE, {
+          id: record.id, shortId: record.shortId, type: record.type, description: record.description,
+          queued: true, startedAt: record.startedAt, owner: record.ownerSession, writer: selfIdentity(), resume: resumeStateOf(record),
+        });
+      }
     },
     onStart: onAgentStart,
     onSession: appendRunningEntry,
@@ -1396,6 +1441,15 @@ export default function (pi: ExtensionAPI) {
     // Results of this session's agents that finished while another session
     // was open, recorded here for delivery now.
     const pendingResults = deliverPendingResults(branch);
+    interruptedWorkflows = [];
+    for (const run of pendingWorkflowRuns(branch, ctx.sessionManager.getSessionId())) {
+      if (workflowTasks.has(run.id)) continue;
+      const message = run.message;
+      if (!message && !isWorkflowsEnabled()) continue;
+      awaitingDelivery.set(run.id, undefined);
+      if (message) outbox.add({ ids: [run.id], build: () => message });
+      else interruptedWorkflows.push(run);
+    }
     // Agents the last end of this session interrupted, named once to the next
     // run so it resumes them rather than starting fresh ones. Not those whose
     // result is about to be delivered, nor any running again (a /reload).
@@ -1431,7 +1485,7 @@ export default function (pi: ExtensionAPI) {
             // has not landed yet.
             if (manager.isRunActive(record.id)) return false;
             record.resultConsumed = true;
-            outbox.cancel(record.id);
+            consumeNotice(record.id);
             groupJoin.remove(record.id);
             return true;
           },
@@ -1789,24 +1843,17 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * Notify this session of its agents that finished while another session was
-   * open (`pending` record entries), once, after this start: a turn follows,
-   * as for any background completion. Marked delivered at once, so a second
-   * start does not repeat it.
+   * Requeue unacknowledged answers for their owning session. They stay
+   * recoverable until a handoff or explicit read writes the receipt.
    */
   function deliverPendingResults(branch: readonly unknown[]): ReturnType<typeof pendingResultsFromEntries> {
-    const pending = pendingResultsFromEntries(branch);
+    const pending = pendingResultsFromEntries(branch, currentSession);
     if (pending.length === 0) return pending;
-    const ids = pending.map(r => r.id);
-    try {
-      pi.appendEntry(DELIVERED_ENTRY_TYPE, { ids });
-    } catch {
-      return pending;
-    }
+    for (const record of pending) awaitingDelivery.set(record.id, record.startedAt);
     // The record still in memory carries more (context, compactions) than its entry.
     const records = pending.map(entry => {
       const live = manager.getRecord(entry.id);
-      return live && manager.isVisible(live) ? live : entry;
+      return live && manager.isVisible(live) && live.startedAt === entry.startedAt ? live : entry;
     });
     // Through the completion outbox, like every other completion: delivered at
     // this session's next boundary (a turn when idle), coalesced with anything
@@ -1829,9 +1876,8 @@ export default function (pi: ExtensionAPI) {
           const [first, ...rest] = unread;
           const details = { ...first.details };
           if (rest.length > 0) details.others = rest.map(p => p.details);
-          const label = unread.length === 1 ? "An agent" : `${unread.length} agents`;
           return {
-            content: `${label} of this session finished while another session was open.\n\n${unread.map(p => p.text).join("\n\n")}`,
+            content: unread.map(p => p.text).join("\n\n"),
             details,
           };
         },
@@ -1932,11 +1978,13 @@ export default function (pi: ExtensionAPI) {
       if (groupJoin.isHeld(record.id)) pending.add(record.id);
     }
     for (const id of pending) {
+      if (awaitingDelivery.has(id)) continue; // Already persisted when it finished.
       const record = manager.getRecord(id);
       if (record && isTopLevelAgent(record) && !record.resultConsumed && !manager.isRunActive(id)) appendRecordEntry(record, true);
     }
     // Neither may fire into a torn-down instance (or hold `pi -p` open).
     outbox.dispose();
+    awaitingDelivery.clear();
     groupJoin.dispose();
     turnGroupSpawns.clear();
     fleet.dispose();
@@ -2261,7 +2309,9 @@ export default function (pi: ExtensionAPI) {
       groupJoin.remove(id);
       sendIndividualNudge(previous);
     }
-    outbox.deliverPending(id);
+    if (!outbox.deliverPending(id)) {
+      throw new Error("Previous answer still pending. Read it with get_subagent_result before resuming.");
+    }
     return {
       onRecord: (rec) => {
         // Assigned unconditionally: the completion notification carries this as
@@ -2385,19 +2435,26 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", () => {
     if (!disposed) reloadCustomAgents(false, true);
     const agents = interruptedNotice;
-    interruptedNotice = [];
-    if (disposed || agents.length === 0) return;
-    try {
-      pi.appendEntry(INTERRUPTED_NOTICE_ENTRY_TYPE, { ids: agents.map((a) => a.id) });
-    } catch {
-      return;
+    const runs = interruptedWorkflows;
+    if (disposed || (!agents.length && !runs.length)) return;
+    const notices = agents.length ? [formatInterruptedNotice(agents)] : [];
+    for (const run of runs) {
+      const files = currentCtx && savedWorkflow(currentCtx, run.id);
+      const action = files?.scriptPath && readJournal(files.journalPath).length
+        ? `Resume with SubagentWorkflow using resumeFromRunId: "${run.id}"${run.hasArgs ? " and the original args" : ""}.`
+        : "No complete replay checkpoint. Check prior work before starting again.";
+      notices.push(`Workflow ${run.id} (${run.name}) interrupted. ${action}`);
     }
+    interruptedNotice = [];
+    interruptedWorkflows = [];
+    if (agents.length) writeEntry(currentSession, INTERRUPTED_NOTICE_ENTRY_TYPE, { ids: agents.map(a => a.id) });
+    acknowledge(runs.map(run => run.id));
     return {
       message: {
         customType: "subagents-interrupted",
-        content: formatInterruptedNotice(agents),
+        content: notices.join("\n"),
         display: true,
-        details: { ids: agents.map((a) => a.id) },
+        details: { ids: [...agents, ...runs].map(a => a.id) },
       },
     };
   });
@@ -2948,7 +3005,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       ),
       inherit_context: Type.Optional(
         Type.Boolean({
-          description: "If true, fork parent conversation into the agent. Default: false (fresh context).",
+          description: "Share active conversation text and summaries, excluding tool output. Default: false.",
         }),
       ),
       ...isolationParam(isWorktreeIsolationEnabled()),
@@ -3098,7 +3155,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       reloadCustomAgents(false, true);
 
       // The shared schema accepts {resume, prompt}. New runs still need a task label.
-      if (!params.resume && params.description === undefined) return errorResult("A new agent requires a description.");
+      if (!params.resume && params.description === undefined) return errorResult("A new agent requires a description. For a follow-up use resume and prompt.");
       const description = params.description ?? "";
       const rawType = (params.subagent_type ?? "") as SubagentType;
       // Single decision point for dispatch (#183): unknown, disabled and
@@ -3380,9 +3437,9 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         // resume, so the `.output` file and the widget follow this run too.
         const knownMaxTurns = target.maxTurns === 0 ? undefined : target.maxTurns;
         const { state: fgResumeState, callbacks: fgResumeCallbacks } = createActivityTracker(resumeMaxTurns ?? knownMaxTurns);
-        const wiring = resumeWiring(ctx, id, { outputTranscript: resumeTranscript }, fgResumeState);
         let record: AgentRecord | undefined;
         try {
+          const wiring = resumeWiring(ctx, id, { outputTranscript: resumeTranscript }, fgResumeState);
           record = await manager.resume(id, params.prompt, signal, {
             description: nextTask,
             maxTurns: resumeMaxTurns,
@@ -3820,6 +3877,35 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
    */
   const workflowTasks = new Map<string, WorkflowTask>();
 
+  function savedWorkflow(ctx: ExtensionContext, id: string) {
+    try {
+      const dir = sessionTaskDir(ctx.cwd, ctx.sessionManager.getSessionId());
+      const journalPath = join(dir, `${id}.workflow.jsonl`);
+      if (!existsSync(journalPath)) return undefined;
+      const script = join(dir, `${id}.workflow.js`);
+      return { journalPath, ...(existsSync(script) ? { scriptPath: script } : {}) };
+    } catch {
+      return undefined;
+    }
+  }
+
+  function recordWorkflow(task: WorkflowTask, status: WorkflowRunEntry["status"], message?: WorkflowRunEntry["message"]) {
+    if (!task.ownerSessionId || disposed) return;
+    writeEntry(currentSession, WORKFLOW_RUN_ENTRY, {
+      id: task.id, owner: task.ownerSessionId, name: task.workflowName ?? task.id,
+      writer: selfIdentity(), hasArgs: task.args !== undefined, status, message,
+    } satisfies WorkflowRunEntry);
+  }
+
+  function trackWorkflow(task: WorkflowTask) {
+    workflowTasks.set(task.id, task);
+    pruneSettledWorkflowTasks(workflowTasks);
+    recordWorkflow(task, "running");
+    // A manual stop must survive a crash during cleanup. Shutdown sets
+    // disposed before aborting, leaving an interrupted run recoverable.
+    task.abortController.signal.addEventListener("abort", () => recordWorkflow(task, "stopped"), { once: true });
+  }
+
   /**
    * Workflow runs as the fleet list wants them.
    *
@@ -3893,7 +3979,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
    * agent uses — the completion outbox, which delivers at the parent's next
    * boundary — rendered by the existing `subagent-notification` renderer.
    */
-  function notifyWorkflowFinished(task: WorkflowTask) {
+  function notifyWorkflowFinished(task: WorkflowTask, nextTurn = false) {
     widget.update();
     fleet.update();
     flushPendingUsageIfIdle();
@@ -3913,7 +3999,14 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         resultPreview: result.length > 500 ? `${result.slice(0, 500)}…` : result,
       },
     };
-    outbox.add({ ids: [task.id], build: () => message });
+    recordWorkflow(task, "finished", message);
+    awaitingDelivery.set(task.id, undefined);
+    if (nextTurn) {
+      pi.sendMessage({ customType: "workflow-result", content: message.content, display: false }, { deliverAs: "nextTurn" });
+      acknowledge([task.id]);
+    } else {
+      outbox.add({ ids: [task.id], build: () => message });
+    }
   }
 
   // Both the TypeScript entry and the Bun bundle live one directory below the package root.
@@ -4014,17 +4107,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
       // A run from before a restart, `/resume` or `/reload` is found by its
       // files: its journal and saved script sit in this session's task dir.
-      const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks, (id) => {
-        try {
-          const dir = sessionTaskDir(ctx.cwd, ctx.sessionManager.getSessionId());
-          const journal = join(dir, `${id}.workflow.jsonl`);
-          if (!existsSync(journal)) return undefined;
-          const script = join(dir, `${id}.workflow.js`);
-          return { journalPath: journal, ...(existsSync(script) ? { scriptPath: script } : {}) };
-        } catch {
-          return undefined;
-        }
-      });
+      const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks, id => savedWorkflow(ctx, id));
       if (resumeFrom !== undefined && !resumeFrom.ok) return textResult(resumeFrom.message);
 
       // A resume with no source of its own re-runs what that run ran. The
@@ -4081,8 +4164,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         ...(journalPath !== undefined ? { journalPath } : {}),
         ...(replay !== undefined && replay.length > 0 ? { replay, resumedFrom: resumeFrom!.runId } : {}),
       });
-      workflowTasks.set(runId, task);
-      pruneSettledWorkflowTasks(workflowTasks);
+      trackWorkflow(task);
       // The run's own row has to appear now, not when it settles. Its agents
       // are owned by it, so their lifecycle callbacks no longer refresh these
       // surfaces — nothing else would register the widget for a run whose
@@ -4246,7 +4328,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
             isWorkflowLive(task)
               ? `Stopping workflow "${id}" (${totals}); its agents are winding down. You will get its notification when it has stopped.`
               : `Stopped workflow "${id}" (${totals}). Its notification with the partial results follows; ` +
-                  `resume it later with SubagentWorkflow({resumeFromRunId: "${id}"}).`,
+                  `resume it later with SubagentWorkflow using resumeFromRunId: "${id}"${task.args !== undefined ? " and the original args" : ""}.`,
           );
         },
       })
@@ -4381,8 +4463,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     }
 
     const task = createWorkflowTask({ id: workflowRunId(), script, scriptPath: path, meta, ownerSessionId: ctx.sessionManager.getSessionId() });
-    workflowTasks.set(task.id, task);
-    pruneSettledWorkflowTasks(workflowTasks);
+    trackWorkflow(task);
     widget.update();
     fleet.update();
     report(`Running workflow ${meta.name}…`, "info");
@@ -4398,18 +4479,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       pi.appendEntry<WorkflowEntryData>(WORKFLOW_ENTRY_TYPE, workflowEntryData(task));
       // Headless there is no next turn: the hold waits for this run and then
       // settles, so the outcome goes through the outbox it delivers from.
-      if (holdIsPrint(ctx)) {
-        notifyWorkflowFinished(task);
-        return;
-      }
-      pi.sendMessage({
-        customType: "workflow-result",
-        content: formatWorkflowNotification(task),
-        display: false,
-      }, { deliverAs: "nextTurn" });
-      widget.update();
-      fleet.update();
-      flushPendingUsageIfIdle();
+      notifyWorkflowFinished(task, !holdIsPrint(ctx));
     }).catch(() => { /* the session went away mid-flight */ });
   }
 
@@ -4450,7 +4520,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       output += saved.text || "No output.";
     }
     // Its notification, if one is still pending, is answered by this read.
-    outbox.cancel(entry.id);
+    consumeNotice(entry.id);
     return textResult(output, undefined, isFailedStatus(status));
   }
 
@@ -4486,6 +4556,9 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         // and its saved session still holds the final result.
         const evicted = evictedTopLevelAgent(params.agent_id);
         if (evicted) return savedAgentResult(evicted);
+        if (workflowTasks.has(params.agent_id)) {
+          return errorResult(`${params.agent_id} is a workflow. Its result arrives by notification. get_subagent_result accepts agent IDs only.`);
+        }
       }
       if (!record || !isTopLevelAgent(record)) {
         return errorResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
@@ -4558,7 +4631,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       // Mark result as consumed — suppresses the completion notification
       if (!active) {
         record.resultConsumed = true;
-        outbox.cancel(record.id);
+        consumeNotice(record.id);
         groupJoin.remove(record.id);
       }
 
@@ -4614,7 +4687,10 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
           return errorResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
         }
         if (record.status !== "running") {
-          return errorResult(`Agent "${params.agent_id}" is not running (status: ${record.status}). Cannot steer a non-running agent.`);
+          const hint = !inWorkflow && record.status === "completed" && record.session && !manager.isRunActive(record.id)
+            ? `Continue with Agent({resume:"${record.shortId ?? record.id}", prompt:"..."}).`
+            : record.status === "queued" ? "Steer it once it starts." : "Cannot steer a non-running agent.";
+          return errorResult(`Agent "${params.agent_id}" is not running (status: ${record.status}). ${hint}`);
         }
         if (!record.session) {
           // Session not ready yet — queue the steer for delivery once initialized

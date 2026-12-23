@@ -54,6 +54,7 @@ export interface ManagerObservers {
   onComplete?: OnAgentComplete;
   onStart?: OnAgentStart;
   onReference?: OnAgentStart;
+  onQueued?: OnAgentStart;
   /** A fresh run's session exists: `record.sessionFile` is set (resumed runs already have it at `onStart`). */
   onSession?: OnAgentStart;
   onCompact?: OnAgentCompact;
@@ -777,6 +778,7 @@ export class AgentManager {
   private onComplete?: OnAgentComplete;
   private onStart?: OnAgentStart;
   private onReference?: OnAgentStart;
+  private onQueued?: OnAgentStart;
   readonly references = new AgentReferences();
   private onSession?: OnAgentStart;
   private onCompact?: OnAgentCompact;
@@ -894,6 +896,7 @@ export class AgentManager {
     this.onComplete = observers.onComplete;
     this.onStart = observers.onStart;
     this.onReference = observers.onReference;
+    this.onQueued = observers.onQueued;
     this.onSession = observers.onSession;
     this.onCompact = observers.onCompact;
     this.onUsage = observers.onUsage;
@@ -1433,6 +1436,7 @@ export class AgentManager {
         start: () => this.launch(id, record, args, pool),
         release: () => release(),
       });
+      this.onQueued?.(record);
       options.onQueued?.(id, pos);
       return id;
     }
@@ -2214,6 +2218,7 @@ export class AgentManager {
         // queue is shared with spawns, whose startup is async, so entries are
         // promise-shaped even though a resume starts synchronously; failures
         // land on the record here, since drainQueue no longer catches.
+        this.onQueued?.(record);
         this.enqueue({
           id,
           pool: "background",

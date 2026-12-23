@@ -84,8 +84,9 @@ export function getForegroundOutcomeNote(status: string, stopCause?: StopCause):
  * background envelope already carries one; without it here a foreground agent
  * could never be resumed, and a model told it can resume would invent an id.
  */
-export function agentIdLine(id: string, record?: Pick<AgentRecord, "shortId" | "session" | "sessionFile">): string {
+export function agentIdLine(id: string, record?: Pick<AgentRecord, "shortId" | "session" | "sessionFile" | "stopCause"> & { status?: string }): string {
   if (record && !record.session && !record.sessionFile) return `\n\nAgent ID: ${record?.shortId ?? id} (no session to resume)`;
+  if (record?.status === "stopped" && record.stopCause !== "session-end") return `\n\nAgent ID: ${record.shortId ?? id}`;
   return `\n\nAgent ID: ${record?.shortId ?? id} (pass it as \`resume\` to continue this agent)`;
 }
 
@@ -96,7 +97,8 @@ export function agentIdLine(id: string, record?: Pick<AgentRecord, "shortId" | "
  * launched a fresh agent that redid the work. Only for an agent with a saved
  * session, the only kind that can be resumed.
  */
-export function resumeHintXml(record: Pick<AgentRecord, "id" | "shortId" | "status" | "sessionFile">): string | null {
+export function resumeHintXml(record: Pick<AgentRecord, "id" | "shortId" | "status" | "sessionFile" | "stopCause">): string | null {
+  if (record.status === "stopped" && record.stopCause !== "session-end") return null;
   if (!record.sessionFile || !isFailedStatus(record.status)) return null;
   return `<resume>It keeps its context: pass ${record.shortId ?? record.id} as \`resume\` to continue this agent instead of starting a fresh one.</resume>`;
 }

@@ -100,6 +100,38 @@ const turnEnd = (b: BootedPi, stopReason = "toolUse") =>
 
 const sentContents = (b: BootedPi): string[] => b.pi.sendMessage.mock.calls.map(([message]) => message.content);
 
+it("leaves the previous run readable when the parent rejects the handoff before a resume", async () => {
+  vi.useFakeTimers();
+  const runs = controllableRuns();
+  const b = await boot();
+  const id = agentIdOf(await spawn(b, b.parentCtx, "first"));
+  runs.settle("first");
+  await vi.advanceTimersByTimeAsync(0);
+  const call = (tool: string, args: object) => b.tools.get(tool).execute("call", args, undefined, undefined, b.parentCtx);
+  const steer = await call("steer_subagent", { agent_id: id, message: "continue" });
+  expect(steer.content[0].text).toContain(`Agent({resume:"${id}", prompt:`);
+  b.pi.sendMessage.mockImplementationOnce(() => { throw new Error("busy"); });
+  const blocked = await spawn(b, b.parentCtx, "again", { resume: id });
+  expect(blocked.content[0].text).toContain("get_subagent_result");
+  expect(resumeAgent).not.toHaveBeenCalled();
+  const read = await call("get_subagent_result", { agent_id: id });
+  expect(read.content[0].text).toContain("first done");
+  turnEnd(b);
+  expect(b.pi.sendMessage).toHaveBeenCalledOnce();
+  await spawn(b, b.parentCtx, "again", { resume: id });
+  expect(resumeAgent).toHaveBeenCalledOnce();
+  runs.settle("again");
+  await vi.advanceTimersByTimeAsync(0);
+});
+
+it("scopes pending results to their owner and ignores receipts for a previous run", () => {
+  const record = (startedAt: number) => ({ type: "custom", customType: "subagents:record", data: { id: "a", owner: "one", pending: true, startedAt } });
+  const receipt = { type: "custom", customType: "subagents:delivered", data: { ids: ["a"], starts: { a: 1 } } };
+  const entries = [record(1), record(2), receipt];
+  expect(pendingResultsFromEntries(entries, "one")).toMatchObject([{ startedAt: 2 }]);
+  expect(pendingResultsFromEntries(entries, "two")).toEqual([]);
+});
+
 it("preserves a group-held result on shutdown", async () => {
   vi.useFakeTimers();
   const runs = controllableRuns(),

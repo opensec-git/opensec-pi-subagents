@@ -82,6 +82,9 @@ describe("workflow_stop", () => {
     expect(started).toContain("Do NOT poll, sleep, or rerun the workflow to wait.");
     expect(started).toContain("Continue other work or end your turn.");
     expect(started).not.toContain("call SubagentWorkflow again");
+    const wrongTool = await call(tools, "get_subagent_result", { agent_id: runId });
+    expect(wrongTool.isError).toBe(true);
+    expect(textOf(wrongTool)).toContain("workflow. Its result arrives by notification");
     expect(tools.get("SubagentWorkflow").promptGuidelines.join("\n")).toMatch(/workflow_stop/);
     await call(tools, "workflow_stop", { task_id: runId });
   });
@@ -94,11 +97,22 @@ describe("workflow_stop", () => {
     expect(booted.tools.has("workflow_stop")).toBe(false);
   });
 
+  it("records an interruption if the session closes before either child finishes", async () => {
+    const { pi, lifecycle, runId } = await startRun();
+    await lifecycle.get("session_shutdown")({ reason: "quit" });
+    await new Promise(resolve => setImmediate(resolve));
+    const states = pi.appendEntry.mock.calls.filter(([key]) => key === "subagents:workflow-run").map(([, data]) => data);
+    expect(states).toEqual([expect.objectContaining({ id: runId, status: "running", owner: "s1" })]);
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("stops the whole run, which settles as killed and still notifies", async () => {
     const { tools, runId, pi } = await startRun();
     const stopped = await call(tools, "workflow_stop", { task_id: runId });
     expect(textOf(stopped)).toMatch(new RegExp(`^Stopped workflow "${runId}"`));
     expect(textOf(stopped)).toContain(`resumeFromRunId: "${runId}"`);
+    const states = pi.appendEntry.mock.calls.filter(([key]) => key === "subagents:workflow-run").map(([, data]) => data.status);
+    expect(states).toEqual(["running", "stopped", "finished"]);
 
     // Settled: a second stop finds nothing to stop.
     const again = await call(tools, "workflow_stop", { task_id: runId });

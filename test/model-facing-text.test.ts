@@ -183,7 +183,7 @@ describe("resume is offered only for an agent that has something to resume", () 
   it("not for a released agent whose session file is gone", async () => {
     const b = await boot({}, [released("agent-2", "gp", "/nonexistent/agent-2.jsonl", { status: "stopped" })]);
     const row = rowOf(await b.call("list_subagents", {}), "agent-2");
-    expect(row).toContain("stopped (no resume)");
+    expect(row).toContain("stopped by user (no resume)");
     expect(row).not.toContain("Agent({ resume");
     expect(row).not.toContain("get_subagent_result reads it");
   });
@@ -196,7 +196,7 @@ describe("resume is offered only for an agent that has something to resume", () 
 
   it("still for a released agent whose session file is readable", async () => {
     const b = await boot({}, [released("agent-3", "explore", sessionFile("agent-3"), { status: "stopped" })]);
-    expect(rowOf(await b.call("list_subagents", {}), "agent-3")).toContain("| stopped |");
+    expect(rowOf(await b.call("list_subagents", {}), "agent-3")).toContain("| stopped by user |");
   });
 });
 
