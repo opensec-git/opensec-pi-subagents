@@ -1345,6 +1345,21 @@ describe("agent-runner session file location", () => {
     expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/agent/own", { parentSession: "/sessions/parent.jsonl" });
   });
 
+  it("puts every child in PI_SUBAGENT_SESSION_DIR when it is set, an agent's own session_dir still first", async () => {
+    vi.stubEnv("PI_SUBAGENT_SESSION_DIR", "/output/sessions");
+    try {
+      vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+      await runAgent(parentCtx, "Explore", "go", { pi });
+      expect(sessionManagerCreate).toHaveBeenLastCalledWith("/tmp", "/output/sessions", { parentSession: "/sessions/parent.jsonl" });
+
+      vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ sessionDir: "/agent/own" }));
+      await runAgent(parentCtx, "Explore", "go", { pi });
+      expect(sessionManagerCreate).toHaveBeenLastCalledWith("/tmp", "/agent/own", { parentSession: "/sessions/parent.jsonl" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("leaves a child where pi puts it when its parent has no session file", async () => {
     vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
     const unsaved = { ...parentCtx, sessionManager: { ...parentCtx.sessionManager, getSessionFile: vi.fn(() => undefined) } } as any;

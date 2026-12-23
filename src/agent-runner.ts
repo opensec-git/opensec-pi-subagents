@@ -1918,7 +1918,10 @@ export async function runAgent(
   // sessions folder one level deep, so `pi --continue`, `/resume` and
   // `pi --session <id>` never pick a subagent's conversation. A parent with no
   // file (`--no-session`, a bare ctx) has nowhere to nest it.
+  // `PI_SUBAGENT_SESSION_DIR` puts them all in one folder instead, for a host
+  // whose tools read every session of a run from one place.
   const childSessionDir = configuredSessionDir
+    ?? resolveConfiguredSessionDir(process.env.PI_SUBAGENT_SESSION_DIR || undefined, parent.cwd)
     ?? (parent.sessionFile && parent.sessionId ? join(dirname(parent.sessionFile), parent.sessionId) : defaultSessionDir);
   const sessionManager = options.resumeSessionFile
     // Reopening an existing conversation: the file already carries its own
