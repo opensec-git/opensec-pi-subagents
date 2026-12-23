@@ -1134,22 +1134,70 @@ function finalAssistant(session: AgentSession, startIndex: number): AssistantMes
  *     or failed turn. Aborts this extension causes still settle as "stopped"
  *     (parent/user stop) or "aborted" (turn limit): the manager ranks both
  *     above a failure.
- *   - stopReason "length" with NO text: a silent max-token death — the run hit
- *     the output-token ceiling before writing anything, which would otherwise
- *     land as a "completed" run with an empty result (the #144 symptom).
- * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
- * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
+ *   - a reply that never arrived whole (`unfinishedReply`), still so after
+ *     `MAX_REPLY_RETRIES` continuations: empty, or cut at the output limit. It
+ *     would otherwise land as a "completed" run with nothing (the #144
+ *     symptom), or with the first line of its answer.
  * An internal "aborted" is a failure unless the manager already stopped the run.
  * Bounded by `startIndex` (like the text fallback) so a resume that produced no
  * assistant message of its own never inherits a PRIOR turn's stop reason.
  */
-function finalTurnError(msg: AssistantMessage | undefined): string | undefined {
+function finalTurnError(msg: AssistantMessage | undefined, unfinished: UnfinishedReply | undefined): string | undefined {
+  const broken = brokenTurnError(msg);
+  if (broken) return broken;
+  switch (unfinished) {
+    case "empty":
+      return "the model's final reply was empty";
+    case "cut":
+      return extractText(msg?.content ?? []).trim()
+        ? "the final reply was cut off at the output token limit"
+        : "run hit the output token limit before producing any text";
+    default:
+      return undefined;
+  }
+}
+
+/** The part of `finalTurnError` that asking the agent to go on would not help: a provider failure or an abort. */
+function brokenTurnError(msg: AssistantMessage | undefined): string | undefined {
   if (msg?.stopReason === "error") return msg.errorMessage?.trim() || "provider error with no output";
   if (msg?.stopReason === "aborted") return msg.errorMessage?.trim() || "run was aborted";
-  if (msg?.stopReason === "length" && !extractText(msg.content).trim()) {
-    return "run hit the output token limit before producing any text";
-  }
   return undefined;
+}
+
+/** Times one run is asked to go on after an empty or cut-off final reply before it is reported as failed. */
+export const MAX_REPLY_RETRIES = 2;
+export const EMPTY_REPLY_PROMPT = "Your last reply arrived empty (no text and no tool call), so your task is not reported as finished. "
+  + "Continue where you were. If the task is done, reply with your final report.";
+export const CUT_REPLY_PROMPT = "Your last reply was cut off at the output token limit. Continue exactly where it stopped, without "
+  + "repeating what you already wrote. If a file is that long, write it in several smaller tool calls.";
+
+/**
+ * What to say after a cut reply. Pi drops a reply cut below the model's own
+ * limit from the context (it takes it for context pressure, and tries to
+ * compact), so the agent may not see its own words any more: then they are quoted.
+ */
+function cutReplyPrompt(session: AgentSession, reply: AssistantMessage): string {
+  const text = extractText(reply.content);
+  const seen = session.messages.some((m) => m.role === "assistant" && m.stopReason === reply.stopReason && m.timestamp === reply.timestamp);
+  if (seen || !text.trim()) return CUT_REPLY_PROMPT;
+  return `${CUT_REPLY_PROMPT}\n\nIt is no longer in your context. This is all of it that arrived:\n\n${text}`;
+}
+
+type UnfinishedReply = "empty" | "cut";
+
+/**
+ * Whether the run ended on a reply that never arrived whole: "empty" (a clean
+ * stop with neither text nor a tool call; a reasoning-only reply is one) or
+ * "cut" (stopped at the output token limit). A provider hiccup produces the
+ * first and a long report the second, and pi ends the run normally on both.
+ * Any text at all, however short, and a final tool call (one that ends the
+ * run, like `StructuredOutput`) are finished replies.
+ */
+function unfinishedReply(msg: AssistantMessage | undefined): UnfinishedReply | undefined {
+  if (msg?.stopReason === "length") return "cut";
+  if (msg?.stopReason !== "stop") return undefined;
+  if (msg.content.some((part) => part.type === "toolCall")) return undefined;
+  return extractText(msg.content).trim() ? undefined : "empty";
 }
 
 /** Whether a turn ended the agent's work by itself: no tool call, no failure, no abort. */
@@ -2086,6 +2134,7 @@ export async function runAgent(
       structuredRetried = true;
       return structuredRetryPrompt(structuredCapture);
     },
+    answered: () => structuredCapture?.json !== undefined,
   });
 
   // A child asked for structured output that never gave any has failed, however
@@ -2127,6 +2176,8 @@ export interface DriveOptions {
    * has finished, unless the run was aborted. Returns undefined for none.
    */
   followUp?: () => string | undefined;
+  /** The answer has arrived another way (a `StructuredOutput` call): an empty final reply is then no failure. */
+  answered?: () => boolean;
 }
 
 export interface DriveResult {
@@ -2163,6 +2214,10 @@ export async function driveSession(session: AgentSession, prompt: string, option
   // its report, and the reply to that must not replace the report.
   const answers: string[] = [];
   let sawPrompt = false;
+  // The last answer was cut at the output limit and the agent was asked for the
+  // rest: its next answer continues it. Not when tool calls come first, the cut
+  // one was then not the report.
+  let continuing = false;
   const onTextDelta = options.onTextDelta;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
     switch (event.type) {
@@ -2189,6 +2244,8 @@ export async function driveSession(session: AgentSession, prompt: string, option
         }
         break;
       case "tool_execution_start":
+        if (continuing) answers.pop();
+        continuing = false;
         options.onToolActivity?.({ type: "start", toolName: event.toolName });
         break;
       case "tool_execution_end":
@@ -2211,9 +2268,15 @@ export async function driveSession(session: AgentSession, prompt: string, option
       case "message_end":
         if (event.message.role === "assistant") {
           lastAssistant = event.message;
-          const text = extractText(event.message.content).trim();
+          const raw = extractText(event.message.content);
+          const text = raw.trim();
           lastAssistantText = text || lastAssistantText;
-          if (text && isAnswer(event.message)) answers.push(text);
+          if (text && isAnswer(event.message)) {
+            const whole = event.message.stopReason === "length" ? raw : raw.trimEnd();
+            if (continuing) answers[answers.length - 1] += whole;
+            else answers.push(whole.trimStart());
+            continuing = false;
+          }
           const u = (event.message as any).usage;
           if (u) options.onAssistantUsage?.({
             input: u.input ?? 0,
@@ -2240,16 +2303,22 @@ export async function driveSession(session: AgentSession, prompt: string, option
   // the previous answer (#144).
   const startLen = session.messages.length;
   const final = () => lastAssistant ?? finalAssistant(session, startLen);
+  /** How the run's last reply fell short, unless the answer is there already: given before it, or through a tool. */
+  const unfinished = (): UnfinishedReply | undefined => {
+    const how = unfinishedReply(final());
+    if (options.answered?.() || (how === "empty" && answers.length > 0 && !continuing)) return undefined;
+    return how;
+  };
   const answerText = (): string => {
     const last = final();
-    const unfinished = collectedText.trim();
+    const streamed = collectedText.trim();
     // Cut off mid-turn (stopped, failed, out of turns): the partial text follows whatever was already answered.
     if (last === undefined || !isAnswer(last)) {
-      const partial = unfinished || (lastAssistant ? lastAssistantText : getLastAssistantText(session, startLen));
-      return [...answers, ...(partial && partial !== answers.at(-1) ? [partial] : [])].join("\n\n");
+      const partial = streamed || (lastAssistant ? lastAssistantText : getLastAssistantText(session, startLen));
+      return [...answers, ...(partial && partial !== answers.at(-1) ? [partial] : [])].join("\n\n").trim();
     }
-    if (answers.length > 0) return answers.join("\n\n");
-    const earlier = unfinished || lastAssistantText || getLastAssistantText(session, startLen);
+    if (answers.length > 0) return answers.join("\n\n").trim();
+    const earlier = streamed || lastAssistantText || getLastAssistantText(session, startLen);
     if (!earlier || extractText(last.content).trim()) return earlier;
     return `(The agent's final message was empty. Its last text before that:)\n${earlier}`;
   };
@@ -2274,20 +2343,28 @@ export async function driveSession(session: AgentSession, prompt: string, option
     if (options.signal?.aborted) {
       return { responseText: "", aborted: true, steered: false };
     }
-    let live = await send(prompt);
-    for (let recoveries = 0; live; recoveries++) {
-      const hung = toolTimeouts.takeHung();
-      if (!hung) break;
-      if (aborted || options.signal?.aborted || recoveries >= MAX_TOOL_RECOVERIES) {
-        aborted = true;
-        break;
+    let recoveries = 0;
+    /** `send`, and again for each tool call the watchdog stopped. */
+    const converse = async (text: string, expanded = false): Promise<boolean> => {
+      let live = await send(text, expanded);
+      while (live) {
+        const hung = toolTimeouts.takeHung();
+        if (!hung) break;
+        if (aborted || options.signal?.aborted || recoveries >= MAX_TOOL_RECOVERIES) {
+          aborted = true;
+          break;
+        }
+        recoveries++;
+        live = await send(hungToolPrompt(hung));
       }
-      live = await send(hungToolPrompt(hung));
-    }
+      return live;
+    };
+    let live = await converse(prompt);
     // Upstream #476. Drain within the same drive so turn limits, cancellation,
     // tool timeouts and the structured retry also cover these extra turns.
     let checkedOutput = false;
-    while (live && !aborted && !options.signal?.aborted && !finalTurnError(final())) {
+    let replyRetries = 0;
+    while (live && !aborted && !options.signal?.aborted && !brokenTurnError(final())) {
       // Pi can receive a steer after its last queue read, including during
       // agent_settled. It has already expanded these prompts. clearQueue()
       // drains both queues, so restore any unrelated follow-ups.
@@ -2295,22 +2372,34 @@ export async function driveSession(session: AgentSession, prompt: string, option
         const { steering, followUp } = session.clearQueue();
         for (const message of followUp) await session.followUp(message);
         if (options.signal?.aborted) break;
-        live = await send(steering.join("\n\n"), true);
+        live = await converse(steering.join("\n\n"), true);
         continue;
       }
       const { settled, pending } = children?.manager.childRuns?.(children.parentAgentId) ?? { settled: [], pending: [] };
       const unread = settled.filter(child => !child.resultConsumed && child.startedAt >= startedAt);
       if (unread.length > 0) {
         for (const child of unread) child.resultConsumed = true;
-        live = await send(formatChildCompletions(unread));
+        live = await converse(formatChildCompletions(unread));
         continue;
       }
       if (!pending.length) {
+        const reply = final();
+        const how = unfinished();
+        if (reply && how && replyRetries < MAX_REPLY_RETRIES) {
+          replyRetries++;
+          if (how === "empty") {
+            live = await converse(EMPTY_REPLY_PROMPT);
+          } else {
+            continuing = isAnswer(reply) && extractText(reply.content).trim() !== "";
+            live = await converse(cutReplyPrompt(session, reply));
+          }
+          continue;
+        }
         if (checkedOutput) break;
         checkedOutput = true;
         const followUp = options.followUp?.();
         if (followUp === undefined) break;
-        live = await send(followUp);
+        live = await converse(followUp);
         continue;
       }
       let unsubscribe = () => {};
@@ -2338,7 +2427,7 @@ export async function driveSession(session: AgentSession, prompt: string, option
     responseText: answerText(),
     aborted,
     steered: softLimitReached,
-    failure: finalTurnError(final()),
+    failure: finalTurnError(final(), unfinished()),
   };
 }
 
