@@ -8,7 +8,8 @@
  * silently becomes a fresh conversation that has forgotten everything.
  */
 
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import {
   buildSessionContext,
   migrateSessionEntries,
@@ -19,6 +20,64 @@ import { extractText } from "./context.js";
 
 const HEADER_READ_BYTES = 4096;
 const TAIL_READ_BYTES = 65536;
+
+export const CONTINUATION_ENTRY = "subagents:continuation";
+
+/** Read only the appended portion. Pi's parser skips a torn final JSONL line. */
+function* appendedEntries(path: string, offset: number) {
+  const fd = openSync(path, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(TAIL_READ_BYTES);
+    const decoder = new StringDecoder("utf8");
+    let pending = "";
+    const endOffset = fstatSync(fd).size;
+    while (offset < endOffset) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, endOffset - offset), offset);
+      if (!count) break;
+      offset += count;
+      const chunk = decoder.write(buffer.subarray(0, count));
+      const end = chunk.lastIndexOf("\n") + 1;
+      if (end) {
+        yield* parseSessionEntries(pending + chunk.slice(0, end));
+        pending = chunk.slice(end);
+      } else pending += chunk;
+    }
+    yield* parseSessionEntries(pending + decoder.end());
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Pin the interrupted branch and its last nonempty assistant text independently. */
+export function interruptedCheckpoints(path: string, startLeaf?: string, offset?: number) {
+  let sessionLeafId = startLeaf;
+  let interruptedResultId: string | null = null;
+  // Older running records have only a leaf. A fresh file can also flush
+  // buffered setup entries before the prompt, including that starting leaf.
+  let atStart = !startLeaf || !!offset;
+  let prompted = false;
+  let continuation = false;
+  for (const entry of appendedEntries(path, offset ?? 0)) {
+    if (!entry || entry.type === "session" || typeof entry.id !== "string" || !entry.id) continue;
+    if (!atStart) {
+      atStart = entry.id === startLeaf;
+      continue;
+    }
+    if (sessionLeafId && entry.parentId !== sessionLeafId) break;
+    if (entry.type === "custom" && entry.customType === CONTINUATION_ENTRY) continuation = true;
+    if (entry.type === "message" && entry.message?.role === "user") {
+      if (prompted && !continuation) break;
+      prompted = true;
+      continuation = false;
+    }
+    sessionLeafId = entry.id;
+    if (prompted && entry.type === "message" && entry.message?.role === "assistant"
+      && Array.isArray(entry.message.content) && entry.message.content.some(block => block?.type === "text" && block.text?.trim())) {
+      interruptedResultId = entry.id;
+    }
+  }
+  return { sessionLeafId, interruptedResultId };
+}
 
 /** Read up to `maxBytes` from the start of a file without reading the whole file. */
 function readFileHead(path: string, maxBytes: number): string {

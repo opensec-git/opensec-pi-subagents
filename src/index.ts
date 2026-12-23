@@ -46,7 +46,7 @@ import { isOtherLiveProcess, selfIdentity } from "./process-identity.js";
 import { isProjectCodeTrusted, isProjectTrustedBy, predictProjectCodeTrust, TRUST_PROJECT_HINT } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
-import { readSavedResult, sessionFileProblem } from "./session-file.js";
+import { interruptedCheckpoints, readSavedResult, sessionFileProblem } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
@@ -128,7 +128,7 @@ export function renderRunningAgentStatus(
 }
 
 const BACKGROUND_FOLLOW_UP =
-  "Continue other work or end your turn. The full answer arrives by notification. Do NOT poll or wait with get_subagent_result. " +
+  "Continue other work or end your turn. The answer arrives by notification. Do NOT poll or wait with get_subagent_result. " +
   "Use steer_subagent to redirect work.";
 
 /** What get_subagent_result says of an agent whose run is not over yet. */
@@ -236,8 +236,8 @@ function getStatusLabel(status: string, error?: string): string {
   }
 }
 
-/** The parent receives the full answer. Only the UI uses resultPreview. */
-function formatTaskNotification(record: AgentRecord, showCost = false): string {
+/** Snapshot before a resume can change the record. Only delivery knows the batch size. */
+function formatTaskNotification(record: AgentRecord, showCost = false) {
   const status = getStatusLabel(record.status, record.error);
   const durationMs = record.completedAt ? record.completedAt - record.startedAt : 0;
   const totalTokens = getLifetimeTotal(record.lifetimeUsage);
@@ -251,7 +251,7 @@ function formatTaskNotification(record: AgentRecord, showCost = false): string {
 
   const resultBytes = record.result ? `<result_bytes>${Buffer.byteLength(record.result, "utf8")}</result_bytes>` : null;
 
-  return [
+  const before = [
     `<task-notification>`,
     `<task-id>${escapeXml(record.shortId ?? record.id)}</task-id>`,
     record.toolCallId ? `<tool-use-id>${escapeXml(record.toolCallId)}</tool-use-id>` : null,
@@ -267,11 +267,15 @@ function formatTaskNotification(record: AgentRecord, showCost = false): string {
     `<summary>Agent "${escapeXml(record.description)}" ${record.status}${getStatusNote(record.status, record.stopCause)}</summary>`,
     // A run that did not finish keeps its context: name the id to resume it with.
     resumeHintXml(record),
-    `<result>${escapeXml(record.result || "No output.")}</result>`,
+    "<result>",
+  ].filter(Boolean).join("\n");
+  const after = [
+    "</result>",
     resultBytes,
     `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}${costXml}<duration_ms>${durationMs}</duration_ms></usage>`,
     `</task-notification>`,
   ].filter(Boolean).join('\n');
+  return { before, after, id: escapeXml(record.shortId ?? record.id), text: escapeXml(record.result || "No output.") };
 }
 
 /** Build AgentDetails from a base + record-specific fields. */
@@ -493,13 +497,20 @@ export function crashedAgentsFromEntries(
     if (d.queued && !d.resume) {
       return { id: d.id, shortId: d.shortId, type: d.type, description: d.description, status: "stopped", stopCause: "session-end", noCheckpoint: true };
     }
-    const resume = d.resume as { sessionFile: string };
+    const resume = d.resume as AgentResumeState;
     let completedAt = typeof d.startedAt === "number" ? d.startedAt : 0;
-    try { completedAt = Math.max(completedAt, statSync(resume.sessionFile).mtimeMs); } catch { /* gone: keep the start */ }
+    let checkpoints = { sessionLeafId: resume.sessionLeafId, interruptedResultId: null as string | null };
+    try {
+      completedAt = Math.max(completedAt, statSync(resume.sessionFile).mtimeMs);
+      if (!d.queued) {
+        const offset = typeof d.sessionOffset === "number" && Number.isSafeInteger(d.sessionOffset) && d.sessionOffset >= 0 ? d.sessionOffset : undefined;
+        checkpoints = interruptedCheckpoints(resume.sessionFile, resume.sessionLeafId, offset);
+      }
+    } catch { /* Keep the original checkpoint if the file is unavailable. */ }
     return {
       id: d.id, type: d.type, description: d.description, status: "stopped", stopCause: "session-end",
       startedAt: d.startedAt, completedAt,
-      resume: { ...resume, status: "stopped", stopCause: "session-end", completedAt },
+      resume: { ...resume, ...checkpoints, status: "stopped", stopCause: "session-end", completedAt },
     };
   });
 }
@@ -933,7 +944,7 @@ export default function (pi: ExtensionAPI) {
     // cannot be formatted is skipped, as a failed send always was.
     try {
       const message = {
-        content: formatTaskNotification(record, showCost),
+        results: [formatTaskNotification(record, showCost)],
         details: buildNotificationDetails(record, 500, activity),
       };
       outbox.add({ ids: [record.id], build: () => message });
@@ -955,7 +966,6 @@ export default function (pi: ExtensionAPI) {
           ids: members.map(m => m.id),
           build: (ids) => {
             const unread = members.filter(m => ids.includes(m.id));
-            const notifications = unread.map(m => m.text).join('\n\n');
             const label = partial
               ? `${unread.length} agent(s) finished (partial — others still running)`
               : `${unread.length} agent(s) finished`;
@@ -964,7 +974,8 @@ export default function (pi: ExtensionAPI) {
             const details = { ...first.details };
             if (rest.length > 0) details.others = rest.map(m => m.details);
             return {
-              content: `Background agent group completed: ${label}\n\n${notifications}`,
+              prefix: `Background agent group completed: ${label}\n\n`,
+              results: unread.map(m => m.text),
               details,
             };
           },
@@ -1066,9 +1077,11 @@ export default function (pi: ExtensionAPI) {
     if (!isTopLevelAgent(record) || !record.sessionFile || !record.ownerSession) return;
     if (runningWritten.get(record) === record.startedAt) return;
     runningWritten.set(record, record.startedAt);
+    let sessionOffset: number | undefined;
+    try { sessionOffset = statSync(record.sessionFile, { throwIfNoEntry: false })?.size ?? 0; } catch { /* recover by leaf */ }
     writeEntry(record.ownerSession, RUNNING_ENTRY_TYPE, {
       id: record.id, type: record.type, description: record.description, startedAt: record.startedAt,
-      owner: record.ownerSession, writer: selfIdentity(), resume: resumeStateOf(record),
+      owner: record.ownerSession, writer: selfIdentity(), sessionOffset, resume: resumeStateOf(record),
     });
   }
 
@@ -1891,7 +1904,7 @@ export default function (pi: ExtensionAPI) {
           const details = { ...first.details };
           if (rest.length > 0) details.others = rest.map(p => p.details);
           return {
-            content: unread.map(p => p.text).join("\n\n"),
+            results: unread.map(p => p.text),
             details,
           };
         },
@@ -3027,7 +3040,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
     getAgentConfig("Explore") === DEFAULT_AGENTS.get("Explore") && getAvailableTypes().includes("Explore")
       ? "For broad codebase exploration or delegated read-only work, prefer Explore. Its tools cannot edit or run commands. Direct tools suit a known lookup."
       : "For broad codebase exploration, choose a role with suitable tools. Direct tools suit a known lookup.",
-    "A background agent sends its full answer on completion. Do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead. Do NOT predict pending results.",
+    "A background agent notifies you on completion. Do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead. Do NOT predict pending results. If a preview omits needed details, use get_subagent_result to read the full answer.",
     "The user's constraints apply to parent and child, including retries. Ask for supporting evidence even when the user wants a terse answer. Check derived answers against the source values. Verify claimed changes against the actual edits within those limits.",
   ];
 
@@ -4595,6 +4608,32 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
     return resolved?.kind === "tombstone" ? resolved.entry : undefined;
   }
 
+  // The parent persists each top-level answer, including multi-turn reports
+  // and agents without a child file. Only look it up on an explicit read.
+  function recordedAnswer(ctx: ExtensionContext, ref: string) {
+    const entries = ctx?.sessionManager?.getBranch?.() ?? [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.type !== "custom" || (entry.customType !== RECORD_ENTRY_TYPE && entry.customType !== RUNNING_ENTRY_TYPE)) continue;
+      const data = entry.data as (Partial<AgentRecord> & { owner?: string; resume?: AgentResumeState }) | undefined;
+      if (typeof data?.id !== "string" || (data.id !== ref && validShortId(data.shortId) !== ref)) continue;
+      // A newer run supersedes this id even when it wrote no answer.
+      if (entry.customType === RUNNING_ENTRY_TYPE || typeof data.result !== "string") return;
+      if ((data.owner && data.owner !== currentSession) || !isTopLevelAgent(data) || (data.resume && !isTopLevelAgent(data.resume))) return;
+      const status = data.status ?? "completed";
+      const model = data.resume?.model;
+      const thinking = data.resume?.thinking;
+      const modelLine = model ? `Model: ${model}${thinking ? `, thinking: ${thinking}` : ""}\n` : "";
+      const error = status === "error" ? `Error: ${data.error ?? "unknown"}\n\nPartial output before the failure:\n` : "";
+      consumeNotice(data.id);
+      return textResult(
+        `Agent: ${data.shortId ?? data.id}\nType: ${getDisplayName(data.type ?? "")} | Status: ${status}${getStatusNote(status, data.stopCause)}\n` +
+        `${modelLine}Description: ${data.description ?? ""}\n\n${error}${data.result || "No output."}`,
+        { agentId: data.id, status }, isFailedStatus(status),
+      );
+    }
+  }
+
   /**
    * get_subagent_result for an agent whose record the 10-minute cleanup has
    * released: status and model from its kept resume state, the result from
@@ -4602,7 +4641,9 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
    * longer for it.
    */
   function savedAgentResult(entry: AgentResumeState) {
-    const saved = readSavedResult(entry.sessionFile, entry.sessionLeafId);
+    const saved = entry.interruptedResultId === null
+      ? sessionFileProblem(entry.sessionFile) ?? { text: "" }
+      : readSavedResult(entry.sessionFile, entry.interruptedResultId ?? entry.sessionLeafId);
     if (typeof saved === "string") {
       return errorResult(`Agent ${entry.shortId ?? entry.id} finished and was released from memory, and its result cannot be read: ${saved}.`);
     }
@@ -4630,7 +4671,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
     name: SUBAGENT_TOOL_NAMES.GET_RESULT,
     label: "Get Agent Result",
     description:
-      "Recover a finished agent’s answer if it is no longer in context, or request its transcript. Do NOT use this to check progress. " +
+      "Read a finished agent’s full answer if needed details are missing, or request its transcript. Do NOT use this to check progress. " +
       "Accepts agent IDs only. Workflow results arrive directly by notification.",
     promptSnippet: "Recover a finished agent’s answer or transcript",
     parameters: Type.Object({
@@ -4654,9 +4695,10 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
     execute: async (_toolCallId, params, signal, _onUpdate, _ctx) => {
       const record = resolveAgentRef(params.agent_id);
       if (!record) {
-        // Released from memory after it finished: its resume state is kept,
-        // and its saved session still holds the final result.
         const evicted = evictedTopLevelAgent(params.agent_id);
+        if (evicted?.interruptedResultId !== undefined) return savedAgentResult(evicted);
+        const answer = recordedAnswer(_ctx, evicted?.id ?? params.agent_id.trim().replace(/^@/, ""));
+        if (answer) return answer;
         if (evicted) return savedAgentResult(evicted);
         if (workflowTasks.has(params.agent_id)) {
           return errorResult(`${params.agent_id} is a workflow. Its result arrives by notification. get_subagent_result accepts agent IDs only.`);

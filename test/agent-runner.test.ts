@@ -795,6 +795,19 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
     expect(result.text).toBe(""); // not "OLD ANSWER 5" from before this run
   });
 
+  it("marks only additional user messages within a run as continuations", async () => {
+    const { session, listeners } = createSession("");
+    const appendCustomEntry = vi.fn();
+    Object.assign(session, { sessionManager: { getSessionFile: () => "/saved.jsonl", appendCustomEntry } });
+    session.prompt.mockImplementation(async () => {
+      for (const content of ["prompt", "steer"]) {
+        for (const listener of listeners) listener({ type: "message_start", message: { role: "user", content } });
+      }
+    });
+    await resumeAgent(session as never, "prompt");
+    expect(appendCustomEntry.mock.calls).toEqual([["subagents:continuation"]]);
+  });
+
   it("keeps this run's text from before a compaction that shrank the history", async () => {
     const { session, listeners } = createSession("");
     for (let i = 0; i < 6; i++) {

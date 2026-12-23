@@ -39,6 +39,7 @@ import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth,
 import { getWatchdogExemptTools, type PromptTool, stripToolLines } from "./orchestration.js";
 import { isProjectCodeTrusted, isProjectTrustedBy } from "./project-trust.js";
 import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
+import { CONTINUATION_ENTRY } from "./session-file.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
 import type { AgentConfig, SubagentType, ThinkingLevel } from "./types.js";
@@ -1138,13 +1139,13 @@ function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => 
  * both continuations to one file would interleave two histories in it. The
  * child's header names the parent that spawned it; a resume from any other
  * parent forks the child, and the copy is that parent's from then on. A header
- * with no parent (spawned from a context without a session file) gives nothing
- * to compare, so it opens in place.
+ * with no parent gives nothing to compare. Even the owner needs a copy
+ * if the checkpoint is no longer the tip.
  */
 function reopenSession(file: string, parentSessionFile: string | undefined, sessionDir: string | undefined, leafId?: string): SessionManager {
   const opened = SessionManager.open(file, sessionDir);
   const owner = opened.getHeader()?.parentSession;
-  if (owner === undefined || owner === parentSessionFile) return opened;
+  if ((owner === undefined || owner === parentSessionFile) && (!leafId || leafId === opened.getLeafId())) return opened;
   // The original may already have advanced. Only copy the branch that
   // existed when the parent recorded this result. Legacy records lack a leaf.
   if (leafId && !opened.getEntry(leafId)) throw new Error("The saved agent checkpoint is missing.");
@@ -2118,6 +2119,7 @@ export async function driveSession(session: AgentSession, prompt: string, option
   // call. A steer or a nested agent's result can prompt the agent again after
   // its report, and the reply to that must not replace the report.
   const answers: string[] = [];
+  let sawPrompt = false;
   const onTextDelta = options.onTextDelta;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
     switch (event.type) {
@@ -2131,6 +2133,14 @@ export async function driveSession(session: AgentSession, prompt: string, option
         }
         break;
       case "message_start":
+        // Pi stores steering as another user message. Mark it in the child
+        // file only, so crash recovery can distinguish it from a new run.
+        if (event.message.role === "user") {
+          if (sawPrompt && session.sessionManager?.getSessionFile?.()) {
+            try { session.sessionManager.appendCustomEntry(CONTINUATION_ENTRY); } catch { /* best effort */ }
+          }
+          sawPrompt = true;
+        }
         if (event.message.role === "assistant") {
           collectedText = "";
         }
