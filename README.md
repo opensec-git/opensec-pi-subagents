@@ -573,7 +573,7 @@ missing `enabledModels`, or one with no usable entry, turns the check off.
   agent ran are reported too, since they are not on the branch.
 - A running agent's worktree is locked (`git worktree lock`) with its process id. When pi starts in a repository, a
   worktree whose process is gone (pi was killed or crashed) has its uncommitted work committed to
-  `pi-agent-<id>-recovered` and is removed unless it holds work a branch cannot carry; you are told either way.
+  `pi-agent-<id>` and is removed unless it holds work a branch cannot carry; you are told either way.
   Worktrees of agents running in another pi are left alone, and unlocked agent worktrees that still hold changes or
   ignored files are only reported. At the same start, `pi-agent-*` branches already merged into `HEAD` whose last
   commit is more than 7 days old are deleted (`git branch -d`); resuming such an agent afterwards is refused.

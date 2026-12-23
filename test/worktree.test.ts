@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -713,16 +713,74 @@ describe("leftover agent worktrees", () => {
     rmSync(wt.path, { recursive: true, force: true });
   });
 
-  it("saves an interrupted agent's uncommitted work to a recovered branch and removes the worktree", async () => {
+  it("saves an interrupted agent's uncommitted work to its own branch and removes the worktree", async () => {
     const wt = (await createWorktree(pi, repoDir, "crash1"))!;
     writeFileSync(join(wt.path, "README.md"), "work in progress\n");
     orphan(wt.path);
 
     const lines = await recoverLeftoverWorktrees(pi, repoDir);
 
-    expect(lines.join("\n")).toMatch(/Agent crash1 was interrupted.*pi-agent-crash1-recovered/);
-    expect(git(repoDir, "show", "pi-agent-crash1-recovered:README.md")).toBe("work in progress");
+    expect(lines.join("\n")).toMatch(/Agent crash1 was interrupted.*`pi-agent-crash1`/);
+    expect(git(repoDir, "show", "pi-agent-crash1:README.md")).toBe("work in progress");
     expect(existsSync(wt.path)).toBe(false);
+  });
+
+  it("a resume continues on the work a crash left, also while it is still being saved", async () => {
+    for (const [id, wait] of [["crash2", true], ["crash3", false]] as const) {
+      const wt = (await createWorktree(pi, repoDir, id))!;
+      writeFileSync(join(wt.path, "half.txt"), "half\n");
+      orphan(wt.path);
+      const recovery = recoverLeftoverWorktrees(pi, repoDir);
+      if (wait) await recovery;
+
+      expect(await restoreWorktree(pi, repoDir, wt, undefined)).toBeUndefined();
+      expect(wt.recovered).toMatchObject({ hasChanges: true, branch: `pi-agent-${id}` });
+      await recovery;
+      expect(readFileSync(join(wt.path, "half.txt"), "utf8")).toBe("half\n");
+
+      writeFileSync(join(wt.path, "rest.txt"), "rest\n");
+      const result = await cleanupWorktree(pi, repoDir, wt, "resumed");
+      expect(result.branch).toBe(`pi-agent-${id}`);
+      expect(git(repoDir, "ls-tree", "--name-only", result.branch!).split("\n")).toEqual(expect.arrayContaining(["half.txt", "rest.txt"]));
+    }
+  });
+
+  it("an agent without saved work has no earlier result", async () => {
+    const wt = (await createWorktree(pi, repoDir, "none1"))!;
+    await cleanupWorktree(pi, repoDir, wt, "nothing");
+    expect(await restoreWorktree(pi, repoDir, wt, { hasChanges: false })).toBeUndefined();
+    expect(wt.recovered).toBeUndefined();
+    await cleanupWorktree(pi, repoDir, wt, "nothing");
+  });
+
+  it("a link in place of an ignored folder never reaches the branch, so a merge keeps the folder", async () => {
+    writeFileSync(join(repoDir, ".gitignore"), "node_modules/\n");
+    git(repoDir, "add", "-A");
+    git(repoDir, "commit", "-m", "ignore");
+    mkdirSync(join(repoDir, "node_modules"));
+    writeFileSync(join(repoDir, "node_modules", "dep.js"), "dep\n");
+    for (const [id, agentCommits] of [["link1", false], ["link2", true]] as const) {
+      const wt = (await createWorktree(pi, repoDir, id))!;
+      symlinkSync(join(repoDir, "node_modules"), join(wt.path, "node_modules"));
+      symlinkSync("README.md", join(wt.path, `${id}-kept`));
+      writeFileSync(join(wt.path, `${id}.txt`), "work\n");
+      if (agentCommits) {
+        git(wt.path, "add", "-A");
+        git(wt.path, "commit", "-m", "agent's own commit");
+      }
+      const result = await cleanupWorktree(pi, repoDir, wt, "links");
+      const files = git(repoDir, "ls-tree", "--name-only", result.branch!).split("\n");
+      expect(files).toEqual(expect.arrayContaining([`${id}.txt`, `${id}-kept`]));
+      expect(files).not.toContain("node_modules");
+      expect(result.notes?.join()).toContain("`node_modules`");
+      git(repoDir, "merge", "-q", "--no-edit", result.branch!);
+      expect(readFileSync(join(repoDir, "node_modules", "dep.js"), "utf8")).toBe("dep\n");
+    }
+    const only = (await createWorktree(pi, repoDir, "link3"))!;
+    symlinkSync(join(repoDir, "node_modules"), join(only.path, "node_modules"));
+    expect((await cleanupWorktree(pi, repoDir, only, "only a link")).hasChanges).toBe(false);
+    expect(existsSync(only.path)).toBe(false);
+    expect(existsSync(join(repoDir, "node_modules", "dep.js"))).toBe(true);
   });
 
   it("leaves a worktree alone while its owner is alive", async () => {

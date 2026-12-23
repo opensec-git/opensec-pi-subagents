@@ -1063,6 +1063,11 @@ function finalTurnError(msg: AssistantMessage | undefined): string | undefined {
   return undefined;
 }
 
+/** Whether a turn ended the agent's work by itself: no tool call, no failure, no abort. */
+function isAnswer(msg: AssistantMessage): boolean {
+  return msg.stopReason !== "error" && msg.stopReason !== "aborted" && !msg.content.some((c) => c.type === "toolCall");
+}
+
 function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => void {
   if (!signal) return () => {};
   // An abort that landed before the session existed (a stop during startup,
@@ -1977,6 +1982,10 @@ export async function driveSession(session: AgentSession, prompt: string, option
   // which messages are this run's; the events can.
   let lastAssistant: AssistantMessage | undefined;
   let lastAssistantText = "";
+  // Every answer the run gave: the text of each turn that ended without a tool
+  // call. A steer or a nested agent's result can prompt the agent again after
+  // its report, and the reply to that must not replace the report.
+  const answers: string[] = [];
   const onTextDelta = options.onTextDelta;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
     switch (event.type) {
@@ -2003,7 +2012,8 @@ export async function driveSession(session: AgentSession, prompt: string, option
       case "turn_end":
         turnCount++;
         options.onTurnEnd?.(turnCount);
-        if (maxTurns != null) {
+        // A turn without tool calls is an answer: nothing is left to wrap up or cut off.
+        if (maxTurns != null && event.toolResults.length > 0) {
           if (!softLimitReached && turnCount >= maxTurns) {
             softLimitReached = true;
             session.steer("You have reached your turn limit. Wrap up immediately — provide your final answer now.");
@@ -2016,7 +2026,9 @@ export async function driveSession(session: AgentSession, prompt: string, option
       case "message_end":
         if (event.message.role === "assistant") {
           lastAssistant = event.message;
-          lastAssistantText = extractText(event.message.content).trim() || lastAssistantText;
+          const text = extractText(event.message.content).trim();
+          lastAssistantText = text || lastAssistantText;
+          if (text && isAnswer(event.message)) answers.push(text);
           const u = (event.message as any).usage;
           if (u) options.onAssistantUsage?.({
             input: u.input ?? 0,
@@ -2043,6 +2055,19 @@ export async function driveSession(session: AgentSession, prompt: string, option
   // the previous answer (#144).
   const startLen = session.messages.length;
   const final = () => lastAssistant ?? finalAssistant(session, startLen);
+  const answerText = (): string => {
+    const last = final();
+    const unfinished = collectedText.trim();
+    // Cut off mid-turn (stopped, failed, out of turns): the partial text follows whatever was already answered.
+    if (last === undefined || !isAnswer(last)) {
+      const partial = unfinished || (lastAssistant ? lastAssistantText : getLastAssistantText(session, startLen));
+      return [...answers, ...(partial && partial !== answers.at(-1) ? [partial] : [])].join("\n\n");
+    }
+    if (answers.length > 0) return answers.join("\n\n");
+    const earlier = unfinished || lastAssistantText || getLastAssistantText(session, startLen);
+    if (!earlier || extractText(last.content).trim()) return earlier;
+    return `(The agent's final message was empty. Its last text before that:)\n${earlier}`;
+  };
   // One prompt, raced against the watchdog's escalation. False when the run is
   // stuck in a tool that ignored the abort: the prompt is left behind (its
   // eventual settle is swallowed) and the run ends here as aborted.
@@ -2125,7 +2150,7 @@ export async function driveSession(session: AgentSession, prompt: string, option
   }
 
   return {
-    responseText: collectedText.trim() || (lastAssistant ? lastAssistantText : getLastAssistantText(session, startLen)),
+    responseText: answerText(),
     aborted,
     steered: softLimitReached,
     failure: finalTurnError(final()),

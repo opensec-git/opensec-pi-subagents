@@ -30,7 +30,7 @@ import { sessionFileOf, snapshotContext } from "./session-handoff.js";
 import type { AgentInvocation, AgentRecord, AgentResumeState, AgentTombstone, IsolationMode, MentionResolution, StopCause, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
-import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, restoreWorktree } from "./worktree.js";
+import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, restoreWorktree, type WorktreeInfo } from "./worktree.js";
 
 export type OnAgentComplete = (record: AgentRecord) => void;
 export type OnAgentStart = (record: AgentRecord) => void;
@@ -1635,20 +1635,23 @@ export class AgentManager {
     let worktreeCwd: string | undefined;
     // What an earlier run of a reopened agent left on its branch. A resumed
     // run that changes nothing keeps reporting that, not "no changes".
-    const priorWorktreeResult = options.restoreWorktree?.prior;
+    let priorResult = options.restoreWorktree?.prior;
     if (options.restoreWorktree) {
       if (!svc.isWorktreeIsolationEnabled()) {
         this.discardRun(run);
         throw new Error(`Cannot resume agent ${record.shortId ?? id}: it ran in a git worktree, and worktree isolation is turned off in this project.`);
       }
-      const wt = { ...options.restoreWorktree.worktree };
-      const error = await svc.restoreWorktree(pi, baseCwd, wt, priorWorktreeResult);
+      const wt: WorktreeInfo = { ...options.restoreWorktree.worktree };
+      const error = await svc.restoreWorktree(pi, baseCwd, wt, priorResult);
       if (error) {
         this.discardRun(run);
         throw new Error(`Cannot resume agent ${record.shortId ?? id} in its git worktree: ${error}. Nothing was run.`);
       }
+      const { recovered } = wt;
+      delete wt.recovered;
+      priorResult = recovered ?? priorResult;
       record.worktree = wt;
-      record.worktreeResult = priorWorktreeResult;
+      record.worktreeResult = priorResult;
       worktreeCwd = customCwd !== undefined ? wt.workPath : wt.path;
       this.worktreeRepos.add(baseCwd);
       if (record.status !== "running" || options.signal?.aborted) {
@@ -1827,7 +1830,7 @@ export class AgentManager {
           // committed and while its tree still exists; what it changes is
           // discarded, so a gate's output never lands on the branch.
           const wtResult = await svc.cleanupWorktree(pi, baseCwd, record.worktree, options.description, options.onBeforeWorktreeCleanup);
-          record.worktreeResult = wtResult.hasChanges || !priorWorktreeResult ? wtResult : priorWorktreeResult;
+          record.worktreeResult = wtResult.hasChanges || !priorResult ? wtResult : priorResult;
           // Appended to the prose only. A structured child's caller parses
           // `structuredJson`, which stays untouched — but `result` is also
           // what a human reads, so the note still belongs on it.
@@ -1865,7 +1868,7 @@ export class AgentManager {
         if (record.worktree) {
           try {
             const wtResult = await svc.cleanupWorktree(pi, baseCwd, record.worktree, options.description);
-            record.worktreeResult = wtResult.hasChanges || !priorWorktreeResult ? wtResult : priorWorktreeResult;
+            record.worktreeResult = wtResult.hasChanges || !priorResult ? wtResult : priorResult;
             // A failed run can still have changed files: say where they went,
             // on the error every failure surface shows.
             const note = worktreeNote(record.worktreeResult, baseCwd, customCwd !== undefined);
@@ -1892,7 +1895,7 @@ export class AgentManager {
       if (record.worktree) {
         try {
           const wtResult = await svc.cleanupWorktree(pi, baseCwd, record.worktree, options.description);
-          record.worktreeResult = wtResult.hasChanges || !priorWorktreeResult ? wtResult : priorWorktreeResult;
+          record.worktreeResult = wtResult.hasChanges || !priorResult ? wtResult : priorResult;
           const note = worktreeNote(record.worktreeResult, baseCwd, customCwd !== undefined);
           if (note) record.result = (record.result ?? "") + note;
         } catch { /* ignore cleanup errors */ }

@@ -168,6 +168,8 @@ export interface WorktreeInfo {
    * monorepo package), so the requested scoping survives isolation.
    */
   workPath: string;
+  /** Set by `restoreWorktree` when a crashed run's work was found on the branch: its result, never recorded. */
+  recovered?: WorktreeCleanupResult;
   /**
    * The repository's `refs/stash` when the agent started (undefined: no
    * stash). `git stash` in a worktree writes the stash shared with the main
@@ -524,15 +526,21 @@ async function commitAndRemove(
   let head: string;
   let checkedOutBranch: string | undefined;
   let keepReasons: string[];
+  let links: string[] = [];
   try {
     // Single tree walk: returns HEAD oid, branch name, dirty state, AND ignored paths.
     const statusRaw = await git(pi, worktree.path, ["status", "--porcelain=v2", "--branch", "--ignored=matching"], 10000);
     const parsed = parsePorcelainV2(statusRaw);
     checkedOutBranch = parsed.branch;
 
-    if (parsed.hasChanges) {
-      // Changes exist — stage and commit them
-      await git(pi, worktree.path, ["add", "-A"], 10000);
+    let commit = parsed.hasChanges;
+    if (parsed.hasChanges || parsed.head !== worktree.baseSha) {
+      // Changes exist — stage and commit them, without links that would replace an ignored folder on merge.
+      if (parsed.hasChanges) await git(pi, worktree.path, ["add", "-A"], 10000);
+      links = await unstageIgnoredLinks(pi, cwd, worktree);
+      if (links.length > 0) commit = (await git(pi, worktree.path, ["diff", "--cached", "--name-only", "HEAD"], 10000)) !== "";
+    }
+    if (commit) {
       // Truncate description for commit message (no shell sanitization needed — pi.exec uses argv)
       const safeDesc = agentDescription.slice(0, 200);
       // No signing: a gpg/ssh signing setup that needs a passphrase or agent
@@ -577,6 +585,7 @@ async function commitAndRemove(
 
   const stash = await stashNote(pi, worktree);
   if (stash) notes.push(stash);
+  if (links.length > 0 && head !== worktree.baseSha) notes.push(`Not on the branch: links in place of folders git ignores (${listPaths(links)}).`);
 
   if (head === worktree.baseSha) {
     if (keepReasons.length > 0) {
@@ -661,6 +670,34 @@ async function unsavableContent(
   return reasons;
 }
 
+/**
+ * Take links out of the commit that stand where the repository ignores a
+ * directory, such as a `node_modules` linked to the main checkout.
+ * `node_modules/` in .gitignore does not match a link, and merging one would
+ * replace the user's ignored folder without a conflict. The link itself stays
+ * in the worktree. Returns the paths left out.
+ */
+async function unstageIgnoredLinks(pi: ExtensionAPI, repo: string, worktree: WorktreeInfo): Promise<string[]> {
+  const raw = await git(pi, worktree.path, ["diff", "--cached", "--raw", "-z", "--no-renames", "--diff-filter=A", worktree.baseSha], 10000);
+  const fields = raw.split("\0");
+  const links: string[] = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    if (fields[i].startsWith(":000000 120000 ")) links.push(fields[i + 1]);
+  }
+  if (links.length === 0) return [];
+  // Asked in the main checkout: git refuses to look past a link, and that is where the folder would be lost.
+  const top = await git(pi, repo, ["rev-parse", "--show-toplevel"], 5000);
+  const ignored: string[] = [];
+  for (const link of links) {
+    try {
+      await git(pi, top, ["check-ignore", "-q", "--", `${link}/`], 5000);
+      ignored.push(link);
+    } catch { /* not ignored */ }
+  }
+  if (ignored.length > 0) await git(pi, worktree.path, ["rm", "--cached", "-q", "--", ...ignored.map((p) => `:(top,literal)${p}`)], 10000);
+  return ignored;
+}
+
 /** Read-only check shared by list_subagents and restore. Never create or lock a worktree when listing. */
 export async function worktreeResumeTarget(
   pi: ExtensionAPI,
@@ -711,6 +748,14 @@ export async function restoreWorktree(
   worktree: WorktreeInfo,
   prior: WorktreeCleanupResult | undefined,
 ): Promise<string | undefined> {
+  await recoveries.get(repoLockKey(repo))?.catch(() => {});
+  if (!prior?.hasChanges) {
+    // A run that a crash cut off recorded no result, but startup saved its work to the agent's branch.
+    try {
+      await git(pi, repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${worktree.branch}`], 5000);
+      prior = worktree.recovered = { hasChanges: true, branch: worktree.branch, path: worktree.path };
+    } catch { /* it left none */ }
+  }
   if (existsSync(worktree.path)) {
     try {
       await git(pi, worktree.path, ["rev-parse", "--is-inside-work-tree"], 5000);
@@ -892,7 +937,8 @@ function agentWorktreeId(path: string): string | undefined {
  *
  * - Locked by a process that is gone (pi was killed, crashed, or quit before
  *   cleanup finished): cleaned up like a finished agent's, so uncommitted work
- *   is committed to `pi-agent-<id>-recovered` and the worktree is removed
+ *   is committed to `pi-agent-<id>`, the branch a resume of the agent
+ *   continues on, and the worktree is removed
  *   unless it holds work a branch cannot carry. A registration whose directory
  *   is gone is unlocked so `git worktree prune` can drop it.
  * - Locked by a live process: an agent running now, here or in another pi.
@@ -903,7 +949,19 @@ function agentWorktreeId(path: string): string | undefined {
  *
  * Returns one line per worktree worth telling the user about.
  */
-export async function recoverLeftoverWorktrees(pi: ExtensionAPI, repo: string): Promise<string[]> {
+export function recoverLeftoverWorktrees(pi: ExtensionAPI, repo: string): Promise<string[]> {
+  const key = repoLockKey(repo);
+  const recovery = recoverWorktrees(pi, repo);
+  recoveries.set(key, recovery);
+  const done = () => { if (recoveries.get(key) === recovery) recoveries.delete(key); };
+  recovery.then(done, done);
+  return recovery;
+}
+
+/** Recoveries still running, by repository: a resume waits, so its worktree is not removed under it. */
+const recoveries = new Map<string, Promise<unknown>>();
+
+async function recoverWorktrees(pi: ExtensionAPI, repo: string): Promise<string[]> {
   const gitDir = findPlainGitDir(repo);
   if (gitDir === null || (gitDir !== undefined && !hasAnyAgentWorktreeDir(gitDir))) return [];
   let registered: RegisteredWorktree[];
@@ -940,7 +998,7 @@ export async function recoverLeftoverWorktrees(pi: ExtensionAPI, repo: string): 
       // already holds it, else where it left the repository's history.
       const onBranch = (await git(pi, repo, ["for-each-ref", "--count=1", "--contains", head, "refs/heads"], 5000)) !== "";
       const baseSha = onBranch ? head : await git(pi, repo, ["merge-base", head, "HEAD"], 5000);
-      const info: WorktreeInfo = { path: wt.path, branch: `pi-agent-${id}-recovered`, baseSha, workPath: wt.path };
+      const info: WorktreeInfo = { path: wt.path, branch: `pi-agent-${id}`, baseSha, workPath: wt.path };
       const result = await cleanupWorktree(pi, repo, info, `work of agent ${id}, recovered after pi stopped`);
       if (!result.hasChanges) continue;
       const where = [

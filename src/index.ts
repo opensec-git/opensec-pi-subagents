@@ -1387,7 +1387,7 @@ export default function (pi: ExtensionAPI) {
   // Capture ctx from session_start for RPC spawn handler + start the scheduler.
   // This also wires the RPC handlers and broadcasts readiness — on the first
   // bound session_start, so a filtered-out activation never advertises (#142).
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     disposed = false;
     currentCtx = ctx;
     currentSession = sessionFileOf(ctx);
@@ -1458,6 +1458,9 @@ export default function (pi: ExtensionAPI) {
       if (message) outbox.add({ ids: [run.id], build: () => message });
       else interruptedWorkflows.push(run);
     }
+    // `pi -p` starts with a prompt: that run takes these along
+    // (before_agent_start). A turn of their own would race the prompt.
+    if (event?.reason === "startup" && holdIsPrint(ctx)) outbox.disarm();
     // Agents the last end of this session interrupted, named once to the next
     // run so it resumes them rather than starting fresh ones. Not those whose
     // result is about to be delivered, nor any running again (a /reload).
@@ -2437,6 +2440,13 @@ export default function (pi: ExtensionAPI) {
   });
   // Keeps the raw output of every call a codemode script makes; see codemode-guard.ts.
   pi.on("tool_result", (event) => codemodeAudit.onToolResult(event));
+
+  // Results still waiting when a prompt starts a run go in with it, so the
+  // answer covers both and no second turn follows for them.
+  pi.on("before_agent_start", () => {
+    const message = disposed ? undefined : outbox.take();
+    if (message) return { message: { customType: "subagent-notification", display: true, ...message } };
+  });
 
   // The first run after a restart learns, once, which agents the session's end
   // interrupted, so it resumes them instead of launching fresh ones.
