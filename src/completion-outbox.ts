@@ -23,6 +23,15 @@ import type { NotificationDetails } from "./types.js";
 /** How long an idle parent's notification is held before it is sent. */
 export const NOTIFICATION_HOLD_MS = 200;
 
+/** Pi's saved message is the receipt. A steer can disappear before it reaches history. */
+export function savedNotifications(entry: unknown): NotificationDetails[] {
+  const e = entry as { type?: string; customType?: string; details?: NotificationDetails } | null;
+  if (e?.type !== "custom_message" ||
+      (e.customType !== "subagent-notification" && e.customType !== "workflow-result") ||
+      typeof e.details?.id !== "string") return [];
+  return [e.details, ...(Array.isArray(e.details.others) ? e.details.others.filter(d => typeof d?.id === "string") : [])];
+}
+
 export interface OutboxMessage {
   content: string;
   details: NotificationDetails;

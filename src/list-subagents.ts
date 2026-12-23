@@ -143,6 +143,8 @@ export interface FormatOptions {
   offset?: number;
   /** The previous call's signature, to say when nothing changed. */
   previousSignature?: string;
+  /** Active or undelivered workflow runs, without their individual children. */
+  workflows?: { id: string; status: string; name?: string }[];
 }
 
 export function agentPage(all: ListedAgent[], opts: FormatOptions = {}) {
@@ -162,10 +164,14 @@ export function agentPage(all: ListedAgent[], opts: FormatOptions = {}) {
 
 export function formatAgentList(all: ListedAgent[], opts: FormatOptions = {}, page = agentPage(all, opts)): string {
   const { shown, hidden, nextOffset } = page;
-  if (!shown.length) return !all.length ? "No agents in this session." : "No matching agents on this page.";
-  const lines = ["id | type | status | task", ...shown.map(row)];
+  const workflows = opts.workflows ?? [];
+  if (!shown.length && !workflows.length) return !all.length ? "No agents in this session." : "No matching agents on this page.";
+  const lines = shown.length ? ["id | type | status | task", ...shown.map(row)] : [];
   if (hidden > 0) lines.push(`${hidden} older. Continue with offset=${nextOffset} and the same filter.`);
-  if (shown.some(isRunningEntry) && opts.previousSignature === listSignature(all)) {
+  for (const run of workflows) {
+    lines.push(`Workflow ${run.id} | ${run.status}${run.name ? " | " + cell(run.name) : ""}`);
+  }
+  if (!workflows.length && shown.some(isRunningEntry) && opts.previousSignature === listSignature(all)) {
     lines.push("Nothing changed. Active agents report automatically.");
   }
   return lines.join("\n");

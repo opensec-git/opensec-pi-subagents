@@ -130,6 +130,12 @@ it("scopes pending results to their owner and ignores receipts for a previous ru
   const entries = [record(1), record(2), receipt];
   expect(pendingResultsFromEntries(entries, "one")).toMatchObject([{ startedAt: 2 }]);
   expect(pendingResultsFromEntries(entries, "two")).toEqual([]);
+  const group = {
+    type: "custom_message", customType: "subagent-notification",
+    details: { id: "b", startedAt: 1, others: [{ id: "a", startedAt: 1 }] },
+  };
+  expect(pendingResultsFromEntries([record(1), group], "one")).toEqual([]);
+  expect(pendingResultsFromEntries([...entries, group], "one")).toMatchObject([{ startedAt: 2 }]);
 });
 
 it("preserves a group-held result on shutdown", async () => {

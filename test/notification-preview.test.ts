@@ -9,7 +9,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { RECORD_ENTRY_TYPE } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
-import subagentsExtension from "../src/index.js";
+import subagentsExtension, { pendingResultsFromEntries } from "../src/index.js";
 import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
@@ -105,7 +105,10 @@ describe("complete answers in notifications", () => {
     turnEnd(b);
     expect(receipts()).toHaveLength(0);
     turnEnd(b);
-    expect(receipts()).toHaveLength(1);
+    expect(receipts()).toHaveLength(0);
+    const notice = { type: "custom_message", ...b.pi.sendMessage.mock.calls[1][0] };
+    expect(pendingResultsFromEntries([entry])).toHaveLength(1);
+    expect(pendingResultsFromEntries([entry, notice])).toEqual([]);
     turnEnd(b);
     expect(sentContents(b)).toHaveLength(2);
     expect(sentContents(b)[1]).toEqual(sentContents(b)[0]);

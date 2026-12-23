@@ -407,6 +407,8 @@ export interface AgentInvocation {
 /** Details attached to custom notification messages for visual rendering. */
 export interface NotificationDetails {
   id: string;
+  /** Identifies this run when a resumed agent reuses its ID. */
+  startedAt?: number;
   description: string;
   status: string;
   toolUses: number;

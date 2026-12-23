@@ -227,7 +227,7 @@ describe("a background agent across a session switch (real session runtime)", ()
     expect(runtime.session.sessionFile).toBe(fileA);
     expect(await waitFor(() => parentTurns.some(hasResult))).toBe(true);
     expect(parentTurns.filter(hasResult)).toHaveLength(1);
-    expect(await waitFor(() => entriesOf(fileA).some((e) => e.customType === "subagents:delivered"))).toBe(true);
+    expect(await waitFor(() => entriesOf(fileA).some(e => e.type === "custom_message" && e.customType === "subagent-notification"))).toBe(true);
     // Shown in A again, as finished.
     expect(registry()?.getRecord(id)?.status).toBe("completed");
     expect(fileB).not.toBe(fileA);

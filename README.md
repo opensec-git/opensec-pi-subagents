@@ -72,7 +72,7 @@ Agent({ subagent_type: "Explore", prompt: "Find authentication code", descriptio
 | `get_subagent_result` | Recovers a finished agent’s answer when it is no longer in context. Use `verbose` for the conversation. With other jobs active, a headless parent may receive a notification even with `wait: true`. |
 | `steer_subagent` | Redirects a running agent. With `workflow_id`, redirects one running agent of a `SubagentWorkflow` run instead, named by its label, its agent ID or `#N`. |
 | `stop_subagent` | Stops a running or queued agent the session started with `Agent`, by ID or handle — the same stop as the `/agents` panel and `subagents:rpc:stop`. A stopped run can continue if it created a usable session. Refuses a workflow's agent (pointing to `workflow_stop`) and a nested agent (its parent owns it). |
-| `list_subagents` | Lists top-level agents of this session by ID, type, status and latest task. Rows flag pending notifications and unavailable conversations. |
+| `list_subagents` | Lists top-level agents by ID, type, status and latest task, plus active workflows and pending workflow results. |
 | `SubagentWorkflow` | Runs repeatable multi-agent work (`agent()`, `parallel()`, `pipeline()`). |
 | `workflow_stop` | Stops a `SubagentWorkflow` run of this session by its task ID (`wf_…`), the same stop as `x` in `/agents → Workflows`; with `agent`, stops only that agent of the run, as `s` there does (its `agent()` call returns `null`). Registered only when workflows are on. |
 
@@ -89,12 +89,15 @@ When a background agent (or workflow) finishes, the main session is notified, as
 
 - A busy parent gets the notification after its current batch of tool calls, before its next model call; running tools
   are not interrupted. Everything that finished during that batch arrives as one message.
+- When a batch launches workflows, Pi allows up to 25 ms in total for quick results to reach the next model call.
+  Each workflow stops holding the batch as soon as it finishes or starts a child. Ordinary agent calls add no wait.
 - An idle parent gets a turn about 200 ms after a completion, together with anything else that finished in that window.
 - If you interrupt the parent (`Esc`), what was waiting is kept and delivered once the interrupted turn has stopped,
   starting a turn.
 - Reading a result with `get_subagent_result` (or the RPC `consume`) before the notification is sent suppresses it.
-- A failed send stays pending until the next delivery boundary. Reopening the same saved session restores
-  unacknowledged results. If Pi exits between accepting a message and saving its receipt, the message can repeat.
+- A failed send stays pending until the next delivery boundary. Pi saves ready results with the turn when supported.
+  The saved notification itself confirms delivery. If a queued message disappears before Pi saves it, reopening
+  the same session restores the result. Explicit reads still acknowledge the result immediately.
 - The parent receives each agent’s full answer in `<result>`, including grouped completions. The notification also
   reports the answer’s byte count, model and thinking level when available. The terminal shows a compact preview.
   An interrupted run includes the available text and its status. Large answers count toward the parent’s context window.
@@ -458,9 +461,10 @@ parser2 | general-purpose | running | Fix parser
 query3 | Explore | error (notice pending) | Trace database failures
 auth1 | Explore | completed | Trace login
 tests4 | general-purpose | stopped by parent (no resume) | Run tests
+Workflow wf_35f61e47891f | running | audit
 ```
 
-Each row has four fields. Supplied task descriptions keep their full length on one line. A resume without a description uses a short preview of the new prompt. A vertical bar inside a field
+Each agent row has four fields. Supplied task descriptions keep their full length on one line. A resume without a description uses a short preview of the new prompt. A vertical bar inside a field
 becomes `｜`. The optional `notice pending` marker concerns delivery only. Listing never reads a result.
 Wait for queued or stopping work. A settled run can normally resume unless marked `no resume`. A saved
 conversation is checked for a readable header and an available agent type. For removed worktrees, the tool
@@ -468,8 +472,8 @@ checks the branch or base commit without checking it out. Resuming still revalid
 
 The list puts active jobs and pending results first. When there are more results, repeat with the displayed
 `offset` and the same filter. A status filter also applies to active and pending rows.
-If there are no top-level agents, the empty list indicates whether a workflow is active or its result is
-pending delivery. Workflow children stay private to their workflow.
+Workflow lines show the run ID, state and name when available. `running` includes paused workflows and
+`undelivered` includes pending workflow results. Delivered workflows and individual children stay out of the list.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

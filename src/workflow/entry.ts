@@ -13,7 +13,7 @@
  * session file stores does not depend on the code that draws it.
  */
 
-import type { OutboxMessage } from "../completion-outbox.js";
+import { type OutboxMessage, savedNotifications } from "../completion-outbox.js";
 import { isOtherLiveProcess, type ProcessIdentity } from "../process-identity.js";
 import type { WorkflowMeta } from "./meta.js";
 import type { WorkflowEntry, WorkflowRunStatus } from "./progress.js";
@@ -36,6 +36,9 @@ export function pendingWorkflowRuns(entries: readonly unknown[], owner: string):
   const pending = new Map<string, WorkflowRunEntry>();
   for (const entry of entries) {
     const e = entry as { type?: string; customType?: string; data?: { ids?: unknown } } | null;
+    if (e?.type === "custom_message") {
+      for (const notice of savedNotifications(e)) pending.delete(notice.id);
+    }
     if (e?.type !== "custom" || !e.data) continue;
     if (e.customType === WORKFLOW_RUN_ENTRY) {
       const run = e.data as WorkflowRunEntry;

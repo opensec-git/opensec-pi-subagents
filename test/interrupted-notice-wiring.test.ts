@@ -145,7 +145,20 @@ describe("interrupted workflow recovery", () => {
     expect(await c.lifecycle.get("before_agent_start")({}, ctx())).toBeUndefined();
     await c.lifecycle.get("turn_end")(end);
     expect(c.pi.sendMessage.mock.calls[0][0].content).toBe(content);
-    expect(c.pi.appendEntry).toHaveBeenCalledWith("subagents:delivered", expect.objectContaining({ ids: [id] }));
+    // A successful send followed by a cleared queue leaves no custom_message.
+    expect(c.pi.appendEntry).not.toHaveBeenCalledWith("subagents:delivered", expect.anything());
+    crash(c);
+    const missing = [...branch, ...entriesOf(c.pi)];
+    const d = await bootSession(missing);
+    const prior = { type: "custom", customType: "another-extension", data: {} };
+    const boundary = await d.lifecycle.get("turn_end")({ ...end, entries: [prior] }, ctx());
+    expect(boundary.entries).toEqual([prior, expect.objectContaining({ type: "custom_message", content })]);
+    expect(boundary.continue).toBe(true);
+    expect(d.pi.sendMessage).not.toHaveBeenCalled();
+    crash(d);
+    const reopened = await bootSession([...missing, ...boundary.entries]);
+    await reopened.lifecycle.get("turn_end")(end);
+    expect(reopened.pi.sendMessage).not.toHaveBeenCalled();
     expect(runAgent).not.toHaveBeenCalled();
   });
 });

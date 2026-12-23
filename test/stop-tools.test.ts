@@ -92,12 +92,47 @@ describe("workflow_stop", () => {
   it("distinguishes active and pending workflows on an empty agent list without consuming the result", async () => {
     const { tools, lifecycle, runId, pi } = await startRun();
     const list = async () => textOf(await call(tools, "list_subagents", {}));
-    expect(await list()).toBe("No top-level agents. Workflow active. Results arrive automatically.");
+    expect(await list()).toBe(`Workflow ${runId} | running | pair`);
     await call(tools, "workflow_stop", { task_id: runId });
-    expect(await list()).toBe("No top-level agents. Workflow result pending delivery.");
+    expect(await list()).toBe(`Workflow ${runId} | notice pending | pair`);
     lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "toolUse" } });
     expect(pi.sendMessage).toHaveBeenCalledOnce();
     expect(await list()).toBe("No agents in this session.");
+  });
+
+  it("keeps a workflow actionable alongside ordinary agents and respects list filters", async () => {
+    const { tools, runId, context } = await startRun();
+    const started = await call(tools, "Agent", {
+      prompt: "read", description: "side task", subagent_type: "Explore", run_in_background: true,
+    }, context);
+    const id = /Agent ID: (\S+)/.exec(textOf(started))![1];
+    const list = async (status: string) => textOf(await call(tools, "list_subagents", { status }, context));
+    const all = await list("all");
+    expect(all).toContain(id);
+    expect(all).toContain(`Workflow ${runId} | running | pair`);
+    expect(all).not.toMatch(/alpha|beta/);
+    expect(await list("running")).toContain(runId);
+    expect(await list("undelivered")).not.toContain(runId);
+    await call(tools, "workflow_stop", { task_id: runId }, context);
+    expect(await list("undelivered")).toContain(`Workflow ${runId} | notice pending`);
+    expect(await list("running")).not.toContain(runId);
+    await call(tools, "stop_subagent", { agent_id: id }, context);
+  });
+
+  it("flags rejected workflow calls as errors before starting a run", async () => {
+    const { pi, tools } = makePi();
+    subagentsExtension(pi);
+    for (const [params, reason] of [
+      [{ script: "return 1" }, /export const meta/],
+      [{ scriptPath: "missing.js" }, /script/i],
+      [{ resumeFromRunId: "wf_000000000000" }, /wf_000000000000/],
+    ] as const) {
+      const result = await call(tools, "SubagentWorkflow", params, ctx({ cwd: hermetic.dir }));
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toMatch(reason);
+    }
+    expect(pi.appendEntry).not.toHaveBeenCalledWith("subagents:workflow-run", expect.anything());
+    expect(runAgent).not.toHaveBeenCalled();
   });
 
   it("is not registered when workflows are off", () => {
@@ -278,17 +313,22 @@ describe("stop_subagent", () => {
     const notify = vi.fn();
     const r = await call(tools, "stop_subagent", { agent_id: id }, ctx({ hasUI: true, ui: { notify, setStatus: vi.fn(), setWidget: vi.fn() } }));
     expect(textOf(r)).toContain(`Stopped agent ${id} ("stoppable agent")`);
+    expect(textOf(r)).toContain("Agent({resume, prompt})");
     expect(notify).toHaveBeenCalledWith('Stopped "stoppable agent".', "info");
 
     const again = await call(tools, "stop_subagent", { agent_id: id });
     expect(textOf(again)).toMatch(/is not running \(status: stopped\)/);
   });
 
-  it("refuses an unknown id", async () => {
-    const { tools } = await spawn();
-    const r = await call(tools, "stop_subagent", { agent_id: "nope" });
-    expect(r.isError).toBe(true);
-    expect(textOf(r)).toMatch(/Agent not found/);
+  it("points failed lookups to the session list", async () => {
+    const { pi, tools } = makePi();
+    subagentsExtension(pi);
+    for (const tool of ["stop_subagent", "steer_subagent", "get_subagent_result", "Agent"]) {
+      const args = tool === "Agent" ? { resume: "nope", prompt: "go" } : { agent_id: "nope", message: "go" };
+      const result = await call(tools, tool, args);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toMatch(/Agent not found: "nope".*list_subagents/);
+    }
   });
 
   it("does not reach another session's agent", async () => {

@@ -26,7 +26,7 @@ import { boundBashTimeout, getAgentConversation, getDefaultMaxTurns, getGraceTur
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
 import { boundCodemodeTimeout, CODEMODE_TOOL_NAME, createCodemodeAudit, getCodemodeTimeoutSeconds, setCodemodeTimeoutSeconds } from "./codemode-guard.js";
-import { CompletionOutbox, NOTIFICATION_HOLD_MS } from "./completion-outbox.js";
+import { CompletionOutbox, NOTIFICATION_HOLD_MS, savedNotifications } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents, projectAgentNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS, READ_ONLY_TOOLS } from "./default-agents.js";
@@ -142,6 +142,7 @@ function stillRunningText(state: "running" | "queued" | "stopping"): string {
 
 /** How long a foreground `Agent` call runs before its row offers the background key. */
 const BACKGROUND_HINT_DELAY_MS = 2000;
+const WORKFLOW_LAUNCH_GRACE_MS = 25;
 
 /** The `backgroundKey` default: Claude Code's ctrl+b (`task:background`). */
 const DEFAULT_BACKGROUND_KEY = "ctrl+b";
@@ -304,6 +305,7 @@ function buildNotificationDetails(record: AgentRecord, resultMaxLen: number, act
 
   return {
     id: record.id,
+    startedAt: record.startedAt,
     description: record.description,
     status: record.status,
     toolUses: record.toolUses,
@@ -363,6 +365,11 @@ export function pendingResultsFromEntries(entries: readonly unknown[], owner?: s
   const pending = new Map<string, AgentRecord>();
   for (const entry of entries) {
     const e = entry as { type?: unknown; customType?: unknown; data?: Record<string, unknown> } | null;
+    if (e?.type === "custom_message") {
+      for (const notice of savedNotifications(e)) {
+        if (pending.get(notice.id)?.startedAt === notice.startedAt) pending.delete(notice.id);
+      }
+    }
     if (e?.type !== "custom" || !e.data) continue;
     if (e.customType === RECORD_ENTRY_TYPE && typeof e.data.id === "string") {
       if (e.data.pending !== true || (owner && e.data.owner && owner !== e.data.owner)) {
@@ -884,7 +891,8 @@ export default function (pi: ExtensionAPI) {
     // While the headless hold waits at the run's last boundary the run is over (no signal), but the hold
     // takes what is pending itself: a timer send would land in a queue it cannot see (headless-hold.ts).
     () => holdActive || parentTurnActive(),
-    acknowledge,
+    // Release in-memory tracking only. Pi may still clear its steering queue.
+    ids => { for (const id of ids) awaitingDelivery.delete(id); },
   );
 
   // An explicit read can also consume a result held for a group.
@@ -1844,7 +1852,7 @@ export default function (pi: ExtensionAPI) {
 
   /**
    * Requeue unacknowledged answers for their owning session. They stay
-   * recoverable until a handoff or explicit read writes the receipt.
+   * recoverable until Pi saves the notification or an explicit read writes a receipt.
    */
   function deliverPendingResults(branch: readonly unknown[]): ReturnType<typeof pendingResultsFromEntries> {
     const pending = pendingResultsFromEntries(branch, currentSession);
@@ -2565,6 +2573,16 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
+  // Pi commits boundary entries directly to the transcript. Queued steers
+  // can be cleared between turn_end and the next provider request.
+  function takeNotice() {
+    const message = outbox.take();
+    if (!message) return;
+    holdWaited = 0;
+    holdLastEnd = 0;
+    return { type: "custom_message" as const, customType: "subagent-notification", display: true, ...message };
+  }
+
   async function holdUntilNotice(event: any, ctx: any) {
     const clock = holdRunClock(holdCfg.pollMs, holdCfg.freezeSlackMs);
     const step = Math.min(holdCfg.pollMs, 500);
@@ -2574,21 +2592,11 @@ export default function (pi: ExtensionAPI) {
       if (outbox.pendingIds().length > 0) {
         // Completions landing together share one turn, as the outbox's own window batches them.
         await new Promise(resolve => setTimeout(resolve, NOTIFICATION_HOLD_MS));
-        const message = outbox.take();
+        const message = takeNotice();
         if (message) {
           const running = holdRunning().length;
           process.stderr.write(`[headless-hold] a subagent notice is queued after ${Math.round(clock.ran / 1000)} s; continuing (${running} still running)\n`);
-          holdLastEnd = 0;
-          return {
-            entries: [...(event.entries ?? []), {
-              type: "custom_message" as const,
-              customType: "subagent-notification",
-              content: message.content,
-              display: true,
-              details: message.details,
-            }],
-            continue: true,
-          };
+          return { entries: [...(event.entries ?? []), message], continue: true };
         }
       }
       // A message another extension queued for the parent: pi continues the run with it.
@@ -2621,11 +2629,57 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  // The parent's tool batch is done and its next model call not yet made: the
-  // boundary where completions are delivered, as in Claude Code.
-  pi.on("turn_end", (event) => {
+  // A short script can finish just after its tool returns. Give the whole
+  // batch one deadline, releasing each launch on its first child or notice.
+  const launchWaiters = new WeakMap<WorkflowTask, () => void>();
+  function waitForLaunches(tasks: WorkflowTask[], signal?: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const timer = setTimeout(done, WORKFLOW_LAUNCH_GRACE_MS);
+      function done() {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        for (const task of tasks) launchWaiters.delete(task);
+        resolve();
+      }
+      signal?.addEventListener("abort", done, { once: true });
+      let remaining = tasks.length;
+      for (const task of tasks) {
+        launchWaiters.set(task, () => {
+          launchWaiters.delete(task);
+          if (--remaining === 0) done();
+        });
+      }
+    });
+  }
+
+  // Pi awaits this boundary before making the parent's next model call.
+  pi.on("turn_end", async (event, ctx) => {
     registerTurnGroup();
-    outbox.onTurnEnd(event.message.role === "assistant" ? event.message.stopReason : undefined);
+    const reason = event.message.role === "assistant" ? event.message.stopReason : undefined;
+    if (reason === "toolUse" && workflowTasks.size && event.toolResults?.length && !disposed) {
+      const launches: WorkflowTask[] = [];
+      for (const result of event.toolResults) {
+        if (result.toolName !== SUBAGENT_TOOL_NAMES.WORKFLOW || result.isError) continue;
+        const id = (result.details as { taskId?: string } | undefined)?.taskId;
+        const task = id && workflowTasks.get(id);
+        if (task && task.toolCallId === result.toolCallId && task.status === "running" &&
+            !task.agentCount && !task.abortController.signal.aborted) launches.push(task);
+      }
+      if (launches.length && !outbox.pendingIds().length) {
+        const signal = ctx.signal;
+        const generation = sessionGeneration;
+        if (signal?.aborted) return;
+        await waitForLaunches(launches, signal);
+        if (signal?.aborted || disposed || generation !== sessionGeneration) return;
+      }
+    }
+    if (Array.isArray(event.entries) && reason !== "aborted" && reason !== "error") {
+      if (disposed || ctx?.signal?.aborted) return;
+      const notice = takeNotice();
+      if (notice) return { entries: [...event.entries, notice], continue: true };
+      return;
+    }
+    outbox.onTurnEnd(reason);
   });
 
   const isRpcCtx = (ctx: ExtensionContext): boolean => (ctx as { mode?: string }).mode === "rpc";
@@ -3385,9 +3439,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
           : byId && isTopLevelAgent(byId) && manager.isVisible(byId) ? byId : undefined;
         const target = live && isTopLevelAgent(live) ? live : evicted;
         if (!target) {
-          return errorResult(
-            `Agent not found: "${params.resume}". Use list_subagents to find the exact ID in this session.`,
-          );
+          return unknownAgent(params.resume);
         }
         const id = target.id;
         // A detached resume hands control back while the record stays
@@ -3960,7 +4012,10 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
           rootSessionId: ctx.sessionManager.getSessionId(),
           workflowId: task.id,
         }),
-        onProgress: entries => updateWorkflowProgressBatch(task, entries),
+        onProgress: entries => {
+          updateWorkflowProgressBatch(task, entries);
+          if (task.agentCount) launchWaiters.get(task)?.();
+        },
         // The dialog's pause / skip / retry keys run through this; it is dropped
         // again when the task settles.
         onControl: control => { task.control = control; },
@@ -4005,10 +4060,11 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
     recordWorkflow(task, "finished", message);
     awaitingDelivery.set(task.id, undefined);
     if (nextTurn) {
-      pi.sendMessage({ customType: "workflow-result", content: message.content, display: false }, { deliverAs: "nextTurn" });
-      acknowledge([task.id]);
+      pi.sendMessage({ customType: "workflow-result", content: message.content, display: false, details: message.details }, { deliverAs: "nextTurn" });
+      awaitingDelivery.delete(task.id);
     } else {
       outbox.add({ ids: [task.id], build: () => message });
+      launchWaiters.get(task)?.();
     }
   }
 
@@ -4111,7 +4167,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       // A run from before a restart, `/resume` or `/reload` is found by its
       // files: its journal and saved script sit in this session's task dir.
       const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks, id => savedWorkflow(ctx, id));
-      if (resumeFrom !== undefined && !resumeFrom.ok) return textResult(resumeFrom.message);
+      if (resumeFrom !== undefined && !resumeFrom.ok) return errorResult(resumeFrom.message);
 
       // A resume with no source of its own re-runs what that run ran. The
       // common case is an edited script, but "run that again, cheaply" should
@@ -4124,7 +4180,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         ctx.cwd,
         isProjectCodeTrusted(isProjectTrustedBy(ctx), ctx.cwd),
       );
-      if (!resolved.ok) return textResult(resolved.message);
+      if (!resolved.ok) return errorResult(resolved.message);
 
       // Parsed before anything is scheduled: a bad `meta` is an authoring error
       // the model can fix immediately, and reporting it as a background run
@@ -4133,7 +4189,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       try {
         meta = extractMeta(resolved.script).meta;
       } catch (err) {
-        return textResult(err instanceof Error ? err.message : String(err));
+        return errorResult(err instanceof Error ? err.message : String(err));
       }
 
       const runId = workflowRunId();
@@ -4488,6 +4544,10 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
 
   // ---- get_subagent_result tool ----
 
+  function unknownAgent(id: string) {
+    return errorResult(`Agent not found: "${id}". Use list_subagents to find the exact ID in this session.`);
+  }
+
   /** A finished top-level agent of this session whose record was released, by id or handle. */
   function evictedTopLevelAgent(ref: string): AgentResumeState | undefined {
     const byId = manager.findTombstone(ref);
@@ -4564,7 +4624,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         }
       }
       if (!record || !isTopLevelAgent(record)) {
-        return errorResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
+        return unknownAgent(params.agent_id);
       }
 
       // Wait for completion if requested. Cancellation stops only this tool
@@ -4687,7 +4747,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         if (target !== undefined && !target.ok) return errorResult(target.message);
         const record = target?.ok ? target.record : resolveAgentRef(params.agent_id);
         if (!record || (!inWorkflow && !isTopLevelAgent(record))) {
-          return errorResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
+          return unknownAgent(params.agent_id);
         }
         if (record.status !== "running") {
           const hint = !inWorkflow && record.status === "completed" && record.session && !manager.isRunActive(record.id)
@@ -4736,7 +4796,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       description:
         "Stop a running or queued agent this session started with Agent, by its ID or handle. It is stopped the way the " +
         "/agents panel stops it: its work so far stays readable with get_subagent_result, and an agent with a session can be continued later " +
-        "with Agent({resume})." + (workflows ? " For a SubagentWorkflow run or one of its agents, use workflow_stop instead." : ""),
+        "with Agent({resume, prompt})." + (workflows ? " For a SubagentWorkflow run or one of its agents, use workflow_stop instead." : ""),
       promptSnippet: "Stop a running background agent",
       parameters: Type.Object({
         agent_id: Type.String({
@@ -4749,7 +4809,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         // (resolveAgentRef), and only top-level ones — a nested child or a
         // workflow's agent is owned by something waiting on it.
         const record = resolveAgentRef(params.agent_id);
-        if (!record) return errorResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
+        if (!record) return unknownAgent(params.agent_id);
         if (record.workflowId !== undefined) {
           return errorResult(
             `Agent "${params.agent_id}" belongs to workflow ${record.workflowId}: stop it with ` +
@@ -4766,7 +4826,7 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
         return textResult(
           `Stopped agent ${record.shortId ?? record.id} ("${record.description}"). ` +
             (record.session || record.sessionFile
-              ? "Read partial output with get_subagent_result. Resume once settled with Agent({resume})."
+              ? "Read partial output with get_subagent_result. Resume once settled with Agent({resume, prompt})."
               : "No session to resume. Start a new agent if needed."),
         );
       },
@@ -4857,7 +4917,8 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       "Find this session’s top-level agents by short ID, type, status and latest task. Copy the ID exactly. " +
       "Use Agent({resume:\"<id>\",prompt:\"...\"}) for ended runs unless marked no resume. " +
       "Steer running agents only. Stop running or queued agents. Wait for stopping agents to settle. " +
-      "Notice pending means the result has not yet been delivered. get_subagent_result reads a result. Listing consumes nothing. Do not poll.",
+      "Notice pending means the result has not yet been delivered. get_subagent_result reads an agent result. Listing consumes nothing. Do not poll." +
+      (isWorkflowsEnabled() ? " Active and pending workflows appear separately. Use their IDs with workflow_stop." : ""),
     promptSnippet: "List this session’s top-level agents with their IDs and status",
     parameters: Type.Object({
       status: Type.Optional(
@@ -4881,16 +4942,19 @@ Give a new agent a self-contained goal, relevant context and constraints. Say wh
       const raw = (params as { status?: unknown }).status;
       const filter: ListFilter = typeof raw === "string" && (LIST_FILTERS as readonly string[]).includes(raw) ? (raw as ListFilter) : "all";
       const agents = listedAgents();
-      if (!agents.length) {
-        if ([...workflowTasks.values()].some(isWorkflowLive)) {
-          return textResult("No top-level agents. Workflow active. Results arrive automatically.");
+      const workflows = [];
+      if (filter === "all" || filter === "running") {
+        for (const task of workflowTasks.values()) {
+          if (isWorkflowLive(task)) workflows.push({ id: task.id, name: task.workflowName, status: task.status });
         }
-        if (outbox.pendingIds().some(id => WORKFLOW_RUN_ID.test(id))) {
-          return textResult("No top-level agents. Workflow result pending delivery.");
+      }
+      if (filter === "all" || filter === "undelivered") {
+        for (const id of outbox.pendingIds()) {
+          if (WORKFLOW_RUN_ID.test(id)) workflows.push({ id, name: workflowTasks.get(id)?.workflowName, status: "notice pending" });
         }
       }
       const options = {
-        filter,
+        filter, workflows,
         limit: typeof params.limit === "number" && Number.isFinite(params.limit) ? params.limit : undefined,
         offset: params.offset,
         previousSignature: lastListSignature,

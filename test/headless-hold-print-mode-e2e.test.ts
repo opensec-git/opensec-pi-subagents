@@ -23,14 +23,22 @@ afterEach(async () => {
 
 it("delivers a workflow that finished during model generation instead of sleeping through the notice", async () => {
   const sessionManager = SessionManager.inMemory();
+  // Keep this result late even when Pi catches short scripts at launch.
+  let releaseChild!: () => void;
+  const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
   let turn = 0;
   run = await runPrintMode({
     prompt: "go", live: false, hold: "extension", sessionManager,
     respond: async ctx => {
+      if (!ctx.tools?.some(tool => tool.name === "SubagentWorkflow")) {
+        await childGate;
+        return "ready";
+      }
       if (++turn === 1) {
-        return fauxToolCall("SubagentWorkflow", { script: 'export const meta = { name: "probe", description: "probe" }; return 17;' });
+        return fauxToolCall("SubagentWorkflow", { script: 'export const meta = { name: "probe", description: "probe" }; await agent("probe"); return 17;' });
       }
       if (turn === 2) {
+        releaseChild();
         await vi.waitFor(() => expect(sessionManager.getEntries().some(entry =>
           entry.type === "custom" && entry.customType === "subagents:workflow-run" &&
           (entry.data as { status: string }).status === "finished")).toBe(true), { timeout: 5000 });

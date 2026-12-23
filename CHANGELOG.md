@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Fast workflow results.** The parent allows up to 25 ms per launch batch for quick scripts to deliver their results before its next model request. Starting a child ends the wait for that workflow.
 - **Full answers in completion notifications.** Parents receive complete background answers, including grouped and restored results, and full workflow return values. Terminal previews stay compact. Use `get_subagent_result` to recover a prior answer or inspect its transcript.
 - **Delegation guidance.** The parent can choose between reusing a conversation and seeking an independent result. User constraints also apply to retries. Workflow launch messages direct the parent to rely on completion notifications and avoid rerunning a workflow to wait. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
 - **Workflow reference.** The tool includes a runnable example, the script API and a pointer to the installed guide for longer recipes. Workflow guidance consistently asks for explicit opt-in.
@@ -22,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Delivery recovery.** The saved notification confirms delivery. Clearing Pi’s steering queue no longer leaves a false receipt that suppresses recovery.
+- **Workflow visibility.** `list_subagents` shows active and pending workflow IDs alongside regular agents. Invalid workflow launches return tool errors. Agent lookup failures point to the list.
 - **Pending notifications.** Skip standalone sleeps in a headless parent when an answer is already queued. An empty `list_subagents` response identifies active workflows and pending workflow results.
 - **Result delivery.** Failed sends retain the full answer. Saved sessions recover pending agent and workflow results until handoff or explicit read. Notifications list the transcript path once.
 - **Interrupted work.** Recovery distinguishes interrupted workflows, queued jobs without checkpoints and deliberate stops. User stops no longer suggest continuation.

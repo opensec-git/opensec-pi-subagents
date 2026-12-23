@@ -133,7 +133,8 @@ describe("background agents at a session switch", () => {
       expect.objectContaining({ id, status: "completed", result: "BACKGROUND-RESULT" }),
     ]]);
     expect(appended(second.pi, id)[0][1].pending).toBe(true);
-    expect(second.pi.appendEntry).toHaveBeenCalledWith("subagents:delivered", expect.objectContaining({ ids: [id] }));
+    expect(second.pi.appendEntry).not.toHaveBeenCalledWith("subagents:delivered", expect.anything());
+    expect(second.pi.sendMessage.mock.calls[0][0].details).toMatchObject({ id, startedAt: appended(second.pi, id)[0][1].startedAt });
     expect(second.pi.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ customType: "subagent-notification" }),
       expect.anything(),

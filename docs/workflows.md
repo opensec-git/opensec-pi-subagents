@@ -33,6 +33,8 @@ You do not have to say "workflow" — the model picks the tool — but saying it
 
 The tool returns immediately. The run continues in the background. Its completion notification gives the parent the script’s full return value in `<result>`. For large batches, return only the data the parent needs. The separate `<failures>` log is capped at 4,000 characters.
 
+Before the next model request, Pi gives newly launched workflows up to 25 ms **per batch** to finish. A workflow leaves the wait when it starts a child or queues its result. If a notification is already waiting, Pi delivers it immediately. Workflows still running after the deadline continue in the background and deliver their results as usual.
+
 ```text
 Workflow "auth-audit" started in the background.
 Task ID: wf_9f3ab21c04de
@@ -42,7 +44,9 @@ The full result arrives by notification. Do NOT poll, sleep, or rerun the workfl
 Stop it with workflow_stop({task_id: "wf_9f3ab21c04de"}) — not bg_stop, which does not know workflow runs.
 ```
 
-Three things in there matter.
+Use `list_subagents` to recover a running workflow’s ID even when ordinary agents are present. A finished run stays visible while its notification is pending. If Pi loses a queued message before saving it, reopening the session recovers the saved answer without replaying the script.
+
+Three things in the launch response matter.
 
 **`Task ID`** is what `resumeFromRunId` and `workflow_stop` take, and what `/agents → Workflows` lists the run under.
 
