@@ -36,9 +36,9 @@
  * parent session records its resume state, so the host reopens it from there —
  * in the same process or after a restart.
  *
- * An entry without a `ref` cannot be continued. A journal whose `resume` calls
- * lack one replays nothing: rather than strand the first `resume` call, the run
- * pays in full.
+ * Failed follow-ups use the previous successful call's `ref` on retry.
+ * Older journals that lack references for both follow-ups and successful
+ * calls run live so the script has a child to continue.
  *
  * ## The file
  *
@@ -255,8 +255,10 @@ export class JournalReplay {
   over: boolean;
 
   constructor(entries: readonly WorkflowJournalEntry[]) {
-    // A replayed agent without a `ref` leaves nothing for a later `resume`.
-    const stranded = entries.some(entry => entry.resumed && entry.ref === undefined);
+    // A failed follow-up has no ref of its own. Retry it against the earlier
+    // success unless the journal also lacks the refs needed to reopen children.
+    const stranded = entries.some(entry => entry.resumed && entry.ref === undefined)
+      && entries.some(entry => entry.ok && entry.ref === undefined);
     this.answers = stranded ? [] : entries.map(entry => ({ entry }));
     this.calls = [...this.answers].sort((a, b) => a.entry.index - b.entry.index);
     this.legacy = entries[0]?.after === undefined;

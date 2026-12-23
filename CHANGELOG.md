@@ -29,7 +29,7 @@ four fields per agent and separate lines for active and pending workflows.
 
 ### Fixed
 
-- **Workflow resume.** A missing or incomplete journal can no longer silently repeat known successful calls. Pi checks saved success counts even after a restart and rejects records missing an answer. Failed calls remain eligible for retry.
+- **Workflow resume.** A missing or incomplete journal can no longer silently repeat known successful calls. Pi checks saved success counts even after a restart and rejects records missing an answer. A failed follow-up can retry against the original child while reusing completed work.
 - **Subagent orchestration and recovery.** Startup delivers pending results with the prompt. Agents keep earlier reports and answers on the final allowed turn. Workflow resume reuses independent successes and reads older journals. Stopped workflows include full finished answers. Child tool selection, project settings and isolated checkout recovery now respect their original scope ([#28](https://github.com/opensec-git/opensec-pi-subagents/pull/28) — thanks [@Kushalkhemka](https://github.com/Kushalkhemka)).
 - **Child prompts.** Append-mode agents use their own skills, model and working directory once. Parent instructions and trailing policy sections are preserved ([upstream #502](https://github.com/tintinweb/pi-subagents/pull/502) — thanks [@tintinweb](https://github.com/tintinweb)).
 - **Provider registrations.** Loading child extensions no longer replaces an existing parent provider or virtual model. Registrations from excluded extensions are discarded ([upstream #492](https://github.com/tintinweb/pi-subagents/pull/492) — thanks [@Anatidaephobic](https://github.com/Anatidaephobic)).

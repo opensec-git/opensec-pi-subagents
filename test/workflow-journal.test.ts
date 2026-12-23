@@ -535,6 +535,20 @@ describe("replay", () => {
       return { host, resumed };
     }
 
+    it("retries a failed follow-up without repeating the original or an independent child", async () => {
+      const script = 'await agent("other"); await agent("first", { label: "a" }); return await agent("more", { resume: "a" });';
+      const first = recorder();
+      const host = { ...recordingHost().host, async resumeAgent() { return { ok: false, error: "failed" }; } };
+      await run(script, { host, journal: first });
+      expect(first.entries[2]).toMatchObject({ ok: false, resumed: true });
+
+      const second = recordingHost();
+      const result = await run(script, { host: second.host, journal: { entries: first.entries } });
+      expect(result.replayedCount).toBe(2);
+      expect(result.value).toBe("resumed:more");
+      expect(second.resumed).toEqual([{ agentId: "wf-agent-1", prompt: "more", recordId: "rec-1" }]);
+    });
+
     it("records the agent record behind each answer", async () => {
       const journal = recorder();
       await run('await agent("first", { label: "a" });\nreturn null;', { host: recordingHost().host, journal });

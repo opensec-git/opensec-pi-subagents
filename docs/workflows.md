@@ -135,7 +135,7 @@ Four things it will not do:
 - **Cross sessions.** The journal is keyed to the session that wrote it; another session gets `No workflow run "<id>" in this session.` A restart, `/resume` or `/reload` of the same session keeps it: the run is found by its journal and saved script in the session's task directory.
 - **Resume a live run.** Stop it first (`workflow_stop`, or `x` in `/agents → Workflows`); while it is running you get `Workflow "<id>" is still running.`
 - **Replay a failure.** A failed agent runs again.
-- **Replay a run whose `agent({ resume })` calls cannot be continued.** A replayed agent is text from a file rather than a live child. Each journal entry records the agent that produced it (`ref`), and the parent session records that agent's resume state, so a later `resume` of a replayed child reopens its conversation from its session file — also after a restart. The child then has the whole conversation, including steps that are no longer in the script.
+- **Replay a run whose `agent({ resume })` calls cannot be continued.** Successful calls save a child reference (`ref`) in the journal. If a follow-up fails, Pi uses the earlier reference to retry it while reusing completed work. The parent session keeps the child's resume state, so Pi can reopen its conversation after a restart. The child then has the whole conversation, including steps that are no longer in the script.
 
 The card and inspector mark replayed rows `from resume journal`. The completion notification counts them. With no new script, `resumeFromRunId` uses the saved script. Pass the original `args` again if the script needs them. Changed inputs can cause calls to run again.
 
