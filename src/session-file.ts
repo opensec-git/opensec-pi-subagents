@@ -24,7 +24,7 @@ const TAIL_READ_BYTES = 65536;
 export const CONTINUATION_ENTRY = "subagents:continuation";
 
 /** Read only the appended portion. Pi's parser skips a torn final JSONL line. */
-function* appendedEntries(path: string, offset: number) {
+function* appendedEntries(path: string, offset: number, candidateId?: string) {
   const fd = openSync(path, "r");
   try {
     const buffer = Buffer.allocUnsafe(TAIL_READ_BYTES);
@@ -38,7 +38,16 @@ function* appendedEntries(path: string, offset: number) {
       const chunk = decoder.write(buffer.subarray(0, count));
       const end = chunk.lastIndexOf("\n") + 1;
       if (end) {
-        yield* parseSessionEntries(pending + chunk.slice(0, end));
+        const text = pending + chunk.slice(0, end);
+        if (candidateId) {
+          // A simple ID must appear literally or use JSON Unicode escapes.
+          // Pi still parses candidates so a mention in message text cannot match.
+          for (const line of text.split("\n")) {
+            if (line.includes(candidateId) || line.includes("\\u")) yield* parseSessionEntries(line);
+          }
+        } else {
+          yield* parseSessionEntries(text);
+        }
         pending = chunk.slice(end);
       } else pending += chunk;
     }
@@ -144,8 +153,9 @@ export function sessionFileProblem(path: string, leafId?: string): string | unde
       // The checkpoint is normally near EOF. Older branches and large
       // final messages can put it before the tail, so fall back to a scan.
       const tail = Math.max(0, size - TAIL_READ_BYTES);
+      const candidateId = tail > 0 && /^[a-zA-Z0-9_-]+$/.test(leafId) ? leafId : undefined;
       for (const offset of tail ? [tail, 0] : [0]) {
-        for (const entry of appendedEntries(path, offset)) {
+        for (const entry of appendedEntries(path, offset, candidateId)) {
           if (entry && entry.type !== "session" && entry.id === leafId) return undefined;
         }
       }

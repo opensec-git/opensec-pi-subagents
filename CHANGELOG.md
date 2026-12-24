@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Wake the headless parent on the final completion.** Print and JSON runs still batch partial results while other agents or workflows are active.
+- **Speed up checkpoint checks in sessions larger than 64 KiB.** Listing and resuming agents now skip parsing lines that cannot contain the saved checkpoint ID.
 
 ## [0.24.1] - 2026-12-24
 
