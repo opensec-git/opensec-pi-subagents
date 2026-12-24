@@ -252,7 +252,7 @@ function getStatusLabel(status: string, error?: string): string {
   }
 }
 
-/** Characters of an answer a notification carries, 0 for all of it (the `notificationResultMaxChars` setting). */
+/** Characters of an answer a notification carries before the shared budget, 0 for no limit per answer (the `notificationResultMaxChars` setting). */
 let notificationResultMaxChars = 0;
 
 /** The head of an answer, and how much of it is left out and where that is. */

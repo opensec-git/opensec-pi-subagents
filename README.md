@@ -290,7 +290,7 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
   (`<sessions dir>/<parent-session-id>/`). pi reads a sessions folder one level deep, so `pi --continue`, `/resume` and
   `pi --session <id>` show only your own conversations; open a subagent's session with `pi --session <path>`. An agent
   file's `session_dir` saves its sessions in that folder instead, `PI_SUBAGENT_SESSION_DIR` does so for every subagent
-  (for a host whose tools read all sessions of a run from one folder),, and a spawning session without a file
+  (for a host whose tools read all sessions of a run from one folder), and a spawning session without a file
   (`--no-session`) leaves them in pi's own session folder. When `/fork` or `/clone` copies a session, the first resume
   of one of its agents from the copy forks that agent's session into the copy's folder, so the two parents never write
   into one file. New saved results include a checkpoint, so the copy excludes later turns from the original. Older records without a checkpoint copy the available history on first resume.
@@ -590,7 +590,7 @@ current session only. The menu shows the destination before editing. Global defa
 | `projectTrust` (global `subagents.json` only) | `pi` | See [Project trust](#project-trust). |
 | `backgroundKey` (`subagents.json`) | `ctrl+b` | Key that sends running foreground `Agent` calls to the background (see [Sending a foreground agent to the background](#sending-a-foreground-agent-to-the-background)); `"off"` disables it. |
 | `watchdogExemptTools` (`subagents.json`) | `["second_opinion_agent"]` | Tools the subagent tool watchdog never stops, because they keep their own deadline. A list here replaces the default. |
-| `notificationResultMaxChars` (`subagents.json`) | `0` | Characters of an agent's answer its completion notification carries; a longer one is cut, with a note naming `get_subagent_result` for the rest. `0` sends every answer whole. For an orchestrator with hundreds of agents that write their results to files. |
+| `notificationResultMaxChars` (`subagents.json`) | `0` | Characters of an agent's answer its completion notification carries; a longer one is cut, with a note naming `get_subagent_result` for the rest. `0` sets no limit per answer; the shared budget per delivery still applies. For an orchestrator with hundreds of agents that write their results to files. |
 | `codemodeTimeoutSeconds` (`subagents.json`) | `1800` | Deadline in seconds for a Pi `codemode` script whose first line sets no `timeout_ms` (`0` = none), in the main agent and in subagents; a deadline the script sets is kept. Every call a script makes is logged raw to `$PI_CODEMODE_AUDIT_DIR/<session>/<call id>.log` (default `<agent dir>/opensec/codemode/`, capped at `PI_CODEMODE_AUDIT_MAX_BYTES`, default 16 MiB), and the script's result names the file. |
 
 ### Model scope
