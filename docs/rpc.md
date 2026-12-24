@@ -144,7 +144,7 @@ When a background agent finishes, pi-subagents sends the user a completion notif
 
 **When you send it decides whether it works.** The timeline:
 
-1. The agent settles and `subagents:completed` is emitted — `onAgentComplete` in `src/index.ts`.
+1. The agent settles. `onAgentComplete` in `src/index.ts` appends the final record before emitting `subagents:completed` or `subagents:failed`.
 2. A few lines later in the same function, the code checks `record.resultConsumed` and decides whether to notify at all.
 3. `pi.events` dispatch is synchronous and in-process, so a handler that emits `subagents:rpc:consume` **without awaiting anything** has already set that flag before step 2 evaluates.
 

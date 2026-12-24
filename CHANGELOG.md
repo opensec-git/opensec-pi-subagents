@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-24
+
+### Fixed
+
+- **Prevent competing recoveries.** Recheck ownership before reopening saved work. Honor deliberate stops and per-agent persistence settings, even when startup was interrupted.
+- **Keep answers through reload, shutdown and session switches.** Save results before notifying listeners. Track unread answers across grouped delivery, explicit reads and resumes.
+- **Preserve queued work and saved sessions.** Wait for visible jobs across session switches. Canceling a queued reopen keeps the prior conversation available. Reopened agents retain transcript updates and their original turn limit.
+- **Wait for worktree cleanup.** Stop descendants before cleanup and keep the checkout if they cannot settle in time.
+- **Report results accurately.** List pending answers without a child file, check saved checkpoints and prefer an exact short ID over an unrelated prefix.
+- **Preserve partial answers.** Handle empty continuations and compaction retries. Cancel overdue tools individually when Pi exposes their execution signal.
+- **Keep workflow replay consistent.** Check live ownership, respect skips during gates and preserve the position of identical parallel calls after interruption.
+
 ## [0.24.0] - 2026-12-24
 
 ### Added

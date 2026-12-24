@@ -12,6 +12,7 @@
  * Pure: the tool in index.ts gathers the entries; formatting, ordering and the
  * repeat-call note live here so they can be tested without booting pi.
  */
+import { isFailedStatus } from "./status-note.js";
 import type { AgentResumeState, StopCause } from "./types.js";
 
 /** Where an agent's result stands with respect to the parent. */
@@ -39,6 +40,7 @@ export interface ListedAgent {
   resumable?: boolean;
   /** Validate saved sessions only for rows being displayed. */
   savedSession?: string;
+  savedLeafId?: string;
   type: string;
   description: string;
   status: string;
@@ -70,10 +72,6 @@ export function isRunningEntry(a: ListedAgent): boolean {
   return RUNNING.has(a.status) || !!a.stopping;
 }
 
-function isFailedEntry(a: ListedAgent): boolean {
-  return !isRunningEntry(a) && !FINISHED.has(a.status);
-}
-
 /** Running agents and results the parent has not received yet: never cut by the limit. */
 function isAlwaysShown(a: ListedAgent): boolean {
   return isRunningEntry(a) || a.result === "pending";
@@ -86,7 +84,7 @@ function matches(a: ListedAgent, filter: ListFilter): boolean {
     case "finished":
       return !isRunningEntry(a) && FINISHED.has(a.status);
     case "failed":
-      return isFailedEntry(a);
+      return !isRunningEntry(a) && isFailedStatus(a.status);
     case "undelivered":
       return a.result === "pending";
     default:

@@ -124,7 +124,7 @@ function hasValidSessionHeader(head: string): boolean {
 }
 
 /** Why the session file cannot be reopened, or undefined when it can. */
-export function sessionFileProblem(path: string): string | undefined {
+export function sessionFileProblem(path: string, leafId?: string): string | undefined {
   let size: number;
   try {
     size = statSync(path).size;
@@ -139,6 +139,17 @@ export function sessionFileProblem(path: string): string | undefined {
     const head = readFileHead(path, Math.min(size, HEADER_READ_BYTES));
     if (!hasValidSessionHeader(head)) {
       return `its session file cannot be read: Invalid session file (missing session header)`;
+    }
+    if (leafId) {
+      // The checkpoint is normally near EOF. Older branches and large
+      // final messages can put it before the tail, so fall back to a scan.
+      const tail = Math.max(0, size - TAIL_READ_BYTES);
+      for (const offset of tail ? [tail, 0] : [0]) {
+        for (const entry of appendedEntries(path, offset)) {
+          if (entry && entry.type !== "session" && entry.id === leafId) return undefined;
+        }
+      }
+      return "its saved checkpoint is missing";
     }
   } catch (err) {
     return `its session file cannot be read: ${err instanceof Error ? err.message : String(err)}`;

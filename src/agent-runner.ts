@@ -795,8 +795,7 @@ const toolCallBoundSessions = new WeakSet<object>();
  * path), otherwise by wrapping `session.agent.beforeToolCall` (a session without
  * extensions loads no built-ins either, so no tool calls tools). The
  * watchdog covers every tool: past the call's own limit (`callLimitSeconds`,
- * plus slack) it aborts the run,
- * which kills a running command's process tree, and `takeHung()` then reports
+ * plus slack) it stops that call and lets parallel siblings finish. `takeHung()` reports
  * the call so the caller can resume the agent with `hungToolPrompt()`. When the
  * abort does not end the run (the tool ignores its signal), it escalates:
  * after `escalateMs` it resolves `stuck`, and the caller stops waiting.
@@ -858,15 +857,40 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     };
   }
 
-  const running = new Map<string, { toolName: string; started: number; limitMs: number; output?: string }>();
+  const running = new Map<string, {
+    toolName: string; started: number; limitMs: number; output?: string;
+    controller?: AbortController; stoppedAt?: number;
+  }>();
+  type Tool = AgentSession["agent"]["state"]["tools"][number];
+  const wrapped = new Map<Tool, Tool["execute"]>();
   let hung: HungTool | undefined;
   let hungId: string | undefined;
-  let hungAt = 0;
+  // Pi waits for all tool results before finishTurn. Stop there for recovery
+  // without cancelling the other calls or starting another provider request.
+  const priorFinishTurn = session.agent.finishTurn;
+  session.agent.finishTurn = async (turn, signal) => {
+    const decision = await priorFinishTurn?.(turn, signal);
+    return hung ? { action: "end" as const } : decision ?? undefined;
+  };
   const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
     // Nested agents and workflows wait on child runs with their own limits.
     if (event.type === "tool_execution_start" && !isWatchdogExempt(event.toolName)) {
       const limitMs = callLimitSeconds(event.toolName, event.args, limitSeconds) * 1000;
       running.set(event.toolCallId, { toolName: event.toolName, started: watchdog.now(), limitMs });
+      // Pi snapshots the tools by reference, then emits start before execute.
+      // Wrap each tool once, including tools registered after the run began.
+      const tool = session.agent.state?.tools?.find(t => t.name === event.toolName);
+      if (tool && !wrapped.has(tool)) {
+        const execute = tool.execute;
+        wrapped.set(tool, execute);
+        tool.execute = (id, args, signal, update) => {
+          const call = running.get(id);
+          if (!call) return execute.call(tool, id, args, signal, update);
+          call.controller = new AbortController();
+          const local = call.controller.signal;
+          return execute.call(tool, id, args, signal ? AbortSignal.any([signal, local]) : local, update);
+        };
+      }
     }
     if (event.type === "tool_execution_update") {
       const call = running.get(event.toolCallId);
@@ -882,22 +906,28 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     if (event.type === "agent_end") running.clear();
   });
   const check = (now: number) => {
-    if (hung) {
-      // Aborted and still not back: escalate rather than wait forever.
-      if (now - hungAt >= watchdogTiming.escalateMs) {
-        watchdog.unregister();
-        resolveStuck();
-      }
-      return;
-    }
     for (const [id, call] of running) {
+      // Escalate only while the timed-out call itself is still running.
+      if (call.stoppedAt !== undefined) {
+        if (now - call.stoppedAt >= watchdogTiming.escalateMs) {
+          watchdog.unregister();
+          resolveStuck();
+          return;
+        }
+        continue;
+      }
       if (now - call.started < call.limitMs + watchdogTiming.slackMs) continue;
-      hung = { toolName: call.toolName, seconds: Math.round((now - call.started) / 1000), output: call.output };
-      hungId = id;
-      hungAt = now;
-      running.clear();
-      void session.abort().catch(() => {});
-      return;
+      if (!hung) {
+        hung = { toolName: call.toolName, seconds: Math.round((now - call.started) / 1000), output: call.output };
+        hungId = id;
+      }
+      call.stoppedAt = now;
+      if (call.controller) call.controller.abort();
+      else {
+        // A tool still in preparation has no execution signal yet.
+        void session.abort().catch(() => {});
+        return;
+      }
     }
   };
   const watchdog = registerWatchdogCheck(watchdogTiming.intervalMs, check);
@@ -912,6 +942,8 @@ export function installToolTimeouts(session: AgentSession, limitSeconds = toolTi
     dispose() {
       watchdog.unregister();
       unsubscribe();
+      for (const [tool, execute] of wrapped) tool.execute = execute;
+      session.agent.finishTurn = priorFinishTurn;
       if (patchBeforeToolCall) session.agent.beforeToolCall = priorBeforeToolCall;
     },
   };
@@ -2214,10 +2246,11 @@ export async function driveSession(session: AgentSession, prompt: string, option
   // its report, and the reply to that must not replace the report.
   const answers: string[] = [];
   let sawPrompt = false;
-  // The last answer was cut at the output limit and the agent was asked for the
-  // rest: its next answer continues it. Not when tool calls come first, the cut
-  // one was then not the report.
+  // A cut report stays open across empty turns and late steers. A tool call
+  // means the cut text was narration instead. Pi may also retry the entire
+  // last turn after compaction, replacing just that turn's contribution.
   let continuing = false;
+  let beforeCut: string | undefined;
   const onTextDelta = options.onTextDelta;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
     switch (event.type) {
@@ -2271,11 +2304,12 @@ export async function driveSession(session: AgentSession, prompt: string, option
           const raw = extractText(event.message.content);
           const text = raw.trim();
           lastAssistantText = text || lastAssistantText;
+          if (event.message.stopReason === "length") beforeCut = continuing ? answers.at(-1) : undefined;
           if (text && isAnswer(event.message)) {
             const whole = event.message.stopReason === "length" ? raw : raw.trimEnd();
             if (continuing) answers[answers.length - 1] += whole;
             else answers.push(whole.trimStart());
-            continuing = false;
+            continuing = event.message.stopReason === "length";
           }
           const u = (event.message as any).usage;
           if (u) options.onAssistantUsage?.({
@@ -2289,6 +2323,12 @@ export async function driveSession(session: AgentSession, prompt: string, option
         break;
       case "compaction_end":
         if (!event.aborted && event.result) {
+          if (event.willRetry && lastAssistant?.stopReason === "length" && isAnswer(lastAssistant)
+            && extractText(lastAssistant.content).trim()) {
+            answers.pop();
+            continuing = beforeCut !== undefined;
+            if (beforeCut !== undefined) answers.push(beforeCut);
+          }
           options.onCompaction?.({ reason: event.reason, tokensBefore: event.result.tokensBefore });
         }
         break;
@@ -2390,7 +2430,6 @@ export async function driveSession(session: AgentSession, prompt: string, option
           if (how === "empty") {
             live = await converse(EMPTY_REPLY_PROMPT);
           } else {
-            continuing = isAnswer(reply) && extractText(reply.content).trim() !== "";
             live = await converse(cutReplyPrompt(session, reply));
           }
           continue;

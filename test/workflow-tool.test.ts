@@ -33,6 +33,8 @@ import { SUBAGENT_TOOL_NAMES } from "../src/agent-runner.js";
 import { NO_FALLBACK, registerAgents, setFallbackSubagent } from "../src/agent-types.js";
 import subagentsExtension, { WORKFLOW_ENTRY_TYPE, WORKFLOW_FILE_FLAG } from "../src/index.js";
 import { isScopeModelsEnabled, setScopeModelsEnabled } from "../src/model-scope.js";
+import { sessionTaskDir } from "../src/output-file.js";
+import { selfIdentity } from "../src/process-identity.js";
 import type { AgentRecord } from "../src/types.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import { compileJsonSchema } from "../src/workflow/json-schema.js";
@@ -1039,6 +1041,24 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
     );
 
     expect(textOf(result)).toMatch(/is still running/);
+  });
+
+  it("checks disk for a live workflow writer missing from the open session snapshot", async () => {
+    const id = "wf_123456abcdef";
+    const file = join(hermetic.dir, "parent.jsonl");
+    const sessionManager = { getSessionId: () => "s1", getEntries: () => [], getSessionFile: () => file };
+    const dir = sessionTaskDir(hermetic.dir, "s1");
+    writeFileSync(join(dir, id + ".workflow.js"), inlineScript);
+    writeFileSync(join(dir, id + ".workflow.jsonl"), JSON.stringify({ index: 0, after: 0, key: "first", ok: true, text: "done" }));
+    const writer = { host: selfIdentity().host, pid: process.ppid, start: null };
+    writeFileSync(file, JSON.stringify({
+      type: "custom", customType: "subagents:workflow-run",
+      data: { id, owner: "s1", status: "running", writer },
+    }) + "\n");
+    const result = await tools.get("SubagentWorkflow").execute(
+      "tc-live", { resumeFromRunId: id }, undefined, undefined, ctx({ cwd: hermetic.dir, sessionManager }),
+    );
+    expect(textOf(result)).toMatch(/still running in another Pi process/);
   });
 
   it("accepts a settled run and says plainly that there was nothing to replay", async () => {

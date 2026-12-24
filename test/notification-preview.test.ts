@@ -194,6 +194,24 @@ describe("complete answers in notifications", () => {
     }
   });
 
+  it("reading the latest restored answer still delivers a previous unsaved run of that agent", async () => {
+    vi.useFakeTimers();
+    const branch = [1, 2].map(startedAt => ({
+      type: "custom", customType: RECORD_ENTRY_TYPE,
+      data: { id: "same", startedAt, result: `answer ${startedAt}`, status: "completed", pending: true },
+    }));
+    const b = await boot({}, branch);
+    const read = await b.tools.get("get_subagent_result").execute("read", { agent_id: "same" }, undefined, undefined, b.parentCtx);
+    expect(textOf(read)).toContain("answer 2");
+    const saved = b.pi.appendEntry.mock.calls.map(([customType, data]) => ({ type: "custom", customType, data }));
+    expect(pendingResultsFromEntries([...branch, ...saved]).map(r => r.startedAt)).toEqual([1]);
+    await turnEnd(b);
+    expect(sentContents(b)).toEqual([expect.stringContaining("answer 1")]);
+    expect(sentContents(b)[0]).not.toContain("answer 2");
+    const notice = { type: "custom_message", ...b.pi.sendMessage.mock.calls[0][0] };
+    expect(pendingResultsFromEntries([...branch, ...saved, notice])).toEqual([]);
+  });
+
   it("retries a shortened persisted answer without losing the retrievable original", async () => {
     vi.useFakeTimers();
     const result = "x".repeat(25_000) + "\nfinal finding";

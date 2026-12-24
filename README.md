@@ -153,7 +153,8 @@ The first prompt after a restart can then start model calls and tools automatica
 
 - Only background `Agent` calls logged with this option qualify. The parent session stores the
   prompt and launch settings. Queued work keeps its ID, original instructions and turn limit.
-- A started agent needs its saved conversation. If the file is missing, the parent gets a notice.
+- A started agent needs its saved conversation and checkpoint. If either is missing, the parent gets a notice.
+  Agents with `persist_session: false` never restart from their original prompt automatically.
   Review earlier side effects before repeating work. An interruption can leave a tool partly done.
 - A deliberate stop, a live owner or three restart attempts without a new reply prevent automatic
   restart. Foreground, nested, workflow, scheduled and RPC launches stay under their owner's control.
@@ -275,10 +276,11 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
 - Nested agents run in the foreground by default. A parent that starts background children receives their unread
   results before returning its own answer. An interrupted parent stops outstanding children.
 - The resumed run keeps what the agent ran with: its model, the thinking level saved in its session, its working
-  directory, `isolated`, and its turn limit (`max_turns` on the resume call replaces it), with the same grace turns and
+  directory, `isolated`, and its turn limit (`max_turns` overrides it for that resume only), with the same grace turns and
   tool timeout as a first run.
 - A worktree agent resumes in its worktree: it is restored at the same path from the agent's branch, and the new work
   is committed to that branch afterwards. If the branch is gone the resume is refused and nothing runs.
+  If a nested task keeps writing after cancellation, the checkout is kept and the result reports its path.
 - How long: a finished agent stays in memory for about ten minutes; after that it is reopened from its saved session
   file, under the same id, for as long as that file exists, and `get_subagent_result` reads its status, model and
   final result from that file (marked as read from the saved session). Sessions are saved by default (`rememberAgents`;

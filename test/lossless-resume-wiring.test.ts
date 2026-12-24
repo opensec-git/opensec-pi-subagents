@@ -496,3 +496,30 @@ describe("shutdown and recovery boundaries", () => {
     expect(runs[1]).toMatchObject({ id, prompt: "same", options: { resumeSessionFile: sessionOf(id) } });
   });
 });
+
+describe("completion event and restart ordering", () => {
+  it("delivers the saved result without rerunning a child when a listener sees completion just before a crash", async () => {
+    const first = await boot();
+    let snapshot: unknown[] | undefined;
+    first.pi.events.emit.mockImplementation((event: string) => {
+      if (event === "subagents:completed") snapshot = structuredClone(entries);
+    });
+    const id = await first.spawn("read fixture");
+    await flush();
+    const file = sessionOf(id);
+    appendFileSync(file, line(file, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "fixture total 21" }] }));
+    runs[0].finish("fixture total 21");
+    await flush();
+    expect(snapshot).toBeDefined();
+    kill();
+    entries = snapshot!;
+
+    const second = await boot();
+    await second.begin();
+    await flush();
+    expect(runs).toHaveLength(0);
+    second.lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "stop" } });
+    expect(second.pi.sendMessage.mock.calls).toHaveLength(1);
+    expect(second.pi.sendMessage.mock.calls[0][0].content).toContain("fixture total 21");
+  });
+});
