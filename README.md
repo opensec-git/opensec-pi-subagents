@@ -125,7 +125,10 @@ returned as an entry that continues the run, the main agent reacts in a turn of 
 working, and the next settle holds again. Completions that land within the notification window share one turn. A
 message another extension queued for the main agent also ends the hold when pi exposes it (messages already queued at the boundary, and pi-second-opinion's held-review notice). Subagent sessions, the TUI and RPC mode never hold.
 
-Known limit: a message another extension steers into the main agent *during* the hold (pi-second-opinion's review advice) sits in pi's own queue, which extensions cannot see; it is delivered with the next completion.
+In print and JSON modes the first ready result can wake the parent while other jobs keep running.
+This requires a background runner that honors Pi's pending continuation and exchanges queued-notice
+events with this extension. An older runner can still delay a turn until its shell job ends.
+Foreground commands and explicit waits retain their normal behavior.
 
 - While agents run, a main-session `bash` call that only sleeps for 60 s or more is refused with a reason saying the
   run is held, not ended; the main agent ends its turn and the next notification starts the next one. Commands that
@@ -621,10 +624,11 @@ children emit none, and neither do agents of another session (see [Switching ses
 | Event | When | Payload |
 |---|---|---|
 | `subagents:ready` | The RPC handlers are registered, at the first `session_start` of an activation. | `{}` |
-| `subagents:created` | A background `Agent` spawn, a detached resume, or a foreground call sent to the background. Not for spawns that bypass the `Agent` tool: RPC, the manager registry, scheduled jobs and `direct` mentions. | `{ id, type, description, isBackground: true }` |
-| `subagents:started` | An agent starts running, also after waiting in the queue. | `{ id, type, description }` |
-| `subagents:completed` | An agent finishes with status `completed` or `steered`. | `{ id, type, description, result, error, status, toolUses, durationMs, tokens?, usage? }` |
-| `subagents:failed` | An agent ends as `error`, `stopped` or `aborted`. | Same as `subagents:completed`. |
+| `subagents:created` | A background `Agent` spawn, a detached resume, or a foreground call sent to the background. Not for spawns that bypass the `Agent` tool: RPC, the manager registry, scheduled jobs and `direct` mentions. | `{ id, shortId?, type, description, isBackground: true }` |
+| `subagents:started` | An agent starts running, also after waiting in the queue. | `{ id, shortId?, type, description }` |
+| `subagents:completed` | An agent finishes with status `completed` or `steered`. | `{ id, shortId?, type, description, startedAt, result, error, status, toolUses, durationMs, tokens?, usage? }` |
+| `subagents:failed` | An agent ends as `error`, `stopped` or `aborted`. Recovery marks interrupted runs as stopped. Saved text may be partial. | Same as `subagents:completed` plus optional `stopCause` and `recovered`. A queued run may lack `startedAt` and `result`. |
+| `subagents:notice-queued` | A headless steer entered Pi's queue. A waiting extension can yield to it. | `{ sessionId }` |
 | `subagents:compacted` | An agent's session compacts. | `{ id, type, description, reason, tokensBefore, compactionCount }` |
 | `subagents:steered` | A top-level steer is accepted from the tool, an `@handle` message or the agent viewer. | `{ id, message }` |
 | `subagents:settings_loaded` | Settings are read and applied at startup. | `{ settings }` |

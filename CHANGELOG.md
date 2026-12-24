@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.23.2] - 2026-12-24
 
+### Fixed
+
+- Expose interrupted agents' last saved answers to session readers and lifecycle listeners on recovery. Mark partial results as stopped and skip previously recorded runs.
+- In print and JSON modes, let compatible background runners and subagents wake each other's automatic waits when Pi has a result ready.
+
 ### Changed
 
 - **Give large batches of background answers more room.** Automatic delivery keeps the 20,000-character budget for small batches and grows only as needed, up to 50,000 characters per delivery. Retrieval hints count toward that budget. Explicit reads still return the full answer.

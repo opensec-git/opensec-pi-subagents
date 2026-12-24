@@ -188,6 +188,25 @@ const settleBoundary = (b: BootedPi, parentCtx: any, extra: Record<string, unkno
 const eventHandler = (b: BootedPi, name: string) => b.pi.events.on.mock.calls.find((c: any[]) => c[0] === name)?.[1];
 
 describe("the hold at the run's last boundary", () => {
+  it("yields to a queued shell notice for this session while the child keeps running", async () => {
+    const runs = controllableRuns();
+    const b = await boot();
+    await spawn(b, b.parentCtx, "alpha");
+    const held = settleBoundary(b, b.parentCtx);
+    const notify = eventHandler(b, "background-run:notice-queued");
+    notify({ sessionId: "other" });
+    const ended = vi.fn();
+    void held.then(ended);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(ended).not.toHaveBeenCalled();
+    notify({ sessionId: b.parentCtx.sessionManager.getSessionId() });
+    expect(await held).toBeUndefined();
+    runs.settle("alpha");
+    await vi.waitFor(() => expect(b.pi.events.emit).toHaveBeenCalledWith("subagents:notice-queued", { sessionId: "s1" }));
+    expect(b.pi.sendMessage).toHaveBeenCalledTimes(1);
+    expect(b.pi.sendMessage.mock.invocationCallOrder[0]).toBeLessThan(b.pi.events.emit.mock.invocationCallOrder.at(-1));
+  });
+
   it("hands over a completion while another agent still runs (no wait for all)", async () => {
     const runs = controllableRuns();
     const b = await boot();
