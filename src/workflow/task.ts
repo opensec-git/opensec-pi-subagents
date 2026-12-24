@@ -363,6 +363,7 @@ export function completeWorkflowTask(task: WorkflowTask, result: WorkflowRunResu
   // Nothing left to control, and holding the handle would let the dialog offer
   // pause on a run that has already stopped.
   task.control = undefined;
+  task.replay = undefined;
   task.status = result.status;
   task.meta ??= result.meta;
   task.workflowName ??= result.meta.name;
@@ -379,6 +380,7 @@ export function completeWorkflowTask(task: WorkflowTask, result: WorkflowRunResu
  */
 export function failWorkflowTask(task: WorkflowTask, error: string): void {
   task.control = undefined;
+  task.replay = undefined;
   task.pausedAt = undefined;
   task.status = "failed";
   task.error = error;

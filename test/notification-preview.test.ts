@@ -136,12 +136,46 @@ describe("complete answers in notifications", () => {
     }
   });
 
+  it.each([[10, 2_000], [20, 1_000], [30, 1_000], [50, 1_000], [100, 500]])(
+    "shares the automatic preview budget across %i long answers",
+    (count, share) => {
+      const answers = Array.from({ length: count }, (_, i) => ({ id: `job${i}`, text: "start" + "x".repeat(5_000) + "end" }));
+      const previews = notificationAnswers(answers);
+      expect(previews).toHaveLength(count);
+      for (const [i, preview] of previews.entries()) {
+        expect(preview).toHaveLength(share);
+        expect(preview.startsWith("start")).toBe(true);
+        expect(preview.endsWith("end")).toBe(true);
+        expect(preview).toContain(`get_subagent_result({"agent_id":"job${i}"})`);
+      }
+    },
+  );
+
+  it("grows only for the space reports need and keeps short answers whole", () => {
+    const small = Array.from({ length: 80 }, (_, i) => ({ id: `small${i}`, text: "ok" }));
+    const large = Array.from({ length: 20 }, (_, i) => ({ id: `big${i}`, text: "x".repeat(50_000) }));
+    const previews = notificationAnswers([...large, ...small]);
+    expect(previews.slice(20)).toEqual(small.map(a => a.text));
+    expect(previews.slice(0, 20).every(p => p.length === 1_000)).toBe(true);
+    expect(notificationAnswers([large[0], ...small]).join("")).toHaveLength(20_000);
+  });
+
+  it("keeps retrieval hints within the ceiling even for 1,024 completions", () => {
+    const answers = Array.from({ length: 1024 }, (_, i) => ({ id: `job${i}`, text: "x".repeat(100) }));
+    answers[0].id = "long-agent-name-1";
+    const previews = notificationAnswers(answers);
+    expect(previews.join("").length).toBeLessThanOrEqual(50_000);
+    expect(previews[0]).toContain("get_subagent_result");
+    expect(previews[1]).toContain('get_subagent_result({"agent_id":"job1"})');
+  });
+
   it("keeps all 50 nested IDs and conclusions while bounding the combined answer text", () => {
     const records = Array.from({ length: 50 }, (_, i) => ({
       id: "child-" + i, description: "job", status: "completed", result: "x".repeat(2000) + "FINISH",
     } as AgentRecord));
     const notice = formatChildCompletions(records);
-    expect(notice.length).toBeLessThan(22_000);
+    expect(notice.length).toBeGreaterThan(50_000);
+    expect(notice.length).toBeLessThan(52_000);
     expect(notice.match(/FINISH/g)).toHaveLength(50);
     for (const r of records) expect(notice).toContain(`get_subagent_result({"agent_id":"${r.id}"})`);
   });
@@ -158,6 +192,24 @@ describe("complete answers in notifications", () => {
       const read = await b.tools.get("get_subagent_result").execute("read", { agent_id }, undefined, undefined, b.parentCtx);
       expect(textOf(read)).toContain("Agent not found");
     }
+  });
+
+  it("reading the latest restored answer still delivers a previous unsaved run of that agent", async () => {
+    vi.useFakeTimers();
+    const branch = [1, 2].map(startedAt => ({
+      type: "custom", customType: RECORD_ENTRY_TYPE,
+      data: { id: "same", startedAt, result: `answer ${startedAt}`, status: "completed", pending: true },
+    }));
+    const b = await boot({}, branch);
+    const read = await b.tools.get("get_subagent_result").execute("read", { agent_id: "same" }, undefined, undefined, b.parentCtx);
+    expect(textOf(read)).toContain("answer 2");
+    const saved = b.pi.appendEntry.mock.calls.map(([customType, data]) => ({ type: "custom", customType, data }));
+    expect(pendingResultsFromEntries([...branch, ...saved]).map(r => r.startedAt)).toEqual([1]);
+    await turnEnd(b);
+    expect(sentContents(b)).toEqual([expect.stringContaining("answer 1")]);
+    expect(sentContents(b)[0]).not.toContain("answer 2");
+    const notice = { type: "custom_message", ...b.pi.sendMessage.mock.calls[0][0] };
+    expect(pendingResultsFromEntries([...branch, ...saved, notice])).toEqual([]);
   });
 
   it("retries a shortened persisted answer without losing the retrievable original", async () => {

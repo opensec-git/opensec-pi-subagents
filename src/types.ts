@@ -300,6 +300,8 @@ export interface AgentRecord {
    * in-memory session, which leaves nothing to reopen.
    */
   sessionFile?: string;
+  /** Original checkpoint until a reopen acquires its session, including a canceled queue entry. */
+  pendingReopen?: AgentResumeState;
   /** Cleanup function for the output file stream subscription. */
   outputCleanup?: () => void;
   /**

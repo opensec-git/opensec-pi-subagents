@@ -96,9 +96,12 @@ When a background agent (or workflow) finishes, the main session is notified, as
 - A failed send stays pending until the next delivery boundary. Pi saves ready results with the turn when supported.
   The saved notification itself confirms delivery. If a queued message disappears before Pi saves it, reopening
   the same session restores the result. Explicit reads still acknowledge the result immediately.
-- Automatic background notifications share 20,000 characters of answer text per delivery, including grouped
-  completions. Small reports stay whole. Longer ones keep the beginning and end, with the exact
-  `get_subagent_result` call for the full answer. The limit applies after XML escaping. IDs, status, usage
+- Automatic background notifications share a budget of 20,000 characters of answer text per delivery,
+  including grouped completions. If previews would fall below 1,000 characters, the budget grows just
+  enough to reach that target, up to 50,000 total. For example, 10 long answers get 2,000 characters each,
+  50 get 1,000 each and 100 get 500 each. Short answers stay whole when they fit. Longer previews keep
+  both ends and include the `get_subagent_result` call. If even the call won't fit, use the ID in the
+  notification header to read the full answer. The limit applies after XML escaping. IDs, status, usage
   and other metadata are separate. `<result_bytes>` counts the original UTF-8 bytes.
   Nested agents use the same budget. Foreground responses, workflow results, stored answers and explicit
   reads have no plugin-imposed length limit. Read any missing details before resuming the same ID.
@@ -119,10 +122,14 @@ In print and JSON mode pi exits once the main agent ends its turn, which would s
 and lose their results. The extension holds the run's last boundary (`agent_before_settle`) while the session's own
 background agents or workflows run, and hands each completion to the main agent **as it lands**: the notification is
 returned as an entry that continues the run, the main agent reacts in a turn of its own while the other agents keep
-working, and the next settle holds again. Completions that land within the notification window share one turn. A
+working, and the next settle holds again. Completions that land within the notification window share one turn.
+When the last result is ready, Pi wakes immediately without waiting for the next poll or the rest of the batching window. A
 message another extension queued for the main agent also ends the hold when pi exposes it (messages already queued at the boundary, and pi-second-opinion's held-review notice). Subagent sessions, the TUI and RPC mode never hold.
 
-Known limit: a message another extension steers into the main agent *during* the hold (pi-second-opinion's review advice) sits in pi's own queue, which extensions cannot see; it is delivered with the next completion.
+In print and JSON modes the first ready result can wake the parent while other jobs keep running.
+This requires a background runner that honors Pi's pending continuation and exchanges queued-notice
+events with this extension. An older runner can still delay a turn until its shell job ends.
+Foreground commands and explicit waits retain their normal behavior.
 
 - While agents run, a main-session `bash` call that only sleeps for 60 s or more is refused with a reason saying the
   run is held, not ended; the main agent ends its turn and the next notification starts the next one. Commands that
@@ -136,12 +143,36 @@ Known limit: a message another extension steers into the main agent *during* the
   polling for subagents: their sleeps add up, and a loop or `tail -f` on it is refused) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
   refusal). The `VAB_HOLD_*` / `VAB_MAIN_*` names of the OpenSec scan runtime keep working.
 
+A session label may include the first eight hex digits of its internal agent ID. Use that prefix
+only when it identifies one visible agent. Exact IDs and existing handles take precedence.
+
+### Headless restart recovery
+
+By default the parent decides whether to resume interrupted work. Set `PI_SUBAGENTS_AUTO_RESUME=1`
+both when launching and when reopening the same saved session in print or JSON mode to opt in.
+The first prompt after a restart can then start model calls and tools automatically.
+
+- Only background `Agent` calls logged with this option qualify. The parent session stores the
+  prompt and launch settings. Queued work keeps its ID, original instructions and turn limit.
+- A started agent needs its saved conversation and checkpoint. If either is missing, the parent gets a notice.
+  Agents with `persist_session: false` never restart from their original prompt automatically.
+  Review earlier side effects before repeating work. An interruption can leave a tool partly done.
+- A deliberate stop, a live owner or three restart attempts without a new reply prevent automatic
+  restart. Foreground, nested, workflow, scheduled and RPC launches stay under their owner's control.
+- Requires saved child sessions and the headless hold. `PI_SUBAGENTS_HOLD=0` or a nonempty
+  `PI_SUBAGENTS_RESUME_FILTER` leaves recovery to the host. The extension executes no filter command.
+
 ### Failed runs
 
 An agent that ends in an error, is aborted at its turn limit, or is stopped by the user is reported to the main agent
 as an error result (`isError`), not as a completed task: the foreground `Agent` result, a resumed run, and
 `get_subagent_result`, top-level and nested. So are lookups of an unknown agent and refused steers or resumes.
 
+- If a final reply is empty or reaches the output limit, the child can continue in the same session
+  up to twice. An unfinished answer then returns an error with the available text. A valid structured
+  result needs no extra final text.
+- The watchdog discounts long pauses between timer ticks and preserves up to 4,000 characters of
+  streamed output if a stopped tool omitted it. Tools can still enforce their own timeouts.
 - A final answer on the last allowed turn counts as success. If a nested completion prompts another reply,
   the parent receives both answers in order. Pending results at startup accompany the first prompt.
 - The result keeps the run's last assistant text (`Partial output before the failure:` for an error), also when the
@@ -246,10 +277,11 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
 - Nested agents run in the foreground by default. A parent that starts background children receives their unread
   results before returning its own answer. An interrupted parent stops outstanding children.
 - The resumed run keeps what the agent ran with: its model, the thinking level saved in its session, its working
-  directory, `isolated`, and its turn limit (`max_turns` on the resume call replaces it), with the same grace turns and
+  directory, `isolated`, and its turn limit (`max_turns` overrides it for that resume only), with the same grace turns and
   tool timeout as a first run.
 - A worktree agent resumes in its worktree: it is restored at the same path from the agent's branch, and the new work
   is committed to that branch afterwards. If the branch is gone the resume is refused and nothing runs.
+  If a nested task keeps writing after cancellation, the checkout is kept and the result reports its path.
 - How long: a finished agent stays in memory for about ten minutes; after that it is reopened from its saved session
   file, under the same id, for as long as that file exists, and `get_subagent_result` reads its status, model and
   final result from that file (marked as read from the saved session). Sessions are saved by default (`rememberAgents`;
@@ -258,7 +290,8 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
 - Where: a subagent's session is saved in a folder named after the session that spawned it, beside that session's file
   (`<sessions dir>/<parent-session-id>/`). pi reads a sessions folder one level deep, so `pi --continue`, `/resume` and
   `pi --session <id>` show only your own conversations; open a subagent's session with `pi --session <path>`. An agent
-  file's `session_dir` saves its sessions in that folder instead, and a spawning session without a file
+  file's `session_dir` overrides `PI_SUBAGENT_SESSION_DIR`, which can put all child sessions in one directory.
+  With neither configured, a spawning session without a file
   (`--no-session`) leaves them in pi's own session folder. When `/fork` or `/clone` copies a session, the first resume
   of one of its agents from the copy forks that agent's session into the copy's folder, so the two parents never write
   into one file. New saved results include a checkpoint, so the copy excludes later turns from the original. Older records without a checkpoint copy the available history on first resume.
@@ -268,7 +301,7 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
   `/resume`). A queued task that never acquired a checkpoint is identified as unavailable for resume.
   The notice also covers crashes. `get_subagent_result` returns the interrupted run's last saved assistant text,
   or `No output.` if it saved none. Resuming keeps later saved context such as steering messages.
-  Recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
+  Only [opted-in headless sessions](#headless-restart-recovery) automatically restart agents. `/new` starts with none. Nested agents and workflow children are
   rebuilt too (their resume state is written to the parent session as `subagents:resume` entries, one small entry per
   settled child). Only the owning agent can continue its nested child, using just `resume` and `prompt`.
 - In workflows, `agent(prompt, { resume: label })` continues a child of the same run the same way, also after its record
@@ -618,10 +651,11 @@ children emit none, and neither do agents of another session (see [Switching ses
 | Event | When | Payload |
 |---|---|---|
 | `subagents:ready` | The RPC handlers are registered, at the first `session_start` of an activation. | `{}` |
-| `subagents:created` | A background `Agent` spawn, a detached resume, or a foreground call sent to the background. Not for spawns that bypass the `Agent` tool: RPC, the manager registry, scheduled jobs and `direct` mentions. | `{ id, type, description, isBackground: true }` |
-| `subagents:started` | An agent starts running, also after waiting in the queue. | `{ id, type, description }` |
-| `subagents:completed` | An agent finishes with status `completed` or `steered`. | `{ id, type, description, result, error, status, toolUses, durationMs, tokens?, usage? }` |
-| `subagents:failed` | An agent ends as `error`, `stopped` or `aborted`. | Same as `subagents:completed`. |
+| `subagents:created` | A background `Agent` spawn, a detached resume, or a foreground call sent to the background. Not for spawns that bypass the `Agent` tool: RPC, the manager registry, scheduled jobs and `direct` mentions. | `{ id, shortId?, type, description, isBackground: true }` |
+| `subagents:started` | An agent starts running, also after waiting in the queue. | `{ id, shortId?, type, description }` |
+| `subagents:completed` | An agent finishes with status `completed` or `steered`. | `{ id, shortId?, type, description, startedAt, result, error, status, toolUses, durationMs, tokens?, usage? }` |
+| `subagents:failed` | An agent ends as `error`, `stopped` or `aborted`. Recovery marks interrupted runs as stopped. Saved text may be partial. | Same as `subagents:completed` plus optional `stopCause` and `recovered`. A queued run may lack `startedAt` and `result`. |
+| `subagents:notice-queued` | A headless steer entered Pi's queue. A waiting extension can yield to it. | `{ sessionId }` |
 | `subagents:compacted` | An agent's session compacts. | `{ id, type, description, reason, tokensBefore, compactionCount }` |
 | `subagents:steered` | A top-level steer is accepted from the tool, an `@handle` message or the agent viewer. | `{ id, message }` |
 | `subagents:settings_loaded` | Settings are read and applied at startup. | `{ settings }` |
@@ -666,7 +700,7 @@ race and the `Symbol.for("pi-subagents:manager")` registry are in [`docs/rpc.md`
 | `src/settings.ts` | `subagents.json` loading, validation and saving. |
 | `src/project-trust.ts` | Pi's project trust decision as this extension applies it. |
 | `src/cross-extension-rpc.ts` | The `subagents:rpc:*` handlers. |
-| `src/completion-outbox.ts`, `src/group-join.ts`, `src/headless-hold.ts` | When completion notifications reach the parent; `group` join mode; holding a `pi -p` run open. |
+| `src/completion-outbox.ts`, `src/group-join.ts`, `src/headless-hold.ts`, `src/session-recovery.ts` | When completion notifications reach the parent; `group` join mode; holding a `pi -p` run open. |
 | `src/session-handoff.ts`, `src/session-file.ts`, `src/process-identity.ts` | Agents that outlive a session switch; reopening saved sessions; detecting a crashed Pi. |
 | `src/list-subagents.ts`, `src/status-note.ts`, `src/structured-output.ts`, `src/xml.ts` | `list_subagents` output; result status notes; the `StructuredOutput` tool; notification escaping. |
 | `src/agent-references.ts`, `src/mention.ts`, `src/mention-clone.ts` | Short IDs, `@handle` parsing and the `model` mention mode. |

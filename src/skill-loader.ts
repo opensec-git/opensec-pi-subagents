@@ -34,8 +34,7 @@ export interface PreloadedSkill {
 /**
  * Single-pass BFS index of directory skills (`<root>/.../<name>/SKILL.md`) per
  * root, preserving deterministic BFS + byte-order precedence (first match wins).
- * Validated on every access against every traversed directory's stat fingerprint
- * so newly added or renamed skills are visible immediately with zero stale cache.
+ * Validate each root on first use in each preload so edits between calls are visible.
  */
 interface CachedSkillRootIndex {
   watchedDirs: Array<{ path: string; fp: string }>;
@@ -147,23 +146,29 @@ export function preloadSkills(skillNames: string[], cwd: string, options: { proj
     join(homedir(), ".agents", "skills"), // user — Agent Skills spec
     join(homedir(), ".pi", "skills"), // legacy global, pre-Pi
   ];
-  const validRoots: string[] = [];
+  const validRoots: SkillRoot[] = [];
   for (let i = 0; i < roots.length; i++) {
     const root = roots[i];
-    if (existsSync(root) && !isSymlink(root)) validRoots.push(root);
+    if (existsSync(root) && !isSymlink(root)) validRoots.push({ path: root });
   }
   return skillNames.map((name) => ({ name, content: loadSkillContent(name, validRoots, project) }));
 }
 
-function loadSkillContent(name: string, validRoots: readonly string[], project: boolean): string {
+interface SkillRoot {
+  path: string;
+  index?: CachedSkillRootIndex["dirs"];
+}
+
+function loadSkillContent(name: string, validRoots: readonly SkillRoot[], project: boolean): string {
   if (isUnsafeName(name)) {
     return `(Skill "${name}" skipped: name contains path traversal characters)`;
   }
   for (let i = 0; i < validRoots.length; i++) {
     const root = validRoots[i];
-    const flat = readCachedSkill(join(root, `${name}.md`));
+    const flat = readCachedSkill(join(root.path, `${name}.md`));
     if (flat !== undefined) return flat;
-    const candidates = getRootSkillDirIndex(root).get(name);
+    root.index ??= getRootSkillDirIndex(root.path);
+    const candidates = root.index.get(name);
     if (candidates) {
       for (let j = 0; j < candidates.length; j++) {
         const content = readCachedSkill(candidates[j]);

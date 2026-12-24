@@ -702,6 +702,8 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
   interface LiveAgent {
     agentId: string;
     started: boolean;
+    /** A gate can outlive the manager's running child. */
+    gateAbort?: AbortController;
     intent?: "skip" | "retry";
     /** Wakes it out of a pause hold, so a skip does not wait for a resume. */
     wake?: () => void;
@@ -751,6 +753,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       const live = liveAgents.get(index);
       if (live === undefined || live.intent !== undefined) return false;
       live.intent = "skip";
+      live.gateAbort?.abort();
       // A running child is stopped, which comes back as a skipped result; a
       // held one is woken so it can bail at the gate it is parked on.
       if (live.started) host.abortAgent(live.agentId);
@@ -761,6 +764,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       const live = liveAgents.get(index);
       if (live === undefined || !live.started || live.intent !== undefined) return false;
       live.intent = "retry";
+      live.gateAbort?.abort();
       host.abortAgent(live.agentId);
       return true;
     },
@@ -960,7 +964,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // schema that *changed*, but not a journal that was hand-edited, and not
       // the empty text a torn entry leaves behind — either would hand the
       // script a null from an entry the journal claims succeeded.
-      const replayed = replay.over ? undefined : await replay.take(key, ({ text = "" }) =>
+      const replayed = replay.over ? undefined : await replay.take(index, key, ({ text = "" }) =>
         compiledSchema === undefined || applySchema({ ok: true, text }, compiledSchema).ok);
       if (settled) return;
       if (replayed !== undefined) {
@@ -1003,7 +1007,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
 
       const resumeMark = payload.resume !== undefined ? ({ resumed: true } as const) : {};
 
-      /** A skip the user asked for, before the child ever started. */
+      /** The skip can arrive before startup or while a gate is running. */
       const settleSkipped = (extra: Partial<WorkflowAgentEntry>) => {
         emit([{ ...base, queuedAt, ...extra, state: "error", skipped: true, error: "Skipped by user." }]);
         // `null`, exactly as a terminal failure gives — a skipped agent is one
@@ -1097,6 +1101,10 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
           };
           live.started = true;
           inflight.add(agentId);
+          // Both the isolated pre-cleanup gate and the ordinary gate must
+          // stop on skip/retry, even after the child itself has settled.
+          live.gateAbort = payload.gate === undefined ? undefined : new AbortController();
+          const signal = live.gateAbort ? AbortSignal.any([runAbort.signal, live.gateAbort.signal]) : runAbort.signal;
 
           let result: WorkflowSpawnResult;
           try {
@@ -1119,7 +1127,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
                     // child's worktree does, and hands back `result.gate`.
                     ...(payload.gate !== undefined ? { gate: payload.gate } : {}),
                     onResolved,
-                    signal: runAbort.signal,
+                    signal,
                   });
             if (result.ok) {
               // Recorded before the gate runs: the child itself finished, so it is
@@ -1143,8 +1151,8 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
               if (compiledSchema !== undefined && result.ok) {
                 result = applySchema(result, compiledSchema);
               }
-              if (result.ok && payload.gate !== undefined && runGate !== undefined) {
-                result = await applyGate(result, payload.gate, agentId, runGate, runAbort.signal);
+              if (result.ok && payload.gate !== undefined && runGate !== undefined && !signal.aborted) {
+                result = await applyGate(result, payload.gate, agentId, runGate, signal);
               }
             }
           } catch (error) {
@@ -1152,6 +1160,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
           } finally {
             inflight.delete(agentId);
             live.started = false;
+            live.gateAbort = undefined;
             semaphore.release();
           }
 
@@ -1192,6 +1201,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
             ...(result.worktreePath !== undefined ? { worktreePath: result.worktreePath } : {}),
           };
 
+          if (intent() === "skip" && !result.skipped) return settleSkipped(common);
           if (result.ok) {
             const text = result.text ?? "";
             emit([{ ...common, state: "done", resultPreview: preview(text) }]);

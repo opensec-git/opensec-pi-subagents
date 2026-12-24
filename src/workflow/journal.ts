@@ -245,6 +245,13 @@ export class JournalReplay {
   private readonly answers: readonly RecordedCall[];
   /** The same in call order, which tells identical calls apart. */
   private readonly calls: readonly RecordedCall[];
+  /** Calls made together in response to the same set of answers. */
+  private readonly pending: Array<{
+    index: number;
+    key: string;
+    usable: (entry: WorkflowJournalEntry) => boolean;
+    resolve: (entry: WorkflowJournalEntry | undefined) => void;
+  }> = [];
   /** Calls that need an agent, waiting for the playback to end. */
   private readonly toRun: Array<(entry: undefined) => void> = [];
   /** How many of the answers have had their turn. */
@@ -269,7 +276,7 @@ export class JournalReplay {
    * The recorded answer for a call the script just made, once its turn comes.
    * A call without one gets undefined when the playback is over.
    */
-  take(key: string, usable: (entry: WorkflowJournalEntry) => boolean): Promise<WorkflowJournalEntry | undefined> {
+  take(index: number, key: string, usable: (entry: WorkflowJournalEntry) => boolean): Promise<WorkflowJournalEntry | undefined> {
     if (this.legacy) {
       const entry = this.calls[this.played]?.entry;
       const hit = entry?.index === this.played && entry.key === key && entry.ok && usable(entry);
@@ -277,12 +284,7 @@ export class JournalReplay {
       this.over = !hit || this.played === this.calls.length;
       return Promise.resolve(hit ? entry : undefined);
     }
-    const call = this.calls.find(({ entry, made }) => !made && entry.after === this.played && entry.key === key);
-    if (call !== undefined) call.made = true;
-    return new Promise(resolve => {
-      if (call?.entry.ok && usable(call.entry)) call.give = resolve;
-      else this.toRun.push(resolve);
-    });
+    return new Promise(resolve => this.pending.push({ index, key, usable, resolve }));
   }
 
   /**
@@ -291,6 +293,20 @@ export class JournalReplay {
    */
   next(): void {
     if (this.legacy) return;
+    // An interrupted fan-out can have holes. Reserve exact matches before
+    // matching moved calls so a missing sibling cannot take a later one's
+    // answer. Complete journals keep matching equal calls in launch order.
+    const reserved = this.calls.at(-1)?.entry.index === this.calls.length - 1
+      ? undefined : new Map(this.pending.map(({ index, key }) => [index, key]));
+    for (const { index, key, usable, resolve } of this.pending) {
+      const call = this.calls.find(({ entry, made }) =>
+        !made && entry.after === this.played && entry.key === key &&
+        (entry.index === index || reserved?.get(entry.index) !== key));
+      if (call !== undefined) call.made = true;
+      if (call?.entry.ok && usable(call.entry)) call.give = resolve;
+      else this.toRun.push(resolve);
+    }
+    this.pending.length = 0;
     while (this.answers[this.played]?.made) {
       const { entry, give } = this.answers[this.played++];
       if (give !== undefined) {

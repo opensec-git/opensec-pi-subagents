@@ -268,6 +268,12 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         if (!owned) {
           return textResult(`Nested agent not found or not owned by this parent: "${params.resume}".`, true);
         }
+        // Resume reuses the record or replaces it on reopen. Save an unread
+        // background answer before either path removes it from the parent's drain.
+        const previous = existing?.isBackground && !existing.resultConsumed
+          && existing.status !== "running" && existing.status !== "queued"
+          ? `Previous background result:\n${formatRecord(existing, "fetched")}\n\nResume result:\n`
+          : "";
         let resumed: AgentRecord | undefined;
         try {
           resumed = await context.manager.resume(params.resume, params.prompt, signal, {
@@ -278,10 +284,13 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
             onAssistantUsage: bookIntoAncestors,
           });
         } catch (err) {
-          return textResult(err instanceof Error ? err.message : String(err), true);
+          // A failed reopen can remove the old record. A failed preparation
+          // that kept it still leaves the answer for the normal drain.
+          const prefix = context.manager.getRecord(params.resume) === existing ? "" : previous;
+          return textResult(prefix + (err instanceof Error ? err.message : String(err)), true);
         }
         return resumed
-          ? textResult(readRecord(resumed, "inline", context), isFailedStatus(resumed.status))
+          ? textResult(previous + readRecord(resumed, "inline", context), isFailedStatus(resumed.status))
           : textResult(`Nested agent "${params.resume}" is still running — it can only be resumed once its current run finishes.`, true);
       }
 

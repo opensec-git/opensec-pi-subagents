@@ -2349,6 +2349,28 @@ describe("AgentManager — names as additive aliases", () => {
     expect(manager.resolveMention("explore")).toMatchObject({ kind: "live", record: { id } });
   });
 
+  it("rejects an ambiguous session prefix across live and evicted agents", () => {
+    resolvedRun();
+    manager = new AgentManager();
+    const id = spawnNamed(manager, "Explore");
+    const prefix = id.slice(0, 8);
+    manager.restoreTombstones([{
+      id: prefix + "-other", type: "Explore", description: "earlier", handle: "older", sessionFile: "/old", completedAt: 1,
+    }]);
+    expect(manager.resolveMention(prefix)).toBeUndefined();
+    expect(manager.resolveMention(id)?.kind).toBe("live");
+    expect(manager.resolveMention(prefix + "-other")?.kind).toBe("tombstone");
+  });
+
+  it("reaches it by the start of its id its session is named with", () => {
+    resolvedRun();
+    manager = new AgentManager();
+    const id = spawnNamed(manager, "Explore", "auth-audit");
+
+    expect(manager.resolveMention(id.slice(0, 8))).toMatchObject({ kind: "live", record: { id } });
+    expect(manager.resolveMention(id.slice(0, 5))).toBeUndefined();
+  });
+
   it("slugs a name that isn't typeable rather than rejecting the spawn", () => {
     resolvedRun();
     manager = new AgentManager();

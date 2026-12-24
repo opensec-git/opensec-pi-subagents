@@ -121,6 +121,8 @@ Every run journals each settled `agent()` call beside its script as `<run id>.wo
 
 A failed agent runs again once the playback is over. Until then the playback goes on with what the script does without its answer, such as the other items of a fan-out or pipeline. Calls that wait for the failed agent run after it.
 
+If identical calls run in parallel and only one finishes, replay of the unchanged group keeps that answer in its original position. Skipping a call during its gate cancels the gate and returns `null`.
+
 Older journals lack the answer order needed to replay independent calls. They reuse consecutive matching
 successes up to the first changed, missing or failed call. A resume writes the new format.
 
@@ -133,7 +135,7 @@ Older and interrupted runs may lack this count. Check prior work before starting
 Four things it will not do:
 
 - **Cross sessions.** The journal is keyed to the session that wrote it; another session gets `No workflow run "<id>" in this session.` A restart, `/resume` or `/reload` of the same session keeps it: the run is found by its journal and saved script in the session's task directory.
-- **Resume a live run.** Stop it first (`workflow_stop`, or `x` in `/agents → Workflows`); while it is running you get `Workflow "<id>" is still running.`
+- **Resume a live run.** Stop it first (`workflow_stop`, or `x` in `/agents → Workflows`). If another Pi process on this host owns the run, stop it there.
 - **Replay a failure.** A failed agent runs again.
 - **Replay a run whose `agent({ resume })` calls cannot be continued.** Successful calls save a child reference (`ref`) in the journal. If a follow-up fails, Pi uses the earlier reference to retry it while reusing completed work. The parent session keeps the child's resume state, so Pi can reopen its conversation after a restart. The child then has the whole conversation, including steps that are no longer in the script.
 

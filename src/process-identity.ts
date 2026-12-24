@@ -51,6 +51,13 @@ export function processState(pid: number): { start: number | null; zombie: boole
     return { start: boot !== null && Number.isFinite(ticks) ? boot + Math.round((ticks * 1000) / TICKS) : null, zombie: rest[0] === "Z" };
   }
   if (process.platform === "darwin") {
+    // Avoid spawning ps for each record left by a dead writer. Live PIDs
+    // still need the zombie and start-time checks, even on permission errors.
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ESRCH") return undefined;
+    }
     const r = spawnSync("ps", ["-o", "stat=,lstart=", "-p", String(pid)], { encoding: "utf8" });
     const line = (r.stdout ?? "").trim();
     if (!line) return undefined;

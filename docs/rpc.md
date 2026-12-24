@@ -119,13 +119,32 @@ Two asymmetries to know about, stated as they are:
 
 The same predicate silently scopes the events. **Every lifecycle event is top-level only** — `subagents:started`, `:completed`, `:failed` and `:compacted` all return early for nested and workflow-owned agents, and for agents of another session (`onAgentComplete`, `onAgentStart` and `onAgentCompact` in `src/index.ts`). A workflow's children are invisible on the bus: you will see the workflow's own agents come and go without a single event.
 
+## Restart recovery
+
+Track agents by `id`. The optional `shortId` is the handle shown to the model. A resume reuses
+the ID, so keep `startedAt` when tracking individual attempts. Register listeners during activation.
+When a session opens, each newly recovered top-level run gets a persisted `subagents:record`
+and a `subagents:failed` event with `recovered: true` and `status: "stopped"`. A session interruption
+has `stopCause: "session-end"`. A recorded parent stop retains `"parent"`. A user stop can omit
+the cause. A stop request takes precedence even if the process died before the final record.
+Automatic recovery is opt-in and limited to background Agent tool launches. RPC clients remain
+responsible for restarting their own work. See [headless recovery](../README.md#headless-restart-recovery).
+The optional `result` is the last saved assistant text from that attempt and may be partial.
+Recovery estimates duration from the child file and reports zero tool uses when counts are unknown.
+Reopening an already recorded run emits no recovery event. A late listener can read the session records.
+
+In print and JSON modes, check `event.continue` and `event.context.pendingMessages` before waiting
+in `agent_before_settle`. If `subagents:notice-queued` arrives during the wait for the same session,
+yield to Pi and leave the job running. After queuing a shell follow-up, emit
+`background-run:notice-queued` with `{ sessionId }` so the subagent wait can yield too.
+
 ## The notification race
 
 When a background agent finishes, pi-subagents sends the user a completion notification. If you have already shown the model that result yourself, that notification arrives on top of an answer that was already given, and it costs the parent a turn to dismiss. `subagents:rpc:consume` is how you say you have handled it — the bus-side half of what `get_subagent_result` does when it returns a result.
 
 **When you send it decides whether it works.** The timeline:
 
-1. The agent settles and `subagents:completed` is emitted — `onAgentComplete` in `src/index.ts`.
+1. The agent settles. `onAgentComplete` in `src/index.ts` appends the final record before emitting `subagents:completed` or `subagents:failed`.
 2. A few lines later in the same function, the code checks `record.resultConsumed` and decides whether to notify at all.
 3. `pi.events` dispatch is synchronous and in-process, so a handler that emits `subagents:rpc:consume` **without awaiting anything** has already set that flag before step 2 evaluates.
 

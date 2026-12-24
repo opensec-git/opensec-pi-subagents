@@ -556,7 +556,8 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
     });
 
     it("keeps the report when the later reply is empty, fails or is cut off", async () => {
-      expect((await runMessages(say("FULL REPORT"), say(""))).responseText).toBe("FULL REPORT");
+      const empty = await runMessages(say("FULL REPORT"), say(""));
+      expect(empty).toMatchObject({ responseText: "FULL REPORT", failure: undefined });
       const failed = await runMessages(say("FULL REPORT"), { ...say("", "error"), errorMessage: "boom" });
       expect(failed.failure).toBe("boom");
       expect(failed.responseText).toBe("FULL REPORT");
@@ -621,7 +622,7 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
     expect(result.failure).toBe("run hit the output token limit before producing any text");
   });
 
-  it("does NOT flag a length stop that produced text (truncated answer completes)", async () => {
+  it("flags a reply still cut at the output limit after its continuations, and keeps its text", async () => {
     const session = sessionEnding({
       role: "assistant",
       content: [{ type: "text", text: "truncated but useful answer" }],
@@ -631,11 +632,11 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
 
     const result = await runAgent(ctx, "Explore", "go", { pi });
 
-    expect(result.failure).toBeUndefined();
-    expect(result.responseText).toBe("truncated but useful answer");
+    expect(result.failure).toBe("the final reply was cut off at the output token limit");
+    expect(result.responseText).toContain("truncated but useful answer");
   });
 
-  it("does NOT flag an empty final turn that stopped cleanly (no false failures)", async () => {
+  it("flags a final turn still empty after its continuations, and keeps the run's earlier text", async () => {
     const session = sessionEnding(
       { role: "assistant", content: [{ type: "text", text: "did the work" }] },
       { role: "toolResult", content: [] },
@@ -645,7 +646,7 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
 
     const result = await runAgent(ctx, "Explore", "go", { pi });
 
-    expect(result.failure).toBeUndefined();
+    expect(result.failure).toBe("the model's final reply was empty");
     // The earlier text is kept, and said not to be the final message.
     expect(result.responseText).toMatch(/final message was empty.*\ndid the work$/);
   });
@@ -1343,6 +1344,21 @@ describe("agent-runner session file location", () => {
     await runAgent(parentCtx, "Explore", "go", { pi });
 
     expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/agent/own", { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("puts every child in PI_SUBAGENT_SESSION_DIR when it is set, an agent's own session_dir still first", async () => {
+    vi.stubEnv("PI_SUBAGENT_SESSION_DIR", "/output/sessions");
+    try {
+      vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+      await runAgent(parentCtx, "Explore", "go", { pi });
+      expect(sessionManagerCreate).toHaveBeenLastCalledWith("/tmp", "/output/sessions", { parentSession: "/sessions/parent.jsonl" });
+
+      vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ sessionDir: "/agent/own" }));
+      await runAgent(parentCtx, "Explore", "go", { pi });
+      expect(sessionManagerCreate).toHaveBeenLastCalledWith("/tmp", "/agent/own", { parentSession: "/sessions/parent.jsonl" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("leaves a child where pi puts it when its parent has no session file", async () => {

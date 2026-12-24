@@ -23,15 +23,17 @@ import type { NotificationDetails } from "./types.js";
 /** How long an idle parent's notification is held before it is sent. */
 export const NOTIFICATION_HOLD_MS = 200;
 
-// Shared by the answers in one delivery. IDs, status and recovery hints
-// remain visible even when many agents finish at the same time.
-const ANSWER_BUDGET = 20_000;
+const BASE_ANSWER_BUDGET = 20_000;
+const MAX_ANSWER_BUDGET = 50_000;
+const TARGET_PREVIEW_CHARS = 1_000;
 
 /** Keep small answers whole and split the remaining space among large ones. */
 export function notificationAnswers(answers: readonly { id: string; text: string }[]): string[] {
-  let remaining = ANSWER_BUDGET;
-  let limit = Infinity;
   const sizes = answers.map(a => a.text.length).sort((a, b) => a - b);
+  // Grow only when the base budget would squeeze previews below the target.
+  const demand = sizes.reduce((sum, size) => sum + Math.min(size, TARGET_PREVIEW_CHARS), 0);
+  let remaining = Math.min(MAX_ANSWER_BUDGET, Math.max(BASE_ANSWER_BUDGET, demand));
+  let limit = Infinity;
   for (const [i, size] of sizes.entries()) {
     const share = Math.floor(remaining / (sizes.length - i));
     if (size > share) {
@@ -42,10 +44,17 @@ export function notificationAnswers(answers: readonly { id: string; text: string
   }
   return answers.map(({ id, text }) => {
     if (text.length <= limit) return text;
+    const call = `get_subagent_result({"agent_id":${JSON.stringify(id)}})`;
+    const hint = `\n[Middle omitted. Full answer: ${call}]\n`;
+    // Even the hint can exceed a tiny share. The header always includes the ID.
+    if (hint.length > limit) {
+      if (call.length <= limit) return call;
+      const marker = "[omitted: get_subagent_result]";
+      return marker.length <= limit ? marker : "…".slice(0, limit);
+    }
     // Cut after XML escaping. Keep both the opening and the conclusion,
     // without bisecting an escape or a UTF-16 surrogate pair.
-    const hint = `\n[Middle omitted. Full answer: get_subagent_result({"agent_id":${JSON.stringify(id)}})]\n`;
-    const room = Math.max(0, limit - hint.length);
+    const room = limit - hint.length;
     const head = text.slice(0, Math.ceil(room / 2)).replace(/(?:[\uD800-\uDBFF]|&(?:a|am|l|g|lt|gt|amp)?)$/, "");
     const tail = text.slice(text.length - Math.floor(room / 2)).replace(/^(?:[\uDC00-\uDFFF]|(?:amp|mp|p|lt|gt|t)?;)/, "");
     return head + hint + tail;
@@ -93,6 +102,7 @@ export class CompletionOutbox {
     /** Whether the parent has a run in flight, so a `turn_end` is coming. */
     private parentRunning: () => boolean,
     private accepted?: (ids: string[]) => void,
+    private onQueued?: () => void,
   ) {}
 
   /** A newer completion of the same agent (a resume) replaces its pending one. */
@@ -103,6 +113,7 @@ export class CompletionOutbox {
     for (let i = 0; i < item.ids.length; i++) {
       this.idToItem.set(item.ids[i], item);
     }
+    this.onQueued?.();
     if (!this.parentRunning()) this.arm();
   }
 

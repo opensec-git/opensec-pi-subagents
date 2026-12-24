@@ -73,8 +73,10 @@ describe("finished sessions are released", () => {
     expect(m.getRecord(id)!.session?.messages).toHaveLength(1); // the viewer still has the transcript
 
     // Evicting the record later does not shut the session down a second time.
+    expect(m).toHaveProperty("releasedMessageStubs.length", 1);
     m.getRecord(id)!.completedAt = Date.now() - 11 * 60_000;
     (m as any).cleanup();
+    expect(m).toHaveProperty("releasedMessageStubs.length", 0);
     await sleep(10);
     expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
     expect(session.dispose).toHaveBeenCalledTimes(1);
@@ -189,6 +191,12 @@ describe("finished sessions are released", () => {
       expect((firstRead[0] as any).content).toBe("reloaded-msg-0");
       expect(secondRead).toBe(firstRead);
       expect(openSpy).toHaveBeenCalledTimes(1);
+      // A viewer that outlives its record can still read a dropped transcript
+      // without putting the evicted agent back in the manager's cache.
+      const viewer = m.getRecord(ids[1])!.session!;
+      m.clearCompleted();
+      expect(viewer.messages).toHaveLength(1);
+      expect(m).toHaveProperty("releasedMessageStubs.length", 0);
     } finally {
       openSpy.mockRestore();
     }

@@ -98,6 +98,7 @@ describe("fullscreen observer cost profile", () => {
   });
 
   it("re-checks every message after the array is replaced (compaction) and draws what a fresh viewer draws", () => {
+    vi.useFakeTimers(); // Both renders must see the same elapsed time.
     const { viewer, session } = setup(50);
     viewer.render(COLS);
     session.messages = [{ role: "user", content: "summary of earlier work" }, ...session.messages.slice(-3)];

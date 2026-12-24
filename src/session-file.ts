@@ -12,6 +12,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, sta
 import { StringDecoder } from "node:string_decoder";
 import {
   buildSessionContext,
+  CURRENT_SESSION_VERSION,
   migrateSessionEntries,
   parseSessionEntries,
   type SessionEntry,
@@ -24,7 +25,7 @@ const TAIL_READ_BYTES = 65536;
 export const CONTINUATION_ENTRY = "subagents:continuation";
 
 /** Read only the appended portion. Pi's parser skips a torn final JSONL line. */
-function* appendedEntries(path: string, offset: number) {
+function* appendedEntries(path: string, offset: number, candidateId?: string) {
   const fd = openSync(path, "r");
   try {
     const buffer = Buffer.allocUnsafe(TAIL_READ_BYTES);
@@ -38,7 +39,16 @@ function* appendedEntries(path: string, offset: number) {
       const chunk = decoder.write(buffer.subarray(0, count));
       const end = chunk.lastIndexOf("\n") + 1;
       if (end) {
-        yield* parseSessionEntries(pending + chunk.slice(0, end));
+        const text = pending + chunk.slice(0, end);
+        if (candidateId) {
+          // A simple ID must appear literally or use JSON Unicode escapes.
+          // Pi still parses candidates so a mention in message text cannot match.
+          for (const line of text.split("\n")) {
+            if (line.includes(candidateId) || line.includes("\\u")) yield* parseSessionEntries(line);
+          }
+        } else {
+          yield* parseSessionEntries(text);
+        }
         pending = chunk.slice(end);
       } else pending += chunk;
     }
@@ -52,10 +62,13 @@ function* appendedEntries(path: string, offset: number) {
 export function interruptedCheckpoints(path: string, startLeaf?: string, offset?: number) {
   let sessionLeafId = startLeaf;
   let interruptedResultId: string | null = null;
+  let answer: unknown[] | undefined;
   // Older running records have only a leaf. A fresh file can also flush
   // buffered setup entries before the prompt, including that starting leaf.
   let atStart = !startLeaf || !!offset;
   let prompted = false;
+  let replied = false;
+  const pending = new Map<string, string>();
   let continuation = false;
   for (const entry of appendedEntries(path, offset ?? 0)) {
     if (!entry || entry.type === "session" || typeof entry.id !== "string" || !entry.id) continue;
@@ -71,12 +84,24 @@ export function interruptedCheckpoints(path: string, startLeaf?: string, offset?
       continuation = false;
     }
     sessionLeafId = entry.id;
-    if (prompted && entry.type === "message" && entry.message?.role === "assistant"
-      && Array.isArray(entry.message.content) && entry.message.content.some(block => block?.type === "text" && block.text?.trim())) {
+    if (!prompted || entry.type !== "message") continue;
+    const msg = entry.message;
+    if (msg?.role === "toolResult") pending.delete(msg.toolCallId);
+    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    if (msg.stopReason !== "error" && msg.stopReason !== "aborted") {
+      replied = true;
+      pending.clear();
+      for (const part of msg.content) if (part?.type === "toolCall") pending.set(part.id, part.name);
+    }
+    if (msg.content.some(block => block?.type === "text" && typeof block.text === "string" && block.text.trim())) {
       interruptedResultId = entry.id;
+      answer = msg.content;
     }
   }
-  return { sessionLeafId, interruptedResultId };
+  return {
+    sessionLeafId, interruptedResultId, result: answer && extractText(answer.filter(Boolean)).trim(),
+    prompted, replied, pending: [...pending.values()],
+  };
 }
 
 /** Read up to `maxBytes` from the start of a file without reading the whole file. */
@@ -91,25 +116,25 @@ function readFileHead(path: string, maxBytes: number): string {
   }
 }
 
-/** Check whether the first non-empty JSONL line is a valid pi session header. */
-function hasValidSessionHeader(head: string): boolean {
+/** The first non-empty JSONL line must be a pi session header. */
+function sessionHeader(head: string): { version?: number } | undefined {
   let start = 0;
   if (head.startsWith("\uFEFF")) start = 1;
   while (start < head.length) {
     const nl = head.indexOf("\n", start);
     const line = (nl === -1 ? head.slice(start) : head.slice(start, nl)).trim();
     if (line.length > 0) {
-      const parsed = JSON.parse(line) as { type?: unknown } | null;
-      return parsed?.type === "session";
+      const parsed = JSON.parse(line) as { type?: unknown; version?: number } | null;
+      return parsed?.type === "session" ? parsed : undefined;
     }
     if (nl === -1) break;
     start = nl + 1;
   }
-  return false;
+  return undefined;
 }
 
 /** Why the session file cannot be reopened, or undefined when it can. */
-export function sessionFileProblem(path: string): string | undefined {
+export function sessionFileProblem(path: string, leafId?: string): string | undefined {
   let size: number;
   try {
     size = statSync(path).size;
@@ -122,8 +147,20 @@ export function sessionFileProblem(path: string): string | undefined {
   if (size === 0) return `its session file is empty (${path})`;
   try {
     const head = readFileHead(path, Math.min(size, HEADER_READ_BYTES));
-    if (!hasValidSessionHeader(head)) {
+    if (!sessionHeader(head)) {
       return `its session file cannot be read: Invalid session file (missing session header)`;
+    }
+    if (leafId) {
+      // The checkpoint is normally near EOF. Older branches and large
+      // final messages can put it before the tail, so fall back to a scan.
+      const tail = Math.max(0, size - TAIL_READ_BYTES);
+      const candidateId = tail > 0 && /^[a-zA-Z0-9_-]+$/.test(leafId) ? leafId : undefined;
+      for (const offset of tail ? [tail, 0] : [0]) {
+        for (const entry of appendedEntries(path, offset, candidateId)) {
+          if (entry && entry.type !== "session" && entry.id === leafId) return undefined;
+        }
+      }
+      return "its saved checkpoint is missing";
     }
   } catch (err) {
     return `its session file cannot be read: ${err instanceof Error ? err.message : String(err)}`;
@@ -149,15 +186,15 @@ export interface SavedResult {
  * full `buildSessionContext` parser whenever anything non-linear or incomplete
  * is seen in the tail window.
  */
-function tryReadSavedResultFromTail(path: string, size: number, leafId?: string): SavedResult | string | undefined {
+function tryReadSavedResultFromTail(path: string, size: number, leafId: string | undefined, hasRunMetadata: boolean): SavedResult | string | undefined {
   const fd = openSync(path, "r");
   try {
     const headBuf = Buffer.allocUnsafe(Math.min(size, HEADER_READ_BYTES));
     const headBytes = readSync(fd, headBuf, 0, headBuf.length, 0);
     try {
-      if (!hasValidSessionHeader(headBuf.subarray(0, headBytes).toString("utf-8"))) {
-        return `its session file is not a pi session (${path})`;
-      }
+      const header = sessionHeader(headBuf.subarray(0, headBytes).toString("utf-8"));
+      if (!header) return `its session file is not a pi session (${path})`;
+      if (header.version !== CURRENT_SESSION_VERSION) return undefined;
     } catch {
       return undefined;
     }
@@ -186,7 +223,7 @@ function tryReadSavedResultFromTail(path: string, size: number, leafId?: string)
         return undefined;
       }
       const type = entry.type;
-      if (type === "branch_summary" || type === "compaction") return undefined;
+      if (type === "branch_summary" || type === "compaction" || type === "context_edit") return undefined;
       // Verify linear parent chain so branched sessions fall back to full context.
       if (expectedParentId !== undefined && entry.id !== expectedParentId) return undefined;
       if (typeof entry.parentId === "string" || entry.parentId === null) {
@@ -228,7 +265,9 @@ function tryReadSavedResultFromTail(path: string, size: number, leafId?: string)
           }
         }
       }
-      if ((foundText || pastLastPrompt) && result.model && result.thinking) {
+      // A released record can already supply both fields. The thinking
+      // level is often recorded only at the very start of a long session.
+      if ((foundText || pastLastPrompt) && (hasRunMetadata || (result.model && result.thinking))) {
         return result;
       }
     }
@@ -244,12 +283,12 @@ function tryReadSavedResultFromTail(path: string, size: number, leafId?: string)
  * opened through a SessionManager, which writes a header into an empty one.
  * Returns why it cannot be read instead, as `sessionFileProblem` words it.
  */
-export function readSavedResult(path: string, leafId?: string): SavedResult | string {
+export function readSavedResult(path: string, leafId?: string, hasRunMetadata = false): SavedResult | string {
   if (!existsSync(path)) return `its session file is gone (${path})`;
   try {
     const size = statSync(path).size;
     if (size > TAIL_READ_BYTES) {
-      const fast = tryReadSavedResultFromTail(path, size, leafId);
+      const fast = tryReadSavedResultFromTail(path, size, leafId, hasRunMetadata);
       if (fast !== undefined) return fast;
     }
     const fileEntries = parseSessionEntries(readFileSync(path, "utf-8"));

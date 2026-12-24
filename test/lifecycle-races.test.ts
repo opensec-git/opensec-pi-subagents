@@ -151,6 +151,52 @@ describe("a foreground worktree run stopped during startup", () => {
   });
 });
 
+describe("a stopped worktree agent with nested writers", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  async function stopParent(stuck: boolean) {
+    vi.useFakeTimers();
+    const wt = worktreeIn();
+    vi.mocked(createWorktree).mockResolvedValueOnce(wt);
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, prompt, options) => {
+      await new Promise<void>(resolve => options?.signal?.addEventListener("abort", () => resolve()));
+      if (prompt === "writer") {
+        if (stuck) return new Promise<never>(() => {});
+        await sleep(10);
+      }
+      return { responseText: prompt, session: liveSession(undefined), aborted: false, steered: false };
+    });
+    m = new AgentManager();
+    m.setStopGraceMs(20);
+    const background = { description: "test", isBackground: true };
+    const parent = m.spawn(pi, ctx, "general-purpose", "parent", { ...background, isolation: "worktree" });
+    await m.awaitStartup(parent);
+    const child = m.spawn(pi, ctx, "general-purpose", "child", { ...background, parentAgentId: parent });
+    m.spawn(pi, ctx, "general-purpose", "writer", { ...background, parentAgentId: child });
+    m.abort(parent);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(cleanupWorktree).not.toHaveBeenCalled();
+    return m.getRecord(parent)!;
+  }
+
+  it("waits for a grandchild's final write before cleanup", async () => {
+    const parent = await stopParent(false);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cleanupWorktree).toHaveBeenCalledOnce();
+    expect(m!.isRunActive(parent.id)).toBe(false);
+  });
+
+  it("keeps the checkout and releases the parent when a grandchild ignores its stop", async () => {
+    const parent = await stopParent(true);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(m!.hasRunning()).toBe(false);
+    expect(cleanupWorktree).not.toHaveBeenCalled();
+    expect(parent.worktreeResult).toMatchObject({ kept: true, path: parent.worktree?.path });
+    expect(parent.result).toContain("may still be writing");
+    expect(parent.result).not.toContain("Changes saved to branch");
+  });
+});
+
 describe("a stopped worktree run whose cleanup outlasts the stop grace", () => {
   it("is cleaned up once, with no abandonment error and one branch note (spawn)", async () => {
     vi.mocked(createWorktree).mockResolvedValueOnce(worktreeIn() as any);

@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Wake the headless parent on the final completion.** Print and JSON runs still batch partial results while other agents or workflows are active.
+- **Speed up checkpoint checks in sessions larger than 64 KiB.** Listing and resuming agents now skip parsing lines that cannot contain the saved checkpoint ID.
+- **Reduce repeated work during recovery and startup.** Skip macOS process lookups for confirmed dead writers, reuse known run metadata when reading saved answers, and validate each skill directory index once per preload.
+- **Release unused transcripts and replay data sooner.** Evicted agents leave the message cache and settled workflows release their previous journal entries. Saved sessions and journals remain available for resume.
+
+## [0.24.1] - 2026-12-24
+
+### Fixed
+
+- **Prevent competing recoveries.** Recheck ownership before reopening saved work. Honor deliberate stops and per-agent persistence settings, even when startup was interrupted.
+- **Keep answers through reload, shutdown and session switches.** Save results before notifying listeners. Track unread answers across grouped delivery, explicit reads and resumes.
+- **Preserve queued work and saved sessions.** Wait for visible jobs across session switches. Canceling a queued reopen keeps the prior conversation available. Reopened agents retain transcript updates and their original turn limit.
+- **Wait for worktree cleanup.** Stop descendants before cleanup and keep the checkout if they cannot settle in time.
+- **Report results accurately.** List pending answers without a child file, check saved checkpoints and prefer an exact short ID over an unrelated prefix.
+- **Preserve partial answers.** Handle empty continuations and compaction retries. Cancel overdue tools individually when Pi exposes their execution signal.
+- **Keep workflow replay consistent.** Check live ownership, respect skips during gates and preserve the position of identical parallel calls after interruption.
+
+## [0.24.0] - 2026-12-24
+
+### Added
+
+- **Opt in to headless restart recovery** with `PI_SUBAGENTS_AUTO_RESUME=1`. Background Agent calls preserve queued prompts and turn limits. Started work with a missing checkpoint stays under parent control. Child sessions support `PI_SUBAGENT_SESSION_DIR`, and eight-digit session prefixes resolve only when unique. Adapted from [#32](https://github.com/opensec-git/opensec-pi-subagents/pull/32) with thanks to [@opensec-intelligence](https://github.com/opensec-intelligence).
+
+### Fixed
+
+- **Respect deliberate stops on restart.** Stopping a background agent and immediately quitting Pi no longer prompts the parent to resume it. Manual recovery marks missing or unreadable child sessions as unavailable.
+- **Preserve interrupted results.** Stop events now agree with saved records. Empty and cut-off replies get up to two continuations. The watchdog discounts suspended time and retains recent output from stopped tools.
+
+## [0.23.2] - 2026-12-24
+
+### Fixed
+
+- Expose interrupted agents' last saved answers to session readers and lifecycle listeners on recovery. Mark partial results as stopped and skip previously recorded runs.
+- In print and JSON modes, let compatible background runners and subagents wake each other's automatic waits when Pi has a result ready.
+
+### Changed
+
+- **Give large batches of background answers more room.** Automatic delivery keeps the 20,000-character budget for small batches and grows only as needed, up to 50,000 characters per delivery. Retrieval hints count toward that budget. Explicit reads still return the full answer.
+
 ## [0.23.1] - 2026-12-24
 
 ### Changed
