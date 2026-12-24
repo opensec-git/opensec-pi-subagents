@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Wake the headless parent on the final completion.** Print and JSON runs still batch partial results while other agents or workflows are active.
 - **Speed up checkpoint checks in sessions larger than 64 KiB.** Listing and resuming agents now skip parsing lines that cannot contain the saved checkpoint ID.
+- **Reduce repeated work during recovery and startup.** Skip macOS process lookups for confirmed dead writers, reuse known run metadata when reading saved answers, and validate each skill directory index once per preload.
+- **Release unused transcripts and replay data sooner.** Evicted agents leave the message cache and settled workflows release their previous journal entries. Saved sessions and journals remain available for resume.
 
 ## [0.24.1] - 2026-12-24
 

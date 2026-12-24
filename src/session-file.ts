@@ -12,6 +12,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, sta
 import { StringDecoder } from "node:string_decoder";
 import {
   buildSessionContext,
+  CURRENT_SESSION_VERSION,
   migrateSessionEntries,
   parseSessionEntries,
   type SessionEntry,
@@ -115,21 +116,21 @@ function readFileHead(path: string, maxBytes: number): string {
   }
 }
 
-/** Check whether the first non-empty JSONL line is a valid pi session header. */
-function hasValidSessionHeader(head: string): boolean {
+/** The first non-empty JSONL line must be a pi session header. */
+function sessionHeader(head: string): { version?: number } | undefined {
   let start = 0;
   if (head.startsWith("\uFEFF")) start = 1;
   while (start < head.length) {
     const nl = head.indexOf("\n", start);
     const line = (nl === -1 ? head.slice(start) : head.slice(start, nl)).trim();
     if (line.length > 0) {
-      const parsed = JSON.parse(line) as { type?: unknown } | null;
-      return parsed?.type === "session";
+      const parsed = JSON.parse(line) as { type?: unknown; version?: number } | null;
+      return parsed?.type === "session" ? parsed : undefined;
     }
     if (nl === -1) break;
     start = nl + 1;
   }
-  return false;
+  return undefined;
 }
 
 /** Why the session file cannot be reopened, or undefined when it can. */
@@ -146,7 +147,7 @@ export function sessionFileProblem(path: string, leafId?: string): string | unde
   if (size === 0) return `its session file is empty (${path})`;
   try {
     const head = readFileHead(path, Math.min(size, HEADER_READ_BYTES));
-    if (!hasValidSessionHeader(head)) {
+    if (!sessionHeader(head)) {
       return `its session file cannot be read: Invalid session file (missing session header)`;
     }
     if (leafId) {
@@ -185,15 +186,15 @@ export interface SavedResult {
  * full `buildSessionContext` parser whenever anything non-linear or incomplete
  * is seen in the tail window.
  */
-function tryReadSavedResultFromTail(path: string, size: number, leafId?: string): SavedResult | string | undefined {
+function tryReadSavedResultFromTail(path: string, size: number, leafId: string | undefined, hasRunMetadata: boolean): SavedResult | string | undefined {
   const fd = openSync(path, "r");
   try {
     const headBuf = Buffer.allocUnsafe(Math.min(size, HEADER_READ_BYTES));
     const headBytes = readSync(fd, headBuf, 0, headBuf.length, 0);
     try {
-      if (!hasValidSessionHeader(headBuf.subarray(0, headBytes).toString("utf-8"))) {
-        return `its session file is not a pi session (${path})`;
-      }
+      const header = sessionHeader(headBuf.subarray(0, headBytes).toString("utf-8"));
+      if (!header) return `its session file is not a pi session (${path})`;
+      if (header.version !== CURRENT_SESSION_VERSION) return undefined;
     } catch {
       return undefined;
     }
@@ -222,7 +223,7 @@ function tryReadSavedResultFromTail(path: string, size: number, leafId?: string)
         return undefined;
       }
       const type = entry.type;
-      if (type === "branch_summary" || type === "compaction") return undefined;
+      if (type === "branch_summary" || type === "compaction" || type === "context_edit") return undefined;
       // Verify linear parent chain so branched sessions fall back to full context.
       if (expectedParentId !== undefined && entry.id !== expectedParentId) return undefined;
       if (typeof entry.parentId === "string" || entry.parentId === null) {
@@ -264,7 +265,9 @@ function tryReadSavedResultFromTail(path: string, size: number, leafId?: string)
           }
         }
       }
-      if ((foundText || pastLastPrompt) && result.model && result.thinking) {
+      // A released record can already supply both fields. The thinking
+      // level is often recorded only at the very start of a long session.
+      if ((foundText || pastLastPrompt) && (hasRunMetadata || (result.model && result.thinking))) {
         return result;
       }
     }
@@ -280,12 +283,12 @@ function tryReadSavedResultFromTail(path: string, size: number, leafId?: string)
  * opened through a SessionManager, which writes a header into an empty one.
  * Returns why it cannot be read instead, as `sessionFileProblem` words it.
  */
-export function readSavedResult(path: string, leafId?: string): SavedResult | string {
+export function readSavedResult(path: string, leafId?: string, hasRunMetadata = false): SavedResult | string {
   if (!existsSync(path)) return `its session file is gone (${path})`;
   try {
     const size = statSync(path).size;
     if (size > TAIL_READ_BYTES) {
-      const fast = tryReadSavedResultFromTail(path, size, leafId);
+      const fast = tryReadSavedResultFromTail(path, size, leafId, hasRunMetadata);
       if (fast !== undefined) return fast;
     }
     const fileEntries = parseSessionEntries(readFileSync(path, "utf-8"));

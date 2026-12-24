@@ -1139,6 +1139,8 @@ export class AgentManager {
       cachedMessages = undefined;
     };
     const trackStubMessages = (): void => {
+      // A viewer may still hold an old stub after eviction or reopen.
+      if (this.agents.get(record.id) !== record) return;
       this.releasedMessageStubs.push({ record, stub, dropMessages });
       while (this.releasedMessageStubs.length > MAX_RELEASED_MESSAGE_STUBS) {
         const oldest = this.releasedMessageStubs.shift();
@@ -2823,6 +2825,8 @@ export class AgentManager {
     if (this.agents.get(id) !== record) return;
     this.tombstone(record);
     this.cancelRelease(record);
+    const cached = this.releasedMessageStubs.findIndex(entry => entry.record === record);
+    if (cached !== -1) this.releasedMessageStubs.splice(cached, 1);
     // Already shut down and disposed: once is all a session's extensions get.
     const session = this.released.has(record) ? undefined : record.session;
     // Detached before the shutdown starts, so the record leaves the map at once and

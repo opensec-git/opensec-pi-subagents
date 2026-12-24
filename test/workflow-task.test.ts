@@ -130,10 +130,22 @@ describe("settling a run", () => {
 
   it("drops the control when the run never started", () => {
     const { task } = runningTask();
+    task.replay = [{ index: 0, key: "previous", ok: true, text: "old answer" }];
     failWorkflowTask(task, "bad meta");
 
     expect(task.control).toBeUndefined();
+    expect(task.replay).toBeUndefined();
     expect(task.status).toBe("failed");
+  });
+
+  it.each(["completed", "failed", "killed"] as const)("releases prior replay entries after a %s run", status => {
+    const task = createWorkflowTask({
+      id: "wf_abc123", script: "", resumedFrom: "wf_old123",
+      replay: [{ index: 0, key: "previous", ok: true, text: "old answer" }],
+    });
+    completeWorkflowTask(task, { ...result, status, replayedCount: 1 });
+    expect(task.replay).toBeUndefined();
+    expect(formatWorkflowNotification(task)).toContain("1 replayed from wf_old123");
   });
 });
 

@@ -4682,7 +4682,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
             `Task ID: ${runId}\n` +
             (task.scriptPath ? `Script: ${task.scriptPath}\n` : "") +
             (task.resumedFrom !== undefined
-              ? `Resuming ${task.resumedFrom}: ${task.replay?.length ?? 0} recorded call(s) available to replay.\n`
+              ? `Resuming ${task.resumedFrom}: ${replay?.length ?? 0} recorded call(s) available to replay.\n`
               : params.resumeFromRunId !== undefined
                 ? `Nothing to replay from ${params.resumeFromRunId} — every agent runs live.\n`
                 : "") +
@@ -5030,7 +5030,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
   function savedAgentResult(entry: AgentResumeState) {
     const saved = entry.interruptedResultId === null
       ? sessionFileProblem(entry.sessionFile) ?? { text: "" }
-      : readSavedResult(entry.sessionFile, entry.interruptedResultId ?? entry.sessionLeafId);
+      : readSavedResult(entry.sessionFile, entry.interruptedResultId ?? entry.sessionLeafId, !!entry.model && !!entry.thinking);
     if (typeof saved === "string") {
       return errorResult(`Agent ${entry.shortId ?? entry.id} finished and was released from memory, and its result cannot be read: ${saved}.`);
     }
