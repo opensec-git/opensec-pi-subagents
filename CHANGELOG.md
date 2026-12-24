@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.2] - 2026-12-24
+
+### Changed
+
+- **Give large batches of background answers more room.** Automatic delivery keeps the 20,000-character budget for small batches and grows only as needed, up to 50,000 characters per delivery. Retrieval hints count toward that budget. Explicit reads still return the full answer.
+
 ## [0.23.1] - 2026-12-24
 
 ### Changed

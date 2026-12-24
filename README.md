@@ -96,9 +96,12 @@ When a background agent (or workflow) finishes, the main session is notified, as
 - A failed send stays pending until the next delivery boundary. Pi saves ready results with the turn when supported.
   The saved notification itself confirms delivery. If a queued message disappears before Pi saves it, reopening
   the same session restores the result. Explicit reads still acknowledge the result immediately.
-- Automatic background notifications share 20,000 characters of answer text per delivery, including grouped
-  completions. Small reports stay whole. Longer ones keep the beginning and end, with the exact
-  `get_subagent_result` call for the full answer. The limit applies after XML escaping. IDs, status, usage
+- Automatic background notifications share a budget of 20,000 characters of answer text per delivery,
+  including grouped completions. If previews would fall below 1,000 characters, the budget grows just
+  enough to reach that target, up to 50,000 total. For example, 10 long answers get 2,000 characters each,
+  50 get 1,000 each and 100 get 500 each. Short answers stay whole when they fit. Longer previews keep
+  both ends and include the `get_subagent_result` call. If even the call won't fit, use the ID in the
+  notification header to read the full answer. The limit applies after XML escaping. IDs, status, usage
   and other metadata are separate. `<result_bytes>` counts the original UTF-8 bytes.
   Nested agents use the same budget. Foreground responses, workflow results, stored answers and explicit
   reads have no plugin-imposed length limit. Read any missing details before resuming the same ID.
