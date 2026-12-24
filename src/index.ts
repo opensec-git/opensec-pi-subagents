@@ -487,29 +487,32 @@ export function crashedAgentsFromEntries(
     const e = entry as { type?: unknown; customType?: unknown; data?: Record<string, unknown> } | null;
     if (e?.type !== "custom" || !e.data || typeof e.data.id !== "string") continue;
     if (e.customType === RECORD_ENTRY_TYPE) running.delete(e.data.id);
-    else if (e.customType === RUNNING_ENTRY_TYPE && e.data.owner === owner
-      && (e.data.queued === true || typeof (e.data.resume as { sessionFile?: unknown } | undefined)?.sessionFile === "string")) {
+    else if (e.customType === RUNNING_ENTRY_TYPE && e.data.owner === owner) {
+      const resume = e.data.resume as AgentResumeState | undefined;
+      if (!isTopLevelAgent(e.data) || (resume && (!isTopLevelAgent(resume) || resume.id !== e.data.id || (resume.ownerSession && resume.ownerSession !== owner)))) continue;
+      if (e.data.queued !== true && typeof resume?.sessionFile !== "string") continue;
       if (writerAlive(e.data.writer)) running.delete(e.data.id);
       else running.set(e.data.id, e.data);
     }
   }
   return [...running.values()].map((d) => {
     if (d.queued && !d.resume) {
-      return { id: d.id, shortId: d.shortId, type: d.type, description: d.description, status: "stopped", stopCause: "session-end", noCheckpoint: true };
+      return { id: d.id, shortId: d.shortId, type: d.type, description: d.description, status: "stopped", stopCause: "session-end", noCheckpoint: true, owner };
     }
     const resume = d.resume as AgentResumeState;
     let completedAt = typeof d.startedAt === "number" ? d.startedAt : 0;
+    let result: string | undefined;
     let checkpoints = { sessionLeafId: resume.sessionLeafId, interruptedResultId: null as string | null };
     try {
       completedAt = Math.max(completedAt, statSync(resume.sessionFile).mtimeMs);
       if (!d.queued) {
         const offset = typeof d.sessionOffset === "number" && Number.isSafeInteger(d.sessionOffset) && d.sessionOffset >= 0 ? d.sessionOffset : undefined;
-        checkpoints = interruptedCheckpoints(resume.sessionFile, resume.sessionLeafId, offset);
+        ({ result, ...checkpoints } = interruptedCheckpoints(resume.sessionFile, resume.sessionLeafId, offset));
       }
     } catch { /* Keep the original checkpoint if the file is unavailable. */ }
     return {
       id: d.id, type: d.type, description: d.description, status: "stopped", stopCause: "session-end",
-      startedAt: d.startedAt, completedAt,
+      startedAt: d.startedAt, completedAt, owner, shortId: validShortId(resume.shortId), result,
       resume: { ...resume, ...checkpoints, status: "stopped", stopCause: "session-end", completedAt },
     };
   });
@@ -898,6 +901,12 @@ export default function (pi: ExtensionAPI) {
         display: true,
         details: message.details,
       }, { deliverAs: "steer", triggerTurn: true });
+      // A compatible background runner's own headless wait ends when pi has our result.
+      try {
+        if (currentCtx && holdIsPrint(currentCtx)) {
+          pi.events.emit("subagents:notice-queued", { sessionId: currentCtx.sessionManager.getSessionId() });
+        }
+      } catch { /* best effort */ }
     },
     // While the headless hold waits at the run's last boundary the run is over (no signal), but the hold
     // takes what is pending itself: a timer send would land in a queue it cannot see (headless-hold.ts).
@@ -1012,6 +1021,9 @@ export default function (pi: ExtensionAPI) {
     const usage = toReportedUsage(u);
     return {
       id: record.id,
+      shortId: record.shortId,
+      startedAt: record.startedAt,
+      stopCause: record.stopCause,
       type: record.type,
       description: record.description,
       result: record.result,
@@ -1182,6 +1194,7 @@ export default function (pi: ExtensionAPI) {
     // Emit started event when agent transitions to running (including from queue)
     pi.events.emit("subagents:started", {
       id: record.id,
+      shortId: record.shortId,
       type: record.type,
       description: record.description,
     });
@@ -1464,7 +1477,7 @@ export default function (pi: ExtensionAPI) {
     manager.restoreTombstones(resumeStatesFromEntries(entries));
     // Results of this session's agents that finished while another session
     // was open, recorded here for delivery now.
-    const pendingResults = deliverPendingResults(branch);
+    const pendingResults = deliverPendingResults(entries);
     interruptedWorkflows = [];
     for (const run of pendingWorkflowRuns(branch, ctx.sessionManager.getSessionId())) {
       if (workflowTasks.has(run.id)) continue;
@@ -1522,6 +1535,14 @@ export default function (pi: ExtensionAPI) {
       // Emitting after all factories have run (rather than at factory time)
       // also avoids the race where a consumer loaded after us misses the event.
       pi.events.emit("subagents:ready", {});
+    }
+    for (const data of crashed) {
+      const { id, shortId, type, description, startedAt, completedAt, result } = data;
+      pi.events.emit("subagents:failed", {
+        id, shortId, type, description, startedAt, result,
+        recovered: true, status: "stopped", stopCause: "session-end", toolUses: 0,
+        durationMs: typeof completedAt === "number" && typeof startedAt === "number" ? Math.max(0, completedAt - startedAt) : 0,
+      });
     }
     if (isSchedulingEnabled() && !scheduler.isActive()) startScheduler(ctx);
     // Stack `@handle` suggestions on pi's built-in autocomplete. Registered at
@@ -2070,6 +2091,7 @@ export default function (pi: ExtensionAPI) {
       if (record) {
         pi.events.emit("subagents:created", {
           id,
+          shortId: record.shortId,
           type: record.type,
           description: record.description,
           isBackground: true,
@@ -2431,6 +2453,7 @@ export default function (pi: ExtensionAPI) {
     // the wrong one in cross-extension mirrors keyed by id.
     pi.events.emit("subagents:created", {
       id,
+      shortId: record.shortId,
       type: record.type,
       description: record.description,
       isBackground: true,
@@ -2553,6 +2576,11 @@ export default function (pi: ExtensionAPI) {
   // held review reaches the parent as its own message a little later, so only that needs a grace.
   // pi-second-opinion queues its "held" notice before it emits this event, so a hold woken by it can let pi continue.
   let holdWake = false;
+  pi.events.on("background-run:notice-queued", (data: any) => {
+    if (holdActive && currentCtx && data?.sessionId === currentCtx.sessionManager.getSessionId()) {
+      holdWake = true;
+    }
+  });
   pi.events.on("second-opinion:subagent-held", () => {
     holdLastEnd = Date.now();
     if (holdActive) holdWake = true;
@@ -3668,6 +3696,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
         // Emit created event
         pi.events.emit("subagents:created", {
           id,
+          shortId: record?.shortId,
           type: subagentType,
           description,
           isBackground: true,
@@ -4610,7 +4639,8 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
 
   // The parent persists each top-level answer, including multi-turn reports
   // and agents without a child file. Only look it up on an explicit read.
-  function recordedAnswer(ctx: ExtensionContext, ref: string) {
+  function recordedAnswer(ctx: ExtensionContext, ref: string, interruptedResultId?: string | null) {
+    if (interruptedResultId === null) return;
     const entries = ctx?.sessionManager?.getBranch?.() ?? [];
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
@@ -4619,6 +4649,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
       if (typeof data?.id !== "string" || (data.id !== ref && validShortId(data.shortId) !== ref)) continue;
       // A newer run supersedes this id even when it wrote no answer.
       if (entry.customType === RUNNING_ENTRY_TYPE || typeof data.result !== "string") return;
+      if (interruptedResultId && data.resume?.interruptedResultId !== interruptedResultId) return;
       if ((data.owner && data.owner !== currentSession) || !isTopLevelAgent(data) || (data.resume && !isTopLevelAgent(data.resume))) return;
       const status = data.status ?? "completed";
       const model = data.resume?.model;
@@ -4696,8 +4727,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
       const record = resolveAgentRef(params.agent_id);
       if (!record) {
         const evicted = evictedTopLevelAgent(params.agent_id);
-        if (evicted?.interruptedResultId !== undefined) return savedAgentResult(evicted);
-        const answer = recordedAnswer(_ctx, evicted?.id ?? params.agent_id.trim().replace(/^@/, ""));
+        const answer = recordedAnswer(_ctx, evicted?.id ?? params.agent_id.trim().replace(/^@/, ""), evicted?.interruptedResultId);
         if (answer) return answer;
         if (evicted) return savedAgentResult(evicted);
         if (workflowTasks.has(params.agent_id)) {
