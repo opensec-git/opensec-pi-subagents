@@ -188,6 +188,40 @@ const settleBoundary = (b: BootedPi, parentCtx: any, extra: Record<string, unkno
 const eventHandler = (b: BootedPi, name: string) => b.pi.events.on.mock.calls.find((c: any[]) => c[0] === name)?.[1];
 
 describe("the hold at the run's last boundary", () => {
+  it.each(["before", "poll", "batch"] as const)("delivers the last answer without waiting for a timer (%s)", async phase => {
+    const runs = controllableRuns();
+    const b = await boot("print", { PI_SUBAGENTS_HOLD_POLL_MS: "500" });
+    await spawn(b, b.parentCtx, "alpha");
+    await spawn(b, b.parentCtx, "beta");
+    vi.useFakeTimers();
+    try {
+      if (phase === "before") {
+        runs.settle("alpha");
+        runs.settle("beta");
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      const delivered = vi.fn();
+      void settleBoundary(b, b.parentCtx).then(delivered);
+      if (phase !== "before") {
+        runs.settle("alpha");
+        // A partial batch keeps the normal poll and coalescing window.
+        await vi.advanceTimersByTimeAsync(phase === "poll" ? 400 : 600);
+        expect(delivered).not.toHaveBeenCalled();
+        runs.settle("beta");
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(delivered).toHaveBeenCalledOnce();
+      const { entries } = delivered.mock.calls[0][0];
+      expect(entries).toHaveLength(1);
+      expect(entries[0].content).toContain("alpha done");
+      expect(entries[0].content).toContain("beta done");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(b.pi.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("yields to a queued shell notice for this session while the child keeps running", async () => {
     const runs = controllableRuns();
     const b = await boot();

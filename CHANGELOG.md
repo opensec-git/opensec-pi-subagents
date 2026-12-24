@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Wake the headless parent on the final completion.** Print and JSON runs still batch partial results while other agents or workflows are active.
+
 ## [0.24.1] - 2026-12-24
 
 ### Fixed

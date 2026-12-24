@@ -957,6 +957,7 @@ export default function (pi: ExtensionAPI) {
     () => holdActive || recovering || parentTurnActive(),
     // Release in-memory tracking only. Pi may still clear its steering queue.
     ids => { for (const id of ids) awaitingDelivery.delete(id); },
+    () => { if (wakeHold && !moreCompletionsExpected()) wakeHold(); },
   );
 
   // One restored batch may contain several unsaved runs of the same agent.
@@ -989,6 +990,7 @@ export default function (pi: ExtensionAPI) {
   let recovering = false;
   /** Set while the headless hold waits at `agent_before_settle`. */
   let holdActive = false;
+  let wakeHold: (() => void) | undefined;
 
   /** Whether the parent has a run in flight, so a `turn_end` is coming. A stale ctx has none. */
   function parentTurnActive(): boolean {
@@ -2068,6 +2070,7 @@ export default function (pi: ExtensionAPI) {
     // Spend no tool result carried back yet: record it while the session can.
     flushPendingUsage();
     disposed = true;
+    wakeHold?.();
     interruptedNotice = [];
     openLaunches = new Map();
     recovering = false;
@@ -3017,6 +3020,26 @@ export default function (pi: ExtensionAPI) {
     return { type: "custom_message" as const, customType: "subagent-notification", display: true, ...message };
   }
 
+  // Only the last completion can bypass batching. The manager checks active
+  // runs first, so a burst of notices need not rebuild the list of agent IDs.
+  function moreCompletionsExpected(): boolean {
+    if (manager.hasRunning() || groupJoin.hasHeld()) return true;
+    for (const task of workflowTasks.values()) if (isWorkflowLive(task)) return true;
+    return false;
+  }
+
+  function waitForNotice(ms: number): Promise<void> {
+    return new Promise(resolve => {
+      const timer = setTimeout(done, ms);
+      function done() {
+        clearTimeout(timer);
+        wakeHold = undefined;
+        resolve();
+      }
+      wakeHold = done;
+    });
+  }
+
   async function holdUntilNotice(event: any, ctx: any) {
     const clock = holdRunClock(holdCfg.pollMs, holdCfg.freezeSlackMs);
     const step = Math.min(holdCfg.pollMs, 500);
@@ -3025,7 +3048,8 @@ export default function (pi: ExtensionAPI) {
       if (disposed) return;
       if (outbox.pendingIds().length > 0) {
         // Completions landing together share one turn, as the outbox's own window batches them.
-        await new Promise(resolve => setTimeout(resolve, NOTIFICATION_HOLD_MS));
+        if (moreCompletionsExpected()) await waitForNotice(NOTIFICATION_HOLD_MS);
+        if (disposed) return;
         const message = takeNotice();
         if (message) {
           const running = holdRunning().length;
@@ -3058,7 +3082,7 @@ export default function (pi: ExtensionAPI) {
             `${clock.frozen ? ` (${Math.round(clock.frozen / 1000)} s frozen, not counted)` : ""}: ${running.slice(0, 20).join(", ")}\n`,
         );
       }
-      await new Promise(resolve => setTimeout(resolve, step));
+      await waitForNotice(step);
       clock.tick();
     }
   }

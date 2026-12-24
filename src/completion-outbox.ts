@@ -102,6 +102,7 @@ export class CompletionOutbox {
     /** Whether the parent has a run in flight, so a `turn_end` is coming. */
     private parentRunning: () => boolean,
     private accepted?: (ids: string[]) => void,
+    private onQueued?: () => void,
   ) {}
 
   /** A newer completion of the same agent (a resume) replaces its pending one. */
@@ -112,6 +113,7 @@ export class CompletionOutbox {
     for (let i = 0; i < item.ids.length; i++) {
       this.idToItem.set(item.ids[i], item);
     }
+    this.onQueued?.();
     if (!this.parentRunning()) this.arm();
   }
 

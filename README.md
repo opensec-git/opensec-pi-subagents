@@ -122,7 +122,8 @@ In print and JSON mode pi exits once the main agent ends its turn, which would s
 and lose their results. The extension holds the run's last boundary (`agent_before_settle`) while the session's own
 background agents or workflows run, and hands each completion to the main agent **as it lands**: the notification is
 returned as an entry that continues the run, the main agent reacts in a turn of its own while the other agents keep
-working, and the next settle holds again. Completions that land within the notification window share one turn. A
+working, and the next settle holds again. Completions that land within the notification window share one turn.
+When the last result is ready, Pi wakes immediately without waiting for the next poll or the rest of the batching window. A
 message another extension queued for the main agent also ends the hold when pi exposes it (messages already queued at the boundary, and pi-second-opinion's held-review notice). Subagent sessions, the TUI and RPC mode never hold.
 
 In print and JSON modes the first ready result can wake the parent while other jobs keep running.
