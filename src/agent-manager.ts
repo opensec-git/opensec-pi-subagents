@@ -60,6 +60,8 @@ export interface ManagerObservers {
   onCompact?: OnAgentCompact;
   onUsage?: OnAgentUsage;
   onSteer?: OnAgentSteer;
+  /** Someone stopped a running background agent (not the session's end); `onComplete` follows once it has wound down. */
+  onStopRequest?: OnAgentStart;
 }
 
 /**
@@ -269,6 +271,8 @@ interface SpawnOptions {
    * holds the id.
    */
   reuseId?: string;
+  /** Persist launch details once the ID is allocated, before queueing or starting. */
+  onRegistered?: OnAgentStart;
   /**
    * Lifetime figures to continue from — a loaded agent reopened from its file
    * keeps counting where its record left off. Internal, like `reuseId`.
@@ -783,6 +787,7 @@ export class AgentManager {
   private onStart?: OnAgentStart;
   private onReference?: OnAgentStart;
   private onQueued?: OnAgentStart;
+  private onStopRequest?: OnAgentStart;
   readonly references = new AgentReferences();
   private onSession?: OnAgentStart;
   private onCompact?: OnAgentCompact;
@@ -905,6 +910,7 @@ export class AgentManager {
     this.onCompact = observers.onCompact;
     this.onUsage = observers.onUsage;
     this.onSteer = observers.onSteer;
+    this.onStopRequest = observers.onStopRequest;
   }
 
   /** Run new work with these module functions; see {@link ManagerServices}. */
@@ -1391,6 +1397,7 @@ export class AgentManager {
       // of the call that made it — and both settle paths need it long after
       // `options` has stopped being the interesting object.
       blocking: options.blocking,
+      ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
       invocation: options.invocation,
       modelNote: options.modelNote,
       depth: options.depth ?? 1,
@@ -1420,6 +1427,7 @@ export class AgentManager {
       this.onReference?.(record);
     }
 
+    options.onRegistered?.(record);
     const args: SpawnArgs = { pi, ctx, type, prompt, options };
     this.pendingArgs.set(id, args);
 
@@ -2646,6 +2654,19 @@ export class AgentManager {
         return { kind: "tombstone", entry };
       }
     }
+    // Session names contain the first eight hex digits. A prefix must
+    // identify exactly one visible agent, including evicted conversations.
+    if (/^[0-9a-f]{8}$/.test(wanted)) {
+      let match: string | undefined;
+      for (const item of [this.agents, this.tombstones]) {
+        for (const entry of item.values()) {
+          if (!entry.id.startsWith(wanted) || !isTopLevelAgent(entry) || !this.isVisible(entry)) continue;
+          if (match && match !== entry.id) return undefined;
+          match = entry.id;
+        }
+      }
+      if (match) return this.resolveMention(match);
+    }
     return undefined;
   }
 
@@ -2730,6 +2751,9 @@ export class AgentManager {
     record.status = "stopped";
     record.stopCause = cause;
     record.completedAt = Date.now();
+    if (cause !== "session-end" && record.isBackground !== false) {
+      try { this.onStopRequest?.(record); } catch { /* an observer must not keep a stop from happening */ }
+    }
     // "stopped" is what the user sees at once; the run itself settles when it
     // has wound down — or is abandoned if a tool ignores the abort.
     this.armStopGrace(id);

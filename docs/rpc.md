@@ -124,7 +124,11 @@ The same predicate silently scopes the events. **Every lifecycle event is top-le
 Track agents by `id`. The optional `shortId` is the handle shown to the model. A resume reuses
 the ID, so keep `startedAt` when tracking individual attempts. Register listeners during activation.
 When a session opens, each newly recovered top-level run gets a persisted `subagents:record`
-and a `subagents:failed` event with `recovered: true`, `status: "stopped"` and `stopCause: "session-end"`.
+and a `subagents:failed` event with `recovered: true` and `status: "stopped"`. A session interruption
+has `stopCause: "session-end"`. A recorded parent stop retains `"parent"`. A user stop can omit
+the cause. A stop request takes precedence even if the process died before the final record.
+Automatic recovery is opt-in and limited to background Agent tool launches. RPC clients remain
+responsible for restarting their own work. See [headless recovery](../README.md#headless-restart-recovery).
 The optional `result` is the last saved assistant text from that attempt and may be partial.
 Recovery estimates duration from the child file and reports zero tool uses when counts are unknown.
 Reopening an already recorded run emits no recovery event. A late listener can read the session records.

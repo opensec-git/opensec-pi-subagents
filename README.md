@@ -142,12 +142,35 @@ Foreground commands and explicit waits retain their normal behavior.
   polling for subagents: their sleeps add up, and a loop or `tail -f` on it is refused) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
   refusal). The `VAB_HOLD_*` / `VAB_MAIN_*` names of the OpenSec scan runtime keep working.
 
+A session label may include the first eight hex digits of its internal agent ID. Use that prefix
+only when it identifies one visible agent. Exact IDs and existing handles take precedence.
+
+### Headless restart recovery
+
+By default the parent decides whether to resume interrupted work. Set `PI_SUBAGENTS_AUTO_RESUME=1`
+both when launching and when reopening the same saved session in print or JSON mode to opt in.
+The first prompt after a restart can then start model calls and tools automatically.
+
+- Only background `Agent` calls logged with this option qualify. The parent session stores the
+  prompt and launch settings. Queued work keeps its ID, original instructions and turn limit.
+- A started agent needs its saved conversation. If the file is missing, the parent gets a notice.
+  Review earlier side effects before repeating work. An interruption can leave a tool partly done.
+- A deliberate stop, a live owner or three restart attempts without a new reply prevent automatic
+  restart. Foreground, nested, workflow, scheduled and RPC launches stay under their owner's control.
+- Requires saved child sessions and the headless hold. `PI_SUBAGENTS_HOLD=0` or a nonempty
+  `PI_SUBAGENTS_RESUME_FILTER` leaves recovery to the host. The extension executes no filter command.
+
 ### Failed runs
 
 An agent that ends in an error, is aborted at its turn limit, or is stopped by the user is reported to the main agent
 as an error result (`isError`), not as a completed task: the foreground `Agent` result, a resumed run, and
 `get_subagent_result`, top-level and nested. So are lookups of an unknown agent and refused steers or resumes.
 
+- If a final reply is empty or reaches the output limit, the child can continue in the same session
+  up to twice. An unfinished answer then returns an error with the available text. A valid structured
+  result needs no extra final text.
+- The watchdog discounts long pauses between timer ticks and preserves up to 4,000 characters of
+  streamed output if a stopped tool omitted it. Tools can still enforce their own timeouts.
 - A final answer on the last allowed turn counts as success. If a nested completion prompts another reply,
   the parent receives both answers in order. Pending results at startup accompany the first prompt.
 - The result keeps the run's last assistant text (`Partial output before the failure:` for an error), also when the
@@ -264,7 +287,8 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
 - Where: a subagent's session is saved in a folder named after the session that spawned it, beside that session's file
   (`<sessions dir>/<parent-session-id>/`). pi reads a sessions folder one level deep, so `pi --continue`, `/resume` and
   `pi --session <id>` show only your own conversations; open a subagent's session with `pi --session <path>`. An agent
-  file's `session_dir` saves its sessions in that folder instead, and a spawning session without a file
+  file's `session_dir` overrides `PI_SUBAGENT_SESSION_DIR`, which can put all child sessions in one directory.
+  With neither configured, a spawning session without a file
   (`--no-session`) leaves them in pi's own session folder. When `/fork` or `/clone` copies a session, the first resume
   of one of its agents from the copy forks that agent's session into the copy's folder, so the two parents never write
   into one file. New saved results include a checkpoint, so the copy excludes later turns from the original. Older records without a checkpoint copy the available history on first resume.
@@ -274,7 +298,7 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
   `/resume`). A queued task that never acquired a checkpoint is identified as unavailable for resume.
   The notice also covers crashes. `get_subagent_result` returns the interrupted run's last saved assistant text,
   or `No output.` if it saved none. Resuming keeps later saved context such as steering messages.
-  Recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
+  Only [opted-in headless sessions](#headless-restart-recovery) automatically restart agents. `/new` starts with none. Nested agents and workflow children are
   rebuilt too (their resume state is written to the parent session as `subagents:resume` entries, one small entry per
   settled child). Only the owning agent can continue its nested child, using just `resume` and `prompt`.
 - In workflows, `agent(prompt, { resume: label })` continues a child of the same run the same way, also after its record
@@ -673,7 +697,7 @@ race and the `Symbol.for("pi-subagents:manager")` registry are in [`docs/rpc.md`
 | `src/settings.ts` | `subagents.json` loading, validation and saving. |
 | `src/project-trust.ts` | Pi's project trust decision as this extension applies it. |
 | `src/cross-extension-rpc.ts` | The `subagents:rpc:*` handlers. |
-| `src/completion-outbox.ts`, `src/group-join.ts`, `src/headless-hold.ts` | When completion notifications reach the parent; `group` join mode; holding a `pi -p` run open. |
+| `src/completion-outbox.ts`, `src/group-join.ts`, `src/headless-hold.ts`, `src/session-recovery.ts` | When completion notifications reach the parent; `group` join mode; holding a `pi -p` run open. |
 | `src/session-handoff.ts`, `src/session-file.ts`, `src/process-identity.ts` | Agents that outlive a session switch; reopening saved sessions; detecting a crashed Pi. |
 | `src/list-subagents.ts`, `src/status-note.ts`, `src/structured-output.ts`, `src/xml.ts` | `list_subagents` output; result status notes; the `StructuredOutput` tool; notification escaping. |
 | `src/agent-references.ts`, `src/mention.ts`, `src/mention-clone.ts` | Short IDs, `@handle` parsing and the `model` mention mode. |

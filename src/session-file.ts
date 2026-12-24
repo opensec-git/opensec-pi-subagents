@@ -57,6 +57,8 @@ export function interruptedCheckpoints(path: string, startLeaf?: string, offset?
   // buffered setup entries before the prompt, including that starting leaf.
   let atStart = !startLeaf || !!offset;
   let prompted = false;
+  let replied = false;
+  const pending = new Map<string, string>();
   let continuation = false;
   for (const entry of appendedEntries(path, offset ?? 0)) {
     if (!entry || entry.type === "session" || typeof entry.id !== "string" || !entry.id) continue;
@@ -72,13 +74,24 @@ export function interruptedCheckpoints(path: string, startLeaf?: string, offset?
       continuation = false;
     }
     sessionLeafId = entry.id;
-    if (prompted && entry.type === "message" && entry.message?.role === "assistant"
-      && Array.isArray(entry.message.content) && entry.message.content.some(block => block?.type === "text" && typeof block.text === "string" && block.text.trim())) {
+    if (!prompted || entry.type !== "message") continue;
+    const msg = entry.message;
+    if (msg?.role === "toolResult") pending.delete(msg.toolCallId);
+    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    if (msg.stopReason !== "error" && msg.stopReason !== "aborted") {
+      replied = true;
+      pending.clear();
+      for (const part of msg.content) if (part?.type === "toolCall") pending.set(part.id, part.name);
+    }
+    if (msg.content.some(block => block?.type === "text" && typeof block.text === "string" && block.text.trim())) {
       interruptedResultId = entry.id;
-      answer = entry.message.content;
+      answer = msg.content;
     }
   }
-  return { sessionLeafId, interruptedResultId, result: answer && extractText(answer.filter(Boolean)).trim() };
+  return {
+    sessionLeafId, interruptedResultId, result: answer && extractText(answer.filter(Boolean)).trim(),
+    prompted, replied, pending: [...pending.values()],
+  };
 }
 
 /** Read up to `maxBytes` from the start of a file without reading the whole file. */

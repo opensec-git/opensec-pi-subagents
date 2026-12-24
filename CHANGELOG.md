@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-24
+
+### Added
+
+- **Opt in to headless restart recovery** with `PI_SUBAGENTS_AUTO_RESUME=1`. Background Agent calls preserve queued prompts and turn limits. Started work with a missing checkpoint stays under parent control. Child sessions support `PI_SUBAGENT_SESSION_DIR`, and eight-digit session prefixes resolve only when unique. Adapted from [#32](https://github.com/opensec-git/opensec-pi-subagents/pull/32) with thanks to [@opensec-intelligence](https://github.com/opensec-intelligence).
+
+### Fixed
+
+- **Preserve interrupted results.** Stop events now agree with saved records. Empty and cut-off replies get up to two continuations. The watchdog discounts suspended time and retains recent output from stopped tools.
+
 ## [0.23.2] - 2026-12-24
 
 ### Fixed
