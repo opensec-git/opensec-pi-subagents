@@ -417,3 +417,82 @@ describe("a finished agent's notification", () => {
     expect(sent(second)).toEqual([]);
   });
 });
+
+describe("shutdown and recovery boundaries", () => {
+  it.each(["1", undefined])("respects a stop immediately followed by quit (auto %s)", async auto => {
+    vi.stubEnv("PI_SUBAGENTS_AUTO_RESUME", auto);
+    const first = await boot();
+    const id = await first.spawn("parse");
+    await flush();
+    const [, stop] = first.pi.events.on.mock.calls.find(([channel]: string[]) => channel === "subagents:rpc:stop");
+    const request = stop({ requestId: "stop", agentId: id });
+    const quit = first.lifecycle.get("session_shutdown")({ reason: "quit" });
+    await Promise.all([request, quit]);
+    kill();
+
+    const next = await boot();
+    const notice = await next.begin();
+    await flush();
+    expect(runs).toHaveLength(0);
+    expect(notice?.content ?? "").not.toContain("resume");
+    const record = named("subagents:record").at(-1);
+    expect(record).toMatchObject({ id, status: "stopped", pending: true });
+    expect(record.stopCause).toBeUndefined();
+    next.lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "stop" } });
+    expect(next.pi.sendMessage.mock.calls[0][0].content).toContain("STOPPED BY THE USER");
+  });
+
+  it("marks missing files unavailable in manual recovery", async () => {
+    vi.stubEnv("PI_SUBAGENTS_AUTO_RESUME", undefined);
+    const first = await boot();
+    const id = await first.spawn("read");
+    await flush();
+    unlinkSync(sessionOf(id));
+    kill();
+
+    const next = await boot();
+    const notice = await next.begin();
+    await flush();
+    expect(runs).toHaveLength(0);
+    expect(notice?.content).toContain(`${names.get(id)} (Explore, no checkpoint, cannot resume)`);
+  });
+
+  it("recovers once after a second crash before the first prompt", async () => {
+    const first = await boot();
+    const id = await first.spawn("collect");
+    await flush();
+    turn(id, "read fixtures");
+    kill();
+    await boot();
+    kill();
+
+    const next = await boot();
+    const notice = await next.begin();
+    await flush();
+    expect(runs.map(r => r.id)).toEqual([id]);
+    expect(runs[0].prompt).toContain("Interrupted tools: bash");
+    expect(notice?.content).toContain("ALREADY RESUMED");
+  });
+
+  it("preserves the checkpoint of a queued resume through repeated restarts", async () => {
+    const first = await boot({ maxConcurrent: 1 });
+    const id = await first.spawn("look");
+    await flush();
+    runs[0].finish();
+    await flush();
+    const other = await first.spawn("parse");
+    await flush();
+    await first.spawn("review", { resume: id, prompt: "same" });
+    for (let i = 0; i < 3; i++) {
+      turn(other, "read");
+      kill();
+      const next = await boot();
+      await next.begin();
+      await flush();
+      expect(runs.map(r => r.id)).toEqual([other]);
+    }
+    runs[0].finish();
+    await flush();
+    expect(runs[1]).toMatchObject({ id, prompt: "same", options: { resumeSessionFile: sessionOf(id) } });
+  });
+});

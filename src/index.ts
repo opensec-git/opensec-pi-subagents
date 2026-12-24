@@ -2024,7 +2024,11 @@ export default function (pi: ExtensionAPI) {
     // workflow children aborted above are stopped but still winding down: the
     // session's end interrupted them, not the user.
     const cutShort = manager.listAllAgents().filter(r => r.status === "stopped" && r.stopCause === undefined && manager.isRunActive(r.id));
-    for (const record of cutShort) record.stopCause = "session-end";
+    for (const record of cutShort) {
+      // Shutdown cancels foreground calls and owned children. A top-level
+      // background agent already stopping was stopped independently.
+      if (record.isBackground === false || !isTopLevelAgent(record)) record.stopCause = "session-end";
+    }
 
     const live = manager.listAllAgents().filter(r => r.status === "running" || r.status === "queued");
     // Pi says why (Pi >= 1.0): `new`, `resume`, `fork` and `reload` replace the
@@ -2069,7 +2073,7 @@ export default function (pi: ExtensionAPI) {
     await manager.awaitWorktreeCleanup(15_000, kept.size > 0 ? new Set(interrupted.map(r => r.id)) : undefined);
     // Each recorded as stopped and resumable, in the session it belongs to.
     for (const record of interrupted) {
-      if (isTopLevelAgent(record)) appendRecordEntry(record);
+      if (isTopLevelAgent(record)) appendRecordEntry(record, record.stopCause !== "session-end" && !record.resultConsumed);
       else appendResumeEntry(record);
     }
     if (parking) parkAgents(reason as string, targetSessionFile);
@@ -2740,8 +2744,13 @@ export default function (pi: ExtensionAPI) {
         const known = new Set(agents.map(a => a.id));
         const unstarted = [...launches.values()].map(l => l.launch).filter(l => !known.has(l.id))
           .map(({ id, shortId, type, description }) => ({ id, shortId, type, description, noCheckpoint: true }));
-        settled = named = [...agents, ...unstarted];
-        notices.push(formatInterruptedNotice([...agents, ...unstarted]));
+        const manual = [...agents, ...unstarted];
+        for (const agent of manual) {
+          const file = manager.findTombstone(agent.id)?.sessionFile;
+          if (file && sessionFileProblem(file)) agent.noCheckpoint = true;
+        }
+        settled = named = manual;
+        notices.push(formatInterruptedNotice(manual));
       }
     }
     for (const run of runs) {

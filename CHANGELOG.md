@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Respect deliberate stops on restart.** Stopping a background agent and immediately quitting Pi no longer prompts the parent to resume it. Manual recovery marks missing or unreadable child sessions as unavailable.
 - **Preserve interrupted results.** Stop events now agree with saved records. Empty and cut-off replies get up to two continuations. The watchdog discounts suspended time and retains recent output from stopped tools.
 
 ## [0.23.2] - 2026-12-24
