@@ -2643,6 +2643,7 @@ export default function (pi: ExtensionAPI) {
     // Emit created event
     pi.events.emit("subagents:created", {
       id,
+      shortId: record?.shortId,
       type: launch.type,
       description: launch.description,
       isBackground: true,
