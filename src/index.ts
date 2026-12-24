@@ -13,6 +13,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Model } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, Key, type KeyId, matchesKey, type ScrollViewScrollbar, type SettingItem, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
@@ -48,6 +49,21 @@ import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { interruptedCheckpoints, readSavedResult, sessionFileProblem } from "./session-file.js";
 import { appendEntriesToSessionFile, appendToSessionFile, type EntryWriter, HANDOFF_PROTOCOL, isCompatible, isSessionOnDisk, isSessionSwitch, PACKAGE_VERSION, type ParkedSubagents, parkSubagents, sessionFileOf, takeParkedSubagents } from "./session-handoff.js";
+import {
+  type AgentLaunch,
+  AUTO_RESUME_ENTRY_TYPE,
+  autoResumesFromEntries,
+  cutOffPrompt,
+  formatRecoveryNotice,
+  LAUNCH_ENTRY_TYPE,
+  MAX_AUTO_RESUMES,
+  type NamedAgent,
+  openLaunchesFromEntries,
+  type RecoveryOutcome,
+  readRunTail,
+  runResumeFilter,
+  STOP_REQUEST_ENTRY_TYPE,
+} from "./session-recovery.js";
 import { applyAndEmitLoaded, applySettings, loadSettings, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, resumeHintXml, runModelText, sessionFileLine } from "./status-note.js";
 import { AGENT_ARG_SHAPE, argumentRepair, LIST_ARG_SHAPE, parseJsonText, RESULT_ARG_SHAPE, STEER_ARG_SHAPE, STOP_ARG_SHAPE, WORKFLOW_STOP_ARG_SHAPE } from "./tool-args.js";
@@ -236,6 +252,18 @@ function getStatusLabel(status: string, error?: string): string {
   }
 }
 
+/** Characters of an answer a notification carries before the shared budget, 0 for no limit per answer (the `notificationResultMaxChars` setting). */
+let notificationResultMaxChars = 0;
+
+/** The head of an answer, and how much of it is left out and where that is. */
+export function previewResult(result: string, maxChars: number): string {
+  if (maxChars <= 0 || result.length <= maxChars) return result;
+  const head = result.slice(0, maxChars);
+  const total = Buffer.byteLength(result, "utf8");
+  return `${head}\n...(truncated: ${total - Buffer.byteLength(head, "utf8")} of ${total} bytes not shown; `
+    + "use get_subagent_result for the full output)";
+}
+
 /** Snapshot before a resume can change the record. Only delivery knows the batch size. */
 function formatTaskNotification(record: AgentRecord, showCost = false) {
   const status = getStatusLabel(record.status, record.error);
@@ -275,7 +303,7 @@ function formatTaskNotification(record: AgentRecord, showCost = false) {
     `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}${costXml}<duration_ms>${durationMs}</duration_ms></usage>`,
     `</task-notification>`,
   ].filter(Boolean).join('\n');
-  return { before, after, id: escapeXml(record.shortId ?? record.id), text: escapeXml(record.result || "No output.") };
+  return { before, after, id: escapeXml(record.shortId ?? record.id), text: escapeXml(previewResult(record.result || "No output.", notificationResultMaxChars)) };
 }
 
 /** Build AgentDetails from a base + record-specific fields. */
@@ -475,6 +503,9 @@ export const RUNNING_ENTRY_TYPE = "subagents:running";
  * while the first process runs), and the agent is running, not crashed.
  * Recording it as stopped would have this session's model resume it, and two
  * processes would run one agent on one session file.
+ *
+ * One somebody had stopped when the process died (`subagents:stop-requested`)
+ * is recorded as that, and still owed to the parent: it is not brought back.
  */
 export function crashedAgentsFromEntries(
   entries: readonly unknown[],
@@ -487,37 +518,46 @@ export function crashedAgentsFromEntries(
     const e = entry as { type?: unknown; customType?: unknown; data?: Record<string, unknown> } | null;
     if (e?.type !== "custom" || !e.data || typeof e.data.id !== "string") continue;
     if (e.customType === RECORD_ENTRY_TYPE) running.delete(e.data.id);
-    else if (e.customType === RUNNING_ENTRY_TYPE && e.data.owner === owner
-      && (e.data.queued === true || typeof (e.data.resume as { sessionFile?: unknown } | undefined)?.sessionFile === "string")) {
+    else if (e.customType === STOP_REQUEST_ENTRY_TYPE) {
+      const run = running.get(e.data.id);
+      if (run) running.set(e.data.id, { ...run, stopRequested: true, stopCause: e.data.stopCause });
+    } else if (e.customType === RUNNING_ENTRY_TYPE && e.data.owner === owner) {
+      const resume = e.data.resume as AgentResumeState | undefined;
+      if (!isTopLevelAgent(e.data) || (resume && (!isTopLevelAgent(resume) || resume.id !== e.data.id || (resume.ownerSession && resume.ownerSession !== owner)))) continue;
+      if (e.data.queued !== true && typeof resume?.sessionFile !== "string") continue;
       if (writerAlive(e.data.writer)) running.delete(e.data.id);
       else running.set(e.data.id, e.data);
     }
   }
   return [...running.values()].map((d) => {
     if (d.queued && !d.resume) {
-      return { id: d.id, shortId: d.shortId, type: d.type, description: d.description, status: "stopped", stopCause: "session-end", noCheckpoint: true };
+      return { id: d.id, shortId: d.shortId, type: d.type, description: d.description, status: "stopped", stopCause: "session-end", noCheckpoint: true, owner };
     }
     const resume = d.resume as AgentResumeState;
+    const cause = d.stopRequested ? { stopCause: d.stopCause, pending: true } : { stopCause: "session-end" };
     let completedAt = typeof d.startedAt === "number" ? d.startedAt : 0;
+    let result: string | undefined;
     let checkpoints = { sessionLeafId: resume.sessionLeafId, interruptedResultId: null as string | null };
     try {
       completedAt = Math.max(completedAt, statSync(resume.sessionFile).mtimeMs);
       if (!d.queued) {
         const offset = typeof d.sessionOffset === "number" && Number.isSafeInteger(d.sessionOffset) && d.sessionOffset >= 0 ? d.sessionOffset : undefined;
-        checkpoints = interruptedCheckpoints(resume.sessionFile, resume.sessionLeafId, offset);
+        ({ result, ...checkpoints } = interruptedCheckpoints(resume.sessionFile, resume.sessionLeafId, offset));
       }
     } catch { /* Keep the original checkpoint if the file is unavailable. */ }
     return {
-      id: d.id, type: d.type, description: d.description, status: "stopped", stopCause: "session-end",
-      startedAt: d.startedAt, completedAt,
-      resume: { ...resume, ...checkpoints, status: "stopped", stopCause: "session-end", completedAt },
+      id: d.id, type: d.type, description: d.description, status: "stopped", ...cause,
+      startedAt: d.startedAt, completedAt, owner, shortId: validShortId(d.shortId) ?? validShortId(resume.shortId), result,
+      resume: { ...resume, ...checkpoints, status: "stopped", stopCause: cause.stopCause, completedAt },
     };
   });
 }
 
 /**
- * The notice the first run after a restart gets, ahead of its prompt: which
- * agents the session's end interrupted, and that they are resumed, not replaced.
+ * The notice the first run after a restart gets, ahead of its prompt, where a
+ * person decides what goes on: which agents the session's end interrupted, and
+ * that they are resumed, not replaced. A headless run brings them back itself
+ * (`formatRecoveryNotice`).
  */
 export function formatInterruptedNotice(agents: readonly InterruptedAgent[]): string {
   if (agents.some(a => a.noCheckpoint)) {
@@ -898,10 +938,17 @@ export default function (pi: ExtensionAPI) {
         display: true,
         details: message.details,
       }, { deliverAs: "steer", triggerTurn: true });
+      // A compatible background runner's own headless wait ends when pi has our result.
+      try {
+        if (currentCtx && holdIsPrint(currentCtx)) {
+          pi.events.emit("subagents:notice-queued", { sessionId: currentCtx.sessionManager.getSessionId() });
+        }
+      } catch { /* best effort */ }
     },
     // While the headless hold waits at the run's last boundary the run is over (no signal), but the hold
     // takes what is pending itself: a timer send would land in a queue it cannot see (headless-hold.ts).
-    () => holdActive || parentTurnActive(),
+    // Nor before a restarted headless run's prompt: a send then would start a turn under it, and the prompt fail.
+    () => holdActive || recovering || parentTurnActive(),
     // Release in-memory tracking only. Pi may still clear its steering queue.
     ids => { for (const id of ids) awaitingDelivery.delete(id); },
   );
@@ -920,6 +967,8 @@ export default function (pi: ExtensionAPI) {
     outbox.cancel(id);
     acknowledge([id]);
   }
+  /** Set from a headless restart that has something to bring back until its first run is under way. */
+  let recovering = false;
   /** Set while the headless hold waits at `agent_before_settle`. */
   let holdActive = false;
 
@@ -1012,6 +1061,9 @@ export default function (pi: ExtensionAPI) {
     const usage = toReportedUsage(u);
     return {
       id: record.id,
+      shortId: record.shortId,
+      startedAt: record.startedAt,
+      stopCause: record.stopCause,
       type: record.type,
       description: record.description,
       result: record.result,
@@ -1033,6 +1085,10 @@ export default function (pi: ExtensionAPI) {
   let currentSession: string | undefined;
   /** Agents the last end of the current session interrupted, for the next run's notice (see `before_agent_start`). */
   let interruptedNotice: InterruptedAgent[] = [];
+  /** Background launches the last end of the current session cut off before their run ended, never started ones among them. */
+  let openLaunches = new Map<string, AgentLaunch>();
+  /** The entries those come from, until the first run has dealt with them. */
+  let restoredEntries: readonly unknown[] = [];
   let interruptedWorkflows: WorkflowRunEntry[] = [];
   const ownedHere = (record: Pick<AgentRecord, "ownerSession">): boolean => record.ownerSession === currentSession;
 
@@ -1064,6 +1120,19 @@ export default function (pi: ExtensionAPI) {
    */
   function appendRecordEntry(record: AgentRecord, pending = false): void {
     writeEntry(record.ownerSession, RECORD_ENTRY_TYPE, recordEntryData(record, pending));
+  }
+
+  /**
+   * Write a background launch's `subagents:launch` entry before the run can
+   * end: what a kill leaves to start the agent from when it has no session yet.
+   * Not for a session kept in memory, which no restart comes back to.
+   */
+  function appendLaunchEntry(launch: AgentLaunch): void {
+    if (currentSession) writeEntry(currentSession, LAUNCH_ENTRY_TYPE, { ...launch, owner: currentSession, writer: selfIdentity() });
+  }
+  /** The launch failed and its caller knows: nothing to start again. */
+  function cancelLaunchEntry(id: string): void {
+    if (currentSession) writeEntry(currentSession, LAUNCH_ENTRY_TYPE, { id, cancelled: true });
   }
 
   /**
@@ -1168,7 +1237,16 @@ export default function (pi: ExtensionAPI) {
     if (result === 'held') widget.update();
   }
 
+  /** Agents being brought back after a restart, with the replies they had: see `recoverAgents`. */
+  const recoveredReplies = new Map<string, number>();
+
   function onAgentStart(record: AgentRecord): void {
+    // Counted when it starts, not when it is asked for: one that waits in the queue has not had its try.
+    const replies = recoveredReplies.get(record.id);
+    if (replies !== undefined) {
+      recoveredReplies.delete(record.id);
+      writeEntry(record.ownerSession, AUTO_RESUME_ENTRY_TYPE, { id: record.id, replies });
+    }
     appendRunningEntry(record);
     if (disposed || !isTopLevelAgent(record) || !ownedHere(record)) return;
     // Agent-tool spawns refresh these surfaces in their tool handler, but RPC
@@ -1182,6 +1260,7 @@ export default function (pi: ExtensionAPI) {
     // Emit started event when agent transitions to running (including from queue)
     pi.events.emit("subagents:started", {
       id: record.id,
+      shortId: record.shortId,
       type: record.type,
       description: record.description,
     });
@@ -1235,6 +1314,9 @@ export default function (pi: ExtensionAPI) {
     onCompact: onAgentCompact,
     onUsage: onAgentUsage,
     onSteer: onAgentSteer,
+    onStopRequest: (record) => {
+      if (isTopLevelAgent(record) && record.ownerSession) writeEntry(record.ownerSession, STOP_REQUEST_ENTRY_TYPE, { id: record.id, stopCause: record.stopCause });
+    },
   };
 
   /**
@@ -1464,7 +1546,7 @@ export default function (pi: ExtensionAPI) {
     manager.restoreTombstones(resumeStatesFromEntries(entries));
     // Results of this session's agents that finished while another session
     // was open, recorded here for delivery now.
-    const pendingResults = deliverPendingResults(branch);
+    const pendingResults = deliverPendingResults(entries);
     interruptedWorkflows = [];
     for (const run of pendingWorkflowRuns(branch, ctx.sessionManager.getSessionId())) {
       if (workflowTasks.has(run.id)) continue;
@@ -1486,6 +1568,10 @@ export default function (pi: ExtensionAPI) {
       const live = manager.getRecord(a.id);
       return !(live && (live.status === "running" || live.status === "queued" || manager.isRunActive(a.id)));
     });
+    openLaunches = openLaunchesFromEntries(entries, currentSession);
+    for (const id of openLaunches.keys()) if (manager.getRecord(id)) openLaunches.delete(id);
+    restoredEntries = entries;
+    recovering = holdApplies(ctx) && (interruptedNotice.length > 0 || openLaunches.size > 0);
     // Guard mirrors the `!scheduler.isActive()` pattern below: session_start
     // fires once per activation, but a double-bind must not leak listeners.
     if (!rpcHandle) {
@@ -1522,6 +1608,14 @@ export default function (pi: ExtensionAPI) {
       // Emitting after all factories have run (rather than at factory time)
       // also avoids the race where a consumer loaded after us misses the event.
       pi.events.emit("subagents:ready", {});
+    }
+    for (const data of crashed) {
+      const { id, shortId, type, description, startedAt, completedAt, result } = data;
+      pi.events.emit("subagents:failed", {
+        id, shortId, type, description, startedAt, result,
+        recovered: true, status: "stopped", stopCause: "session-end", toolUses: 0,
+        durationMs: typeof completedAt === "number" && typeof startedAt === "number" ? Math.max(0, completedAt - startedAt) : 0,
+      });
     }
     if (isSchedulingEnabled() && !scheduler.isActive()) startScheduler(ctx);
     // Stack `@handle` suggestions on pi's built-in autocomplete. Registered at
@@ -1921,6 +2015,9 @@ export default function (pi: ExtensionAPI) {
     flushPendingUsage();
     disposed = true;
     interruptedNotice = [];
+    openLaunches = new Map();
+    restoredEntries = [];
+    recovering = false;
     sessionGeneration++;
     for (const stop of mentionClones) stop.abort();
     mentionClones.clear();
@@ -2070,6 +2167,7 @@ export default function (pi: ExtensionAPI) {
       if (record) {
         pi.events.emit("subagents:created", {
           id,
+          shortId: record.shortId,
           type: record.type,
           description: record.description,
           isBackground: true,
@@ -2387,7 +2485,9 @@ export default function (pi: ExtensionAPI) {
     opts: { outputTranscript: boolean; maxTurns?: number; toolCallId?: string; description?: string },
   ): Promise<AgentRecord | undefined> {
     const joinMode = resolveJoinMode(defaultJoinMode, true);
-    const known = manager.getRecord(id) ?? manager.findTombstone(id);
+    const live = manager.getRecord(id);
+    if (live?.status === "running" || live?.status === "queued") return undefined;
+    const known = live ?? manager.findTombstone(id);
     // `opts.maxTurns` is an explicit override; without one the resumed run
     // enforces the limit the agent's first run had.
     const knownMaxTurns = known?.maxTurns === 0 ? undefined : known?.maxTurns;
@@ -2398,18 +2498,25 @@ export default function (pi: ExtensionAPI) {
     // resume must behave the same. Passing it would abort this agent when
     // the parent turn is interrupted (user Esc), while agents started with
     // run_in_background in that same turn keep going.
-    const record = await manager.resume(id, prompt, undefined, {
-      description: opts.description || describeMention(prompt.trim()),
-      isBackground: true,
-      pi,
-      ctx,
-      checkType: reopenTypeProblem,
-      maxTurns: opts.maxTurns,
-      onToolActivity: bgCallbacks.onToolActivity,
-      onAssistantUsage: bgCallbacks.onAssistantUsage,
-      onTurnEnd: bgCallbacks.onTurnEnd,
-      ...wiring,
-    });
+    const description = opts.description || describeMention(prompt.trim());
+    if (known) appendLaunchEntry({ id, shortId: known.shortId, kind: "resume", type: known.type, description, prompt, toolCallId: opts.toolCallId, maxTurns: opts.maxTurns });
+    let record: AgentRecord | undefined;
+    try {
+      record = await manager.resume(id, prompt, undefined, {
+        description,
+        isBackground: true,
+        pi,
+        ctx,
+        checkType: reopenTypeProblem,
+        maxTurns: opts.maxTurns,
+        onToolActivity: bgCallbacks.onToolActivity,
+        onAssistantUsage: bgCallbacks.onAssistantUsage,
+        onTurnEnd: bgCallbacks.onTurnEnd,
+        ...wiring,
+      });
+    } finally {
+      if (!record && known) cancelLaunchEntry(id);
+    }
     if (!record) return undefined;
 
     // Only a resume from an Agent call belongs to that call's turn.
@@ -2431,12 +2538,189 @@ export default function (pi: ExtensionAPI) {
     // the wrong one in cross-extension mirrors keyed by id.
     pi.events.emit("subagents:created", {
       id,
+      shortId: record.shortId,
       type: record.type,
       description: record.description,
       isBackground: true,
     });
 
     return record;
+  }
+
+  /**
+   * Launch a background agent and wire everything it needs: its launch entry,
+   * transcript, activity tracking, join-mode batching, the widget/fleet refresh
+   * and the `subagents:created` event. Shared by the Agent tool and the restart
+   * that starts an agent the last process never got to (`reuseId`, with the
+   * names it had). Throws when the agent cannot start.
+   */
+  async function startBackgroundSpawn(
+    ctx: ExtensionContext,
+    launch: Omit<AgentLaunch, "id" | "kind" | "handle" | "alias" | "shortId" | "model">,
+    opts: {
+      model: Model<any> | undefined;
+      outputTranscript: boolean;
+      name?: string;
+      reuse?: Pick<AgentLaunch, "id" | "handle" | "alias" | "shortId">;
+    },
+  ): Promise<{ id: string; record: AgentRecord | undefined }> {
+    const { state: bgState, callbacks: bgCallbacks } = createActivityTracker(launch.maxTurns);
+
+    // Wrap onSessionCreated to wire output file streaming.
+    // The callback lazily reads record.outputFile (set right after spawn)
+    // rather than closing over a value that doesn't exist yet.
+    let id: string;
+    // Read now: a queued agent may start after a session switch, when this
+    // ctx is stale and every read of it throws.
+    const bgCwd = ctx.cwd;
+    const origBgOnSession = bgCallbacks.onSessionCreated;
+    bgCallbacks.onSessionCreated = (session: any) => {
+      origBgOnSession(session);
+      const rec = manager.getRecord(id);
+      if (rec?.outputFile) {
+        rec.outputCleanup = streamToOutputFile(session, rec.outputFile, id, bgCwd);
+      }
+    };
+
+    // A throw here means the agent never started. Let it out: pi marks a
+    // tool call failed only when execute throws, and a returned message
+    // reads to the model as a subagent that ran and reported this (#179).
+    id = manager.spawn(pi, ctx, launch.type, launch.prompt, {
+      description: launch.description,
+      name: opts.name,
+      reuseId: opts.reuse?.id,
+      reclaim: opts.reuse?.handle !== undefined ? { handle: opts.reuse.handle, alias: opts.reuse.alias, shortId: opts.reuse.shortId } : undefined,
+      model: opts.model,
+      maxTurns: launch.maxTurns,
+      isolated: launch.isolated,
+      inheritContext: launch.inheritContext,
+      thinkingLevel: launch.thinkingLevel,
+      isBackground: true,
+      isolation: launch.isolation,
+      invocation: launch.invocation,
+      modelNote: launch.modelNote,
+      rootSessionId: ctx.sessionManager.getSessionId(),
+      ...bgCallbacks,
+    });
+
+    // Set output file + join mode synchronously after spawn, before the
+    // event loop yields — onSessionCreated is async so this is safe.
+    const joinMode = resolveJoinMode(defaultJoinMode, true);
+    const record = manager.getRecord(id);
+    appendLaunchEntry({
+      ...launch, id, kind: "spawn", handle: record?.handle, alias: record?.alias, shortId: record?.shortId,
+      model: opts.model ? `${opts.model.provider}/${opts.model.id}` : undefined,
+    });
+    if (record && joinMode) {
+      record.joinMode = joinMode;
+      record.toolCallId = launch.toolCallId;
+      if (opts.outputTranscript) {
+        record.outputFile = createOutputFilePath(ctx.cwd, id, ctx.sessionManager.getSessionId());
+        writeInitialEntry(record.outputFile, id, launch.prompt, ctx.cwd);
+      }
+    }
+
+    // With isolation: "worktree" the agent isn't running yet — the repo
+    // copy is an awaited git call. Wait for it here, after the synchronous
+    // wiring above, so a strict-isolation failure still fails the caller
+    // instead of being reported as a subagent that ran (#179).
+    try {
+      await manager.awaitStartup(id);
+    } catch (err) {
+      cancelLaunchEntry(id);
+      throw err;
+    }
+
+    // Only a launch from an Agent call belongs to that call's turn.
+    if (!opts.reuse) joinTurnGroup(id, joinMode);
+
+    agentActivity.set(id, bgState);
+    widget.ensureTimer();
+    widget.update();
+    fleet.ensureTimer();
+    fleet.update();
+
+    // Emit created event
+    pi.events.emit("subagents:created", {
+      id,
+      shortId: record?.shortId,
+      type: launch.type,
+      description: launch.description,
+      isBackground: true,
+    });
+    return { id, record };
+  }
+
+  /**
+   * Bring back what the last end of this headless session cut off: resume every
+   * interrupted agent from its own session, and start every one that never
+   * started. Nobody is there to do it, and a model told to does it for some of
+   * them only. Not brought back: an agent somebody stopped (its record or
+   * stop request says so, so it is in neither list), one the parent was told of
+   * at an earlier restart and left (named by a notice entry), one that belongs
+   * to another session (a fork), one the resume filter calls closed, and one
+   * brought back `MAX_AUTO_RESUMES` times without a single new reply.
+   */
+  async function recoverAgents(ctx: ExtensionContext, agents: readonly InterruptedAgent[], launches: ReadonlyMap<string, AgentLaunch>): Promise<RecoveryOutcome> {
+    const outcome: RecoveryOutcome = { resumed: [], launched: [], closed: [], left: [] };
+    const all = new Map<string, NamedAgent>(agents.map((a) => [a.id, a]));
+    for (const { id, shortId, type, description } of launches.values()) if (!all.has(id)) all.set(id, { id, shortId, type, description });
+    const entries = restoredEntries;
+    const ownRuns = new Set(entries.flatMap((entry) => {
+      const e = entry as { customType?: unknown; data?: { id?: unknown; owner?: unknown } } | null;
+      return e?.customType === RUNNING_ENTRY_TYPE && e.data?.owner === currentSession ? [e.data?.id] : [];
+    }));
+    const sessionFile = (id: string) => manager.findTombstone(id)?.sessionFile;
+    const closed = await runResumeFilter(
+      process.env.PI_SUBAGENTS_RESUME_FILTER,
+      [...all.values()].map(({ id, shortId, type, description }) => ({ id, shortId, type, description, sessionFile: sessionFile(id) })),
+      ctx.cwd,
+    );
+    // Those with work to go on with before those that never started, should slots be short.
+    const inOrder = [...all.values()].sort((a, b) => Number(!sessionFile(a.id)) - Number(!sessionFile(b.id)));
+    for (const agent of inOrder) {
+      if (disposed) break;
+      const closedAs = closed.get(agent.id);
+      if (closedAs !== undefined) {
+        outcome.closed.push({ ...agent, reason: closedAs });
+        continue;
+      }
+      const launch = launches.get(agent.id);
+      try {
+        if (!launch && !ownRuns.has(agent.id)) throw new Error("it belongs to the session this one was forked from");
+        const tail = readRunTail(sessionFile(agent.id));
+        const replies = tail?.replies ?? 0;
+        const tries = autoResumesFromEntries(entries, agent.id, replies);
+        if (tries >= MAX_AUTO_RESUMES) throw new Error(`it was brought back ${tries} times without a single new reply`);
+        recoveredReplies.set(agent.id, replies);
+        if (tail) {
+          // Asked to go on with a prompt it never got: that is what it continues with.
+          const undelivered = launch?.kind === "resume" && !tail.prompts.some((p) => p.includes(launch.prompt));
+          const record = await startBackgroundResume(ctx, agent.id, undelivered ? launch.prompt : cutOffPrompt(tail), {
+            outputTranscript: resumeWritesTranscript(agent.type),
+            maxTurns: launch?.kind === "resume" ? launch.maxTurns : undefined,
+            description: agent.description,
+          });
+          if (!record) throw new Error("it could not be resumed");
+          outcome.resumed.push(agent);
+        } else if (launch?.kind === "spawn") {
+          const problem = reopenTypeProblem(launch.type);
+          if (problem) throw new Error(problem);
+          const slash = launch.model?.indexOf("/") ?? -1;
+          await startBackgroundSpawn(ctx, launch, {
+            model: launch.model && slash > 0 ? ctx.modelRegistry.find(launch.model.slice(0, slash), launch.model.slice(slash + 1)) : undefined,
+            outputTranscript: resumeWritesTranscript(launch.type),
+            reuse: launch,
+          });
+          outcome.launched.push(agent);
+        } else throw new Error("it has no saved session to continue");
+      } catch (err) {
+        recoveredReplies.delete(agent.id);
+        outcome.left.push({ ...agent, reason: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    process.stderr.write(`[pi-subagents] restart: ${outcome.resumed.length} interrupted agent(s) resumed, ${outcome.launched.length} never started one(s) launched, ${outcome.closed.length} closed, ${outcome.left.length} left\n`);
+    return outcome;
   }
 
   // The main agent's `bash` calls get the tool timeout too, but only when they
@@ -2465,13 +2749,43 @@ export default function (pi: ExtensionAPI) {
   });
 
   // The first run after a restart learns, once, which agents the session's end
-  // interrupted, so it resumes them instead of launching fresh ones.
-  pi.on("before_agent_start", () => {
+  // interrupted. Headless, they are going again by then (`recoverAgents`);
+  // otherwise it resumes them instead of launching fresh ones. Here and not at
+  // `session_start`: only a run that follows keeps a headless process open.
+  pi.on("before_agent_start", async (_event, ctx) => {
     if (!disposed) reloadCustomAgents(false, true);
     const agents = interruptedNotice;
     const runs = interruptedWorkflows;
-    if (disposed || (!agents.length && !runs.length)) return;
-    const notices = agents.length ? [formatInterruptedNotice(agents)] : [];
+    const launches = openLaunches;
+    interruptedNotice = [];
+    interruptedWorkflows = [];
+    openLaunches = new Map();
+    if (disposed || (!agents.length && !runs.length && !launches.size)) return;
+    const notices: string[] = [];
+    let named: readonly NamedAgent[] = [];
+    // Brought back agents are not named in the entry: their new run speaks for them, also if this start is cut too.
+    let settled: readonly NamedAgent[] = [];
+    if (agents.length || launches.size) {
+      if (holdApplies(ctx)) {
+        try {
+          const outcome = await recoverAgents(ctx, agents, launches);
+          notices.push(formatRecoveryNotice(outcome));
+          settled = [...outcome.closed, ...outcome.left];
+          named = [...outcome.resumed, ...outcome.launched, ...settled];
+        } catch {
+          return; // the session was replaced meanwhile
+        } finally {
+          recovering = false;
+          restoredEntries = [];
+        }
+        if (disposed) return;
+      } else {
+        const unstarted = [...launches.values()].filter((l) => !agents.some((a) => a.id === l.id))
+          .map(({ id, shortId, type, description }) => ({ id, shortId, type, description, noCheckpoint: true }));
+        settled = named = [...agents, ...unstarted];
+        notices.push(formatInterruptedNotice([...agents, ...unstarted]));
+      }
+    }
     for (const run of runs) {
       const files = currentCtx && savedWorkflow(currentCtx, run.id);
       let canResume = false;
@@ -2484,16 +2798,14 @@ export default function (pi: ExtensionAPI) {
         : "No complete replay checkpoint. Check prior work before starting again.";
       notices.push(`Workflow ${run.id} (${run.name}) interrupted. ${action}`);
     }
-    interruptedNotice = [];
-    interruptedWorkflows = [];
-    if (agents.length) writeEntry(currentSession, INTERRUPTED_NOTICE_ENTRY_TYPE, { ids: agents.map(a => a.id) });
+    if (settled.length) writeEntry(currentSession, INTERRUPTED_NOTICE_ENTRY_TYPE, { ids: settled.map(a => a.id) });
     acknowledge(runs.map(run => run.id));
     return {
       message: {
         customType: "subagents-interrupted",
         content: notices.join("\n"),
         display: true,
-        details: { ids: [...agents, ...runs].map(a => a.id) },
+        details: { ids: [...named, ...runs].map(a => a.id) },
       },
     };
   });
@@ -2553,6 +2865,11 @@ export default function (pi: ExtensionAPI) {
   // held review reaches the parent as its own message a little later, so only that needs a grace.
   // pi-second-opinion queues its "held" notice before it emits this event, so a hold woken by it can let pi continue.
   let holdWake = false;
+  pi.events.on("background-run:notice-queued", (data: any) => {
+    if (holdActive && currentCtx && data?.sessionId === currentCtx.sessionManager.getSessionId()) {
+      holdWake = true;
+    }
+  });
   pi.events.on("second-opinion:subagent-held", () => {
     holdLastEnd = Date.now();
     if (holdActive) holdWake = true;
@@ -2793,6 +3110,7 @@ export default function (pi: ExtensionAPI) {
   // Apply persisted settings on startup and emit `subagents:settings_loaded`.
   // Global + project merged; missing → defaults; corrupt file emits a warning
   // to stderr and falls back to defaults.
+  notificationResultMaxChars = 0;
   const settingsAppliers: SettingsAppliers = {
     setMaxConcurrent: (n) => manager.setMaxConcurrent(n),
     setMaxConcurrentForeground: (n) => manager.setMaxConcurrentForeground(n),
@@ -2800,6 +3118,7 @@ export default function (pi: ExtensionAPI) {
     setGraceTurns,
     setToolTimeoutSeconds,
     setCodemodeTimeoutSeconds,
+    setNotificationResultMaxChars: (n) => { notificationResultMaxChars = n; },
     setDefaultJoinMode,
     setBackgroundByDefault,
     setSchedulingEnabled,
@@ -3604,75 +3923,19 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
 
       // Background execution
       if (runInBackground) {
-        const { state: bgState, callbacks: bgCallbacks } = createActivityTracker(effectiveMaxTurns);
-
-        // Wrap onSessionCreated to wire output file streaming.
-        // The callback lazily reads record.outputFile (set right after spawn)
-        // rather than closing over a value that doesn't exist yet.
-        let id: string;
-        // Read now: a queued agent may start after a session switch, when this
-        // ctx is stale and every read of it throws.
-        const bgCwd = ctx.cwd;
-        const origBgOnSession = bgCallbacks.onSessionCreated;
-        bgCallbacks.onSessionCreated = (session: any) => {
-          origBgOnSession(session);
-          const rec = manager.getRecord(id);
-          if (rec?.outputFile) {
-            rec.outputCleanup = streamToOutputFile(session, rec.outputFile, id, bgCwd);
-          }
-        };
-
-        // A throw here means the agent never started. Let it out: pi marks a
-        // tool call failed only when execute throws, and a returned message
-        // reads to the model as a subagent that ran and reported this (#179).
-        id = manager.spawn(pi, ctx, subagentType, params.prompt, {
+        const { id, record } = await startBackgroundSpawn(ctx, {
+          type: subagentType,
           description,
-          name: params.name as string | undefined,
-          model,
+          prompt: params.prompt,
+          toolCallId,
           maxTurns: effectiveMaxTurns,
           isolated,
           inheritContext,
           thinkingLevel: thinking,
-          isBackground: true,
           isolation,
           invocation: agentInvocation,
           modelNote,
-          rootSessionId: ctx.sessionManager.getSessionId(),
-          ...bgCallbacks,
-        });
-
-        // Set output file + join mode synchronously after spawn, before the
-        // event loop yields — onSessionCreated is async so this is safe.
-        const joinMode = resolveJoinMode(defaultJoinMode, true);
-        const record = manager.getRecord(id);
-        if (record && joinMode) {
-          record.joinMode = joinMode;
-          record.toolCallId = toolCallId;
-          attachTranscript(record, id);
-        }
-
-        // With isolation: "worktree" the agent isn't running yet — the repo
-        // copy is an awaited git call. Wait for it here, after the synchronous
-        // wiring above, so a strict-isolation failure still fails THIS tool
-        // call instead of being reported as a subagent that ran (#179).
-        await manager.awaitStartup(id);
-
-        joinTurnGroup(id, joinMode);
-
-        agentActivity.set(id, bgState);
-        widget.ensureTimer();
-        widget.update();
-        fleet.ensureTimer();
-        fleet.update();
-
-        // Emit created event
-        pi.events.emit("subagents:created", {
-          id,
-          type: subagentType,
-          description,
-          isBackground: true,
-        });
-
+        }, { model, outputTranscript, name: params.name as string | undefined });
         return backgroundResult(id, record);
       }
 
@@ -4610,7 +4873,8 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
 
   // The parent persists each top-level answer, including multi-turn reports
   // and agents without a child file. Only look it up on an explicit read.
-  function recordedAnswer(ctx: ExtensionContext, ref: string) {
+  function recordedAnswer(ctx: ExtensionContext, ref: string, interruptedResultId?: string | null) {
+    if (interruptedResultId === null) return;
     const entries = ctx?.sessionManager?.getBranch?.() ?? [];
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
@@ -4619,6 +4883,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
       if (typeof data?.id !== "string" || (data.id !== ref && validShortId(data.shortId) !== ref)) continue;
       // A newer run supersedes this id even when it wrote no answer.
       if (entry.customType === RUNNING_ENTRY_TYPE || typeof data.result !== "string") return;
+      if (interruptedResultId && data.resume?.interruptedResultId !== interruptedResultId) return;
       if ((data.owner && data.owner !== currentSession) || !isTopLevelAgent(data) || (data.resume && !isTopLevelAgent(data.resume))) return;
       const status = data.status ?? "completed";
       const model = data.resume?.model;
@@ -4696,8 +4961,7 @@ Give a new agent a self-contained goal, relevant context and constraints. For a 
       const record = resolveAgentRef(params.agent_id);
       if (!record) {
         const evicted = evictedTopLevelAgent(params.agent_id);
-        if (evicted?.interruptedResultId !== undefined) return savedAgentResult(evicted);
-        const answer = recordedAnswer(_ctx, evicted?.id ?? params.agent_id.trim().replace(/^@/, ""));
+        const answer = recordedAnswer(_ctx, evicted?.id ?? params.agent_id.trim().replace(/^@/, ""), evicted?.interruptedResultId);
         if (answer) return answer;
         if (evicted) return savedAgentResult(evicted);
         if (workflowTasks.has(params.agent_id)) {
@@ -5661,6 +5925,7 @@ Write the file using the write tool. Only write the file, nothing else.`;
       graceTurns: getGraceTurns(),
       toolTimeoutSeconds: getToolTimeoutSeconds(),
       codemodeTimeoutSeconds: getCodemodeTimeoutSeconds(),
+      notificationResultMaxChars: notificationResultMaxChars || undefined,
       defaultJoinMode: getDefaultJoinMode(),
       backgroundByDefault: getBackgroundByDefault(),
       schedulingEnabled: isSchedulingEnabled(),

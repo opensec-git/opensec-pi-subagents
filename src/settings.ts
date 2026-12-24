@@ -344,6 +344,13 @@ export interface SubagentsSettings {
    * list here replaces the default.
    */
   watchdogExemptTools?: string[];
+  /**
+   * Characters of an agent's answer its completion notification carries; a
+   * longer one is cut, with a note naming get_subagent_result for the rest. 0
+   * (the default) sends every answer whole. For an orchestrator with hundreds
+   * of agents that write their results to files.
+   */
+  notificationResultMaxChars?: number;
 }
 
 export type ToolDescriptionMode = "full" | "compact" | "custom";
@@ -356,6 +363,7 @@ export interface SettingsAppliers {
   setGraceTurns: (n: number) => void;
   setToolTimeoutSeconds: (n: number) => void;
   setCodemodeTimeoutSeconds: (n: number) => void;
+  setNotificationResultMaxChars?: (n: number) => void;
   setDefaultJoinMode: (mode: JoinMode) => void;
   setBackgroundByDefault: (b: boolean) => void;
   setSchedulingEnabled: (b: boolean) => void;
@@ -522,6 +530,9 @@ function sanitize(raw: unknown): SubagentsSettings {
   if (Array.isArray(r.watchdogExemptTools)) {
     out.watchdogExemptTools = (r.watchdogExemptTools as unknown[]).filter((x): x is string => typeof x === "string" && !!x.trim());
   }
+  if (Number.isInteger(r.notificationResultMaxChars) && (r.notificationResultMaxChars as number) >= 0) {
+    out.notificationResultMaxChars = r.notificationResultMaxChars as number;
+  }
   if (r.fallbackSubagent === false) {
     // The only non-string spelling worth accepting: a boolean would otherwise be
     // dropped, silently leaving the PERMISSIVE default in place. Every string is
@@ -628,6 +639,7 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (s.backgroundKey) appliers.setBackgroundKey(s.backgroundKey);
   if (typeof s.workflowsEnabled === "boolean") appliers.setWorkflowsEnabled(s.workflowsEnabled);
   if (s.watchdogExemptTools) appliers.setWatchdogExemptTools?.(s.watchdogExemptTools);
+  if (typeof s.notificationResultMaxChars === "number") appliers.setNotificationResultMaxChars?.(s.notificationResultMaxChars);
 }
 
 /**

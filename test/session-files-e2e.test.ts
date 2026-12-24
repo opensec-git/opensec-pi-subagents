@@ -100,7 +100,8 @@ async function turn(
     maxModelCalls: 16,
     sessionManager,
     respond: (ctx): FauxReply => {
-      if (lastUser(ctx) === childPrompt) return answer;
+      // A headless restart resumes an interrupted helper itself, before the parent's first turn.
+      if (lastUser(ctx) === childPrompt || lastUser(ctx).includes("has been started again")) return answer;
       const results = agentResultsSince(ctx, root);
       if (results.length === 0) {
         return agentCall({ subagent_type: "helper", description: "help", prompt: childPrompt, run_in_background: false, ...(resume ? { resume } : {}) });
@@ -165,7 +166,8 @@ describe("subagent session files (real sessions)", () => {
     expect(restored).toContain("HELPER-FIRST");
     expect(restored).toContain("SAVED-STEER");
     expect(restored).not.toContain("UNRELATED");
-    expect(restored).toContain("helper-again");
+    // Asked to go on once, by the restart: the parent's own resume does not run it a second time at once.
+    expect(restored.filter(text => text.includes("has been started again"))).toHaveLength(1);
     expect(restored).toContain("HELPER-SECOND");
   });
 

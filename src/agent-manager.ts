@@ -60,6 +60,8 @@ export interface ManagerObservers {
   onCompact?: OnAgentCompact;
   onUsage?: OnAgentUsage;
   onSteer?: OnAgentSteer;
+  /** Someone stopped a running background agent (not the session's end); `onComplete` follows once it has wound down. */
+  onStopRequest?: OnAgentStart;
 }
 
 /**
@@ -783,6 +785,7 @@ export class AgentManager {
   private onStart?: OnAgentStart;
   private onReference?: OnAgentStart;
   private onQueued?: OnAgentStart;
+  private onStopRequest?: OnAgentStart;
   readonly references = new AgentReferences();
   private onSession?: OnAgentStart;
   private onCompact?: OnAgentCompact;
@@ -905,6 +908,7 @@ export class AgentManager {
     this.onCompact = observers.onCompact;
     this.onUsage = observers.onUsage;
     this.onSteer = observers.onSteer;
+    this.onStopRequest = observers.onStopRequest;
   }
 
   /** Run new work with these module functions; see {@link ManagerServices}. */
@@ -2646,6 +2650,15 @@ export class AgentManager {
         return { kind: "tombstone", entry };
       }
     }
+    // The start of an id, as an agent's session is named (`type#1a2b3c4d`): other extensions know it by that only.
+    if (/^[0-9a-f]{8}$/.test(wanted)) {
+      for (const record of this.agents.values()) {
+        if (record.id.startsWith(wanted) && isTopLevelAgent(record) && this.isVisible(record)) return { kind: "live", record };
+      }
+      for (const entry of this.tombstones.values()) {
+        if (entry.id.startsWith(wanted) && isTopLevelTombstone(entry) && this.isVisible(entry)) return { kind: "tombstone", entry };
+      }
+    }
     return undefined;
   }
 
@@ -2730,6 +2743,9 @@ export class AgentManager {
     record.status = "stopped";
     record.stopCause = cause;
     record.completedAt = Date.now();
+    if (cause !== "session-end" && record.isBackground !== false) {
+      try { this.onStopRequest?.(record); } catch { /* an observer must not keep a stop from happening */ }
+    }
     // "stopped" is what the user sees at once; the run itself settles when it
     // has wound down — or is abandoned if a tool ignores the abort.
     this.armStopGrace(id);

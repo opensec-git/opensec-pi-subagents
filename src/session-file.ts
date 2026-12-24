@@ -52,6 +52,7 @@ function* appendedEntries(path: string, offset: number) {
 export function interruptedCheckpoints(path: string, startLeaf?: string, offset?: number) {
   let sessionLeafId = startLeaf;
   let interruptedResultId: string | null = null;
+  let answer: unknown[] | undefined;
   // Older running records have only a leaf. A fresh file can also flush
   // buffered setup entries before the prompt, including that starting leaf.
   let atStart = !startLeaf || !!offset;
@@ -72,11 +73,12 @@ export function interruptedCheckpoints(path: string, startLeaf?: string, offset?
     }
     sessionLeafId = entry.id;
     if (prompted && entry.type === "message" && entry.message?.role === "assistant"
-      && Array.isArray(entry.message.content) && entry.message.content.some(block => block?.type === "text" && block.text?.trim())) {
+      && Array.isArray(entry.message.content) && entry.message.content.some(block => block?.type === "text" && typeof block.text === "string" && block.text.trim())) {
       interruptedResultId = entry.id;
+      answer = entry.message.content;
     }
   }
-  return { sessionLeafId, interruptedResultId };
+  return { sessionLeafId, interruptedResultId, result: answer && extractText(answer.filter(Boolean)).trim() };
 }
 
 /** Read up to `maxBytes` from the start of a file without reading the whole file. */

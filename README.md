@@ -96,9 +96,12 @@ When a background agent (or workflow) finishes, the main session is notified, as
 - A failed send stays pending until the next delivery boundary. Pi saves ready results with the turn when supported.
   The saved notification itself confirms delivery. If a queued message disappears before Pi saves it, reopening
   the same session restores the result. Explicit reads still acknowledge the result immediately.
-- Automatic background notifications share 20,000 characters of answer text per delivery, including grouped
-  completions. Small reports stay whole. Longer ones keep the beginning and end, with the exact
-  `get_subagent_result` call for the full answer. The limit applies after XML escaping. IDs, status, usage
+- Automatic background notifications share a budget of 20,000 characters of answer text per delivery,
+  including grouped completions. If previews would fall below 1,000 characters, the budget grows just
+  enough to reach that target, up to 50,000 total. For example, 10 long answers get 2,000 characters each,
+  50 get 1,000 each and 100 get 500 each. Short answers stay whole when they fit. Longer previews keep
+  both ends and include the `get_subagent_result` call. If even the call won't fit, use the ID in the
+  notification header to read the full answer. The limit applies after XML escaping. IDs, status, usage
   and other metadata are separate. `<result_bytes>` counts the original UTF-8 bytes.
   Nested agents use the same budget. Foreground responses, workflow results, stored answers and explicit
   reads have no plugin-imposed length limit. Read any missing details before resuming the same ID.
@@ -122,7 +125,10 @@ returned as an entry that continues the run, the main agent reacts in a turn of 
 working, and the next settle holds again. Completions that land within the notification window share one turn. A
 message another extension queued for the main agent also ends the hold when pi exposes it (messages already queued at the boundary, and pi-second-opinion's held-review notice). Subagent sessions, the TUI and RPC mode never hold.
 
-Known limit: a message another extension steers into the main agent *during* the hold (pi-second-opinion's review advice) sits in pi's own queue, which extensions cannot see; it is delivered with the next completion.
+In print and JSON modes the first ready result can wake the parent while other jobs keep running.
+This requires a background runner that honors Pi's pending continuation and exchanges queued-notice
+events with this extension. An older runner can still delay a turn until its shell job ends.
+Foreground commands and explicit waits retain their normal behavior.
 
 - While agents run, a main-session `bash` call that only sleeps for 60 s or more is refused with a reason saying the
   run is held, not ended; the main agent ends its turn and the next notification starts the next one. Commands that
@@ -135,6 +141,25 @@ Known limit: a message another extension steers into the main agent *during* the
   `PI_SUBAGENTS_MAIN_TURN_WAIT_LIMIT_SECONDS`; `PI_SUBAGENTS_HOLD_WAITFOR_PATTERN` (a regex: a `wait-for.cjs` call matching it is refused; defaults to the poll pattern); `PI_SUBAGENTS_HOLD_POLL_PATTERN` (a regex: commands matching it count as
   polling for subagents: their sleeps add up, and a loop or `tail -f` on it is refused) and `PI_SUBAGENTS_HOLD_REFUSAL_HINT` (text appended to the
   refusal). The `VAB_HOLD_*` / `VAB_MAIN_*` names of the OpenSec scan runtime keep working.
+
+### After a headless run was cut off
+
+When a print or JSON run that was cut off (killed, crashed, out of memory, ended by a provider error) is started again
+on the same session, the extension brings its work back before the main agent's first turn:
+
+- Every interrupted background agent is resumed with its whole context. Its prompt names the tool calls that were cut
+  and asks it first to write down what it had established and not saved. Agents that were asked for but still waiting
+  for a slot are started with their original prompt and options, under the same id, handle and name.
+- One notice tells the main agent what was done, listing each agent by id: already resumed, already started, closed, or
+  not running (with the reason, and how to resume it by hand).
+- Not resumed: an agent someone stopped, one already named by an earlier notice and left, one of the session this one was
+  forked from, and one brought back three times without completing a single new reply.
+- `PI_SUBAGENTS_RESUME_FILTER` names a shell command that can leave out agents whose work is already closed elsewhere (an
+  audit that has merged their result). It gets a JSON array of `{ id, type, description, sessionFile }` on stdin and
+  prints one line per agent to leave out: `<id> <reason>`. It has 30 s; if it fails, every agent is resumed.
+- Only background agents started or resumed with the `Agent` tool. Foreground agents, workflows, nested, scheduled and
+  RPC-started agents are not brought back by themselves. With `PI_SUBAGENTS_HOLD=0`, and in the TUI and RPC mode, the agents are
+  only named (see [Resuming agents](#resuming-agents)).
 
 ### Failed runs
 
@@ -156,6 +181,12 @@ as an error result (`isError`), not as a completed task: the foreground `Agent` 
   string or stuffed into one field, arrays for strings, `null` optional fields, `"true"` or `"5"` for booleans and
   numbers, and a missing `subagent_type` (the default type, under the `fallbackSubagent` policy). A missing prompt is
   never invented.
+- A final reply that arrives empty, or cut at the output token limit, does not end the run: the agent is asked to go on
+  in the same session, at most twice, and a report cut in the middle is returned whole. If the reply is still not there
+  the run is an error. A short reply, a report given before the empty reply, a run that ends on a tool call and an
+  answer given through `StructuredOutput` are finished as they are.
+- A tool call the watchdog stops costs neither the agent's conversation nor what the call had printed. Only time the
+  process runs counts against a call: a paused container does not.
 
 ### Sending a foreground agent to the background
 
@@ -258,7 +289,8 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
 - Where: a subagent's session is saved in a folder named after the session that spawned it, beside that session's file
   (`<sessions dir>/<parent-session-id>/`). pi reads a sessions folder one level deep, so `pi --continue`, `/resume` and
   `pi --session <id>` show only your own conversations; open a subagent's session with `pi --session <path>`. An agent
-  file's `session_dir` saves its sessions in that folder instead, and a spawning session without a file
+  file's `session_dir` saves its sessions in that folder instead, `PI_SUBAGENT_SESSION_DIR` does so for every subagent
+  (for a host whose tools read all sessions of a run from one folder), and a spawning session without a file
   (`--no-session`) leaves them in pi's own session folder. When `/fork` or `/clone` copies a session, the first resume
   of one of its agents from the copy forks that agent's session into the copy's folder, so the two parents never write
   into one file. New saved results include a checkpoint, so the copy excludes later turns from the original. Older records without a checkpoint copy the available history on first resume.
@@ -268,7 +300,7 @@ Nested agents and workflow children keep their existing owner-scoped identifiers
   `/resume`). A queued task that never acquired a checkpoint is identified as unavailable for resume.
   The notice also covers crashes. `get_subagent_result` returns the interrupted run's last saved assistant text,
   or `No output.` if it saved none. Resuming keeps later saved context such as steering messages.
-  Recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
+  Outside a headless run ([After a headless run was cut off](#after-a-headless-run-was-cut-off)) recovery never starts another run automatically. `/new` starts with none. Nested agents and workflow children are
   rebuilt too (their resume state is written to the parent session as `subagents:resume` entries, one small entry per
   settled child). Only the owning agent can continue its nested child, using just `resume` and `prompt`.
 - In workflows, `agent(prompt, { resume: label })` continues a child of the same run the same way, also after its record
@@ -558,6 +590,7 @@ current session only. The menu shows the destination before editing. Global defa
 | `projectTrust` (global `subagents.json` only) | `pi` | See [Project trust](#project-trust). |
 | `backgroundKey` (`subagents.json`) | `ctrl+b` | Key that sends running foreground `Agent` calls to the background (see [Sending a foreground agent to the background](#sending-a-foreground-agent-to-the-background)); `"off"` disables it. |
 | `watchdogExemptTools` (`subagents.json`) | `["second_opinion_agent"]` | Tools the subagent tool watchdog never stops, because they keep their own deadline. A list here replaces the default. |
+| `notificationResultMaxChars` (`subagents.json`) | `0` | Characters of an agent's answer its completion notification carries; a longer one is cut, with a note naming `get_subagent_result` for the rest. `0` sets no limit per answer; the shared budget per delivery still applies. For an orchestrator with hundreds of agents that write their results to files. |
 | `codemodeTimeoutSeconds` (`subagents.json`) | `1800` | Deadline in seconds for a Pi `codemode` script whose first line sets no `timeout_ms` (`0` = none), in the main agent and in subagents; a deadline the script sets is kept. Every call a script makes is logged raw to `$PI_CODEMODE_AUDIT_DIR/<session>/<call id>.log` (default `<agent dir>/opensec/codemode/`, capped at `PI_CODEMODE_AUDIT_MAX_BYTES`, default 16 MiB), and the script's result names the file. |
 
 ### Model scope
@@ -618,10 +651,11 @@ children emit none, and neither do agents of another session (see [Switching ses
 | Event | When | Payload |
 |---|---|---|
 | `subagents:ready` | The RPC handlers are registered, at the first `session_start` of an activation. | `{}` |
-| `subagents:created` | A background `Agent` spawn, a detached resume, or a foreground call sent to the background. Not for spawns that bypass the `Agent` tool: RPC, the manager registry, scheduled jobs and `direct` mentions. | `{ id, type, description, isBackground: true }` |
-| `subagents:started` | An agent starts running, also after waiting in the queue. | `{ id, type, description }` |
-| `subagents:completed` | An agent finishes with status `completed` or `steered`. | `{ id, type, description, result, error, status, toolUses, durationMs, tokens?, usage? }` |
-| `subagents:failed` | An agent ends as `error`, `stopped` or `aborted`. | Same as `subagents:completed`. |
+| `subagents:created` | A background `Agent` spawn, a detached resume, or a foreground call sent to the background. Not for spawns that bypass the `Agent` tool: RPC, the manager registry, scheduled jobs and `direct` mentions. | `{ id, shortId?, type, description, isBackground: true }` |
+| `subagents:started` | An agent starts running, also after waiting in the queue. | `{ id, shortId?, type, description }` |
+| `subagents:completed` | An agent finishes with status `completed` or `steered`. | `{ id, shortId?, type, description, startedAt, result, error, status, toolUses, durationMs, tokens?, usage? }` |
+| `subagents:failed` | An agent ends as `error`, `stopped` or `aborted`. Recovery marks interrupted runs as stopped. Saved text may be partial. | Same as `subagents:completed` plus optional `stopCause` and `recovered`. A queued run may lack `startedAt` and `result`. |
+| `subagents:notice-queued` | A headless steer entered Pi's queue. A waiting extension can yield to it. | `{ sessionId }` |
 | `subagents:compacted` | An agent's session compacts. | `{ id, type, description, reason, tokensBefore, compactionCount }` |
 | `subagents:steered` | A top-level steer is accepted from the tool, an `@handle` message or the agent viewer. | `{ id, message }` |
 | `subagents:settings_loaded` | Settings are read and applied at startup. | `{ settings }` |

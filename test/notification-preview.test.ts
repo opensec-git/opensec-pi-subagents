@@ -10,7 +10,7 @@ vi.mock("../src/agent-runner.js", async () => {
 import { RECORD_ENTRY_TYPE } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
 import { notificationAnswers } from "../src/completion-outbox.js";
-import subagentsExtension, { pendingResultsFromEntries } from "../src/index.js";
+import subagentsExtension, { pendingResultsFromEntries, previewResult } from "../src/index.js";
 import { formatChildCompletions } from "../src/nested-tools.js";
 import type { AgentRecord } from "../src/types.js";
 import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
@@ -83,6 +83,29 @@ describe("complete answers in notifications", () => {
     expect(b.pi.sendMessage.mock.calls[0][0].details.resultPreview).toBe(answer("alpha").slice(0, 500) + "…");
   });
 
+  it("cuts the answer at notificationResultMaxChars and says where the rest is", async () => {
+    vi.useFakeTimers();
+    mockAnswers();
+    const b = await boot({ notificationResultMaxChars: 40 });
+    await spawn(b, b.parentCtx, "alpha");
+    await vi.advanceTimersByTimeAsync(1_000);
+    turnEnd(b);
+
+    const total = Buffer.byteLength(answer("alpha"));
+    const left = Buffer.byteLength(answer("alpha").slice(40));
+    const [content] = sentContents(b);
+    expect(content).toContain(`...(truncated: ${left} of ${total} bytes not shown; use get_subagent_result for the full output)</result>`);
+    expect(content).toContain(`<result_bytes>${total}</result_bytes>`);
+    const read = await b.tools.get("get_subagent_result").execute("r", { agent_id: /<task-id>(\S+)<\/task-id>/.exec(content)![1] }, undefined, undefined, b.parentCtx);
+    expect(read.content[0].text).toContain(answer("alpha"));
+  });
+
+  it("previewResult keeps an answer that fits, and counts bytes", () => {
+    expect(previewResult("abc", 3)).toBe("abc");
+    expect(previewResult("abc", 0)).toBe("abc");
+    expect(previewResult("éé", 1)).toContain("2 of 4 bytes");
+  });
+
   it("sends the full answer of each group member without asking for another fetch", async () => {
     vi.useFakeTimers();
     mockAnswers();
@@ -136,12 +159,46 @@ describe("complete answers in notifications", () => {
     }
   });
 
+  it.each([[10, 2_000], [20, 1_000], [30, 1_000], [50, 1_000], [100, 500]])(
+    "shares the automatic preview budget across %i long answers",
+    (count, share) => {
+      const answers = Array.from({ length: count }, (_, i) => ({ id: `job${i}`, text: "start" + "x".repeat(5_000) + "end" }));
+      const previews = notificationAnswers(answers);
+      expect(previews).toHaveLength(count);
+      for (const [i, preview] of previews.entries()) {
+        expect(preview).toHaveLength(share);
+        expect(preview.startsWith("start")).toBe(true);
+        expect(preview.endsWith("end")).toBe(true);
+        expect(preview).toContain(`get_subagent_result({"agent_id":"job${i}"})`);
+      }
+    },
+  );
+
+  it("grows only for the space reports need and keeps short answers whole", () => {
+    const small = Array.from({ length: 80 }, (_, i) => ({ id: `small${i}`, text: "ok" }));
+    const large = Array.from({ length: 20 }, (_, i) => ({ id: `big${i}`, text: "x".repeat(50_000) }));
+    const previews = notificationAnswers([...large, ...small]);
+    expect(previews.slice(20)).toEqual(small.map(a => a.text));
+    expect(previews.slice(0, 20).every(p => p.length === 1_000)).toBe(true);
+    expect(notificationAnswers([large[0], ...small]).join("")).toHaveLength(20_000);
+  });
+
+  it("keeps retrieval hints within the ceiling even for 1,024 completions", () => {
+    const answers = Array.from({ length: 1024 }, (_, i) => ({ id: `job${i}`, text: "x".repeat(100) }));
+    answers[0].id = "long-agent-name-1";
+    const previews = notificationAnswers(answers);
+    expect(previews.join("").length).toBeLessThanOrEqual(50_000);
+    expect(previews[0]).toContain("get_subagent_result");
+    expect(previews[1]).toContain('get_subagent_result({"agent_id":"job1"})');
+  });
+
   it("keeps all 50 nested IDs and conclusions while bounding the combined answer text", () => {
     const records = Array.from({ length: 50 }, (_, i) => ({
       id: "child-" + i, description: "job", status: "completed", result: "x".repeat(2000) + "FINISH",
     } as AgentRecord));
     const notice = formatChildCompletions(records);
-    expect(notice.length).toBeLessThan(22_000);
+    expect(notice.length).toBeGreaterThan(50_000);
+    expect(notice.length).toBeLessThan(52_000);
     expect(notice.match(/FINISH/g)).toHaveLength(50);
     for (const r of records) expect(notice).toContain(`get_subagent_result({"agent_id":"${r.id}"})`);
   });
