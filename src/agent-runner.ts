@@ -14,9 +14,11 @@ import {
   type AgentSessionEvent,
   createAgentSession,
   createCodemodeExtension,
+  createEventBus,
   createMcpExtension,
   createToolSearchExtension,
   DefaultResourceLoader,
+  type EventBus,
   type ExtensionAPI,
   getAgentDir,
   type InlineExtension,
@@ -1237,15 +1239,28 @@ function isAnswer(msg: AssistantMessage): boolean {
   return msg.stopReason !== "error" && msg.stopReason !== "aborted" && !msg.content.some((c) => c.type === "toolCall");
 }
 
+/** The bus each child's extensions share; the parent's extensions are on another. */
+const childEvents = new WeakMap<AgentSession, EventBus>();
+
+/**
+ * Stop a child. Pi gives an `agent_before_settle` handler no abort signal, so an extension waiting there for its own
+ * work (a background shell job) would keep a stopped child running until that work ends. The event ends such a wait;
+ * the abort comes first, so that Pi settles the run as aborted when the handler returns.
+ */
+function abortChild(session: AgentSession): void {
+  void session.abort();
+  childEvents.get(session)?.emit("subagents:notice-queued", { sessionId: session.sessionManager.getSessionId() });
+}
+
 function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => void {
   if (!signal) return () => {};
   // An abort that landed before the session existed (a stop during startup,
   // or a parent interrupt before a queued spawn started) fires no event now.
   if (signal.aborted) {
-    session.abort();
+    abortChild(session);
     return () => {};
   }
-  const onAbort = () => session.abort();
+  const onAbort = () => abortChild(session);
   signal.addEventListener("abort", onAbort, { once: true });
   return () => signal.removeEventListener("abort", onAbort);
 }
@@ -1782,6 +1797,7 @@ export async function runAgent(
       ? options.worktreeBase
       : configCwd;
   let loader: ResourceLoader;
+  let eventBus: EventBus | undefined;
   if (noExtensions && createRuntimeFn !== undefined) {
     const skillsResult = noSkills
       ? EMPTY_SKILLS_RESULT
@@ -1789,10 +1805,12 @@ export async function runAgent(
     loader = createStaticResourceLoader(systemPrompt, createRuntimeFn, skillsResult);
   } else {
     const disabledBuiltins = disabledBuiltinExtensions(keepNames.has("builtin:mcp"));
+    eventBus = createEventBus();
     loader = new DefaultResourceLoader({
       cwd: loaderCwd,
       agentDir,
       settingsManager,
+      eventBus,
       noExtensions,
       additionalExtensionPaths,
       extensionFactories: [
@@ -2093,6 +2111,7 @@ export async function runAgent(
   if (!noExtensions) filterChildRegistrations(loader.getExtensions(), parent.modelRegistry);
   const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
   if (toolScopeGuard) toolCallBoundSessions.add(session);
+  if (eventBus) childEvents.set(session, eventBus);
 
   const baseSessionName = agentConfig?.name ?? type;
   session.setSessionName(

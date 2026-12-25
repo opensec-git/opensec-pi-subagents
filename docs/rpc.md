@@ -138,6 +138,10 @@ in `agent_before_settle`. If `subagents:notice-queued` arrives during the wait f
 yield to Pi and leave the job running. After queuing a shell follow-up, emit
 `background-run:notice-queued` with `{ sessionId }` so the subagent wait can yield too.
 
+A subagent's own extensions get `subagents:notice-queued` with the subagent's session ID when it is
+stopped. Pi passes no abort signal to `agent_before_settle`, so this is how a wait there learns of the
+stop. Return without continuing and Pi settles the run as aborted.
+
 ## The notification race
 
 When a background agent finishes, pi-subagents sends the user a completion notification. If you have already shown the model that result yourself, that notification arrives on top of an answer that was already given, and it costs the parent a turn to dismiss. `subagents:rpc:consume` is how you say you have handled it — the bus-side half of what `get_subagent_result` does when it returns a result.
