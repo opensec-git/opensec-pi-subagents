@@ -2,7 +2,9 @@
  * A headless restart through the real extension (src/index.ts), mocked runner: what the last process left behind goes
  * on by itself, once, and the parent is told by id.
  */
-import { appendFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,7 +18,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { runAgent } from "../src/agent-runner.js";
 import { getAgentConfig } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
-import { isOtherLiveProcess } from "../src/process-identity.js";
+import { isOtherLiveProcess, selfIdentity } from "../src/process-identity.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
@@ -148,6 +150,38 @@ function markNewestLaunchAlive() {
 }
 
 describe("interrupted attempts", () => {
+  it.each(["malformed", "invalid", "foreign", "non-directory"])("reports blocked claims (%s) without suppressing healthy siblings", async kind => {
+    const first = await boot();
+    const blocked = await first.spawn("alpha");
+    const healthy = await first.spawn("beta");
+    await flush();
+    kill();
+    const next = await boot();
+    const key = createHash("sha256").update(JSON.stringify([parent(), blocked])).digest("hex");
+    const path = join(tmpdir(), `.pi-recovery-${key}`);
+    const token = kind === "non-directory" ? path : join(path, "token");
+    const owner = kind === "malformed" ? "{" : JSON.stringify(kind === "invalid"
+      ? { host: selfIdentity().host } : { ...selfIdentity(), host: "another-host" });
+    if (token !== path) mkdirSync(path);
+    try {
+      writeFileSync(token, owner);
+      const notice = await next.begin();
+      await flush();
+      expect(runs.map(r => r.id)).toEqual([healthy]);
+      expect(notice?.details.ids).toContain(blocked);
+      expect(notice?.content).toContain(names.get(blocked));
+      expect(notice?.content).toContain("Do NOT restart");
+      expect(readFileSync(token, "utf8")).toBe(owner);
+      expect(named("subagents:interrupted-notice").flatMap(entry => entry.ids)).not.toContain(blocked);
+    } finally {
+      rmSync(path, { recursive: true, force: true });
+    }
+    kill();
+    await (await boot()).begin();
+    await flush();
+    expect(runs.filter(r => r.id === blocked)).toHaveLength(1);
+  });
+
   it("never replay a started memory-only agent from scratch", async () => {
     hermetic = hermeticDir({
       settings: { rememberAgents: true, outputTranscript: false, schedulingEnabled: false },

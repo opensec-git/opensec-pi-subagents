@@ -123,6 +123,8 @@ and lose their results. The extension holds the run's last boundary (`agent_befo
 background agents or workflows run, and hands each completion to the main agent **as it lands**: the notification is
 returned as an entry that continues the run, the main agent reacts in a turn of its own while the other agents keep
 working, and the next settle holds again. Completions that land within the notification window share one turn.
+If several results arrive during a headless reply and more are expected, the same 200 ms window
+lets them share a turn with late arrivals. Tool calls and queued messages continue immediately.
 When the last result is ready, Pi wakes immediately without waiting for the next poll or the rest of the batching window. A
 message another extension queued for the main agent also ends the hold when pi exposes it (messages already queued at the boundary, and pi-second-opinion's held-review notice). Subagent sessions, the TUI and RPC mode never hold.
 
@@ -159,6 +161,8 @@ The first prompt after a restart can then start model calls and tools automatica
   Review earlier side effects before repeating work. An interruption can leave a tool partly done.
 - A deliberate stop, a live owner or three restart attempts without a new reply prevent automatic
   restart. Foreground, nested, workflow, scheduled and RPC launches stay under their owner's control.
+- An unreadable recovery claim or one from another host blocks only that agent. The parent gets
+  its ID. Verify ownership before retrying to avoid running the same work twice.
 - Requires saved child sessions and the headless hold. `PI_SUBAGENTS_HOLD=0` or a nonempty
   `PI_SUBAGENTS_RESUME_FILTER` leaves recovery to the host. The extension executes no filter command.
 
@@ -504,6 +508,9 @@ The model still sees the short ID. Older saved records without a status report `
 ### `stop_subagent`
 
 Use `agent_id` to stop a running or queued agent. The result identifies a parent-requested stop. A queued first launch has no session to resume. For a workflow or its child use `workflow_stop` with `task_id` and optionally `agent`.
+
+Stopping a child also stops its outstanding `bg_run` jobs. A resumed conversation starts with a fresh
+job manager, so save any job output you need before stopping. Other agents keep running.
 
 ### `list_subagents`
 

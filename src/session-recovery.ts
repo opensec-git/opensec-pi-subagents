@@ -25,23 +25,29 @@ export function claimRecovery(owner: string, id: string): (() => void) | undefin
     try { unlinkSync(join(dir, name)); } catch { /* already removed */ }
     try { rmdirSync(dir); } catch { /* a successor owns it */ }
   }
-  mkdirSync(staged, { mode: 0o700 });
   try {
+    mkdirSync(staged, { mode: 0o700 });
     writeFileSync(join(staged, token), JSON.stringify(selfIdentity()));
     try {
       renameSync(staged, path);
-    } catch (err) {
-      if (!existsSync(path)) throw err;
-      const [prior] = readdirSync(path);
+    } catch {
+      const [prior, extra] = readdirSync(path);
+      if (extra) return;
       if (prior) {
         const writer = JSON.parse(readFileSync(join(path, prior), "utf8")) as ProcessIdentity;
         const me = selfIdentity();
-        if (writer.host !== me.host || (writer.pid === me.pid && writer.start === me.start) || isOtherLiveProcess(writer)) return;
+        if (writer?.host !== me.host || !Number.isSafeInteger(writer.pid) || writer.pid <= 0) return;
+        if (writer.start !== null && (!Number.isFinite(writer.start) || writer.start <= 0)) return;
+        if (writer.pid === me.pid && (writer.start === null || me.start === null || writer.start === me.start)) return;
+        if (isOtherLiveProcess(writer)) return;
         remove(path, prior);
       }
-      try { renameSync(staged, path); } catch { return; }
+      renameSync(staged, path);
     }
     return () => remove(path, token);
+  } catch {
+    // An unreadable token or failed atomic claim blocks only this agent.
+    return;
   } finally {
     if (existsSync(staged)) remove(staged, token);
   }
@@ -150,6 +156,8 @@ export interface RecoveryOutcome {
   launched: NamedAgent[];
   /** Recovery needs a decision from the parent. */
   left: NamedAgent[];
+  /** Ownership is uncertain. Leave these attempts eligible for a later restart. */
+  blocked?: NamedAgent[];
 }
 
 /** The notice a headless parent gets, ahead of its first prompt after a restart: the work goes on already. */
@@ -165,6 +173,9 @@ export function formatRecoveryNotice(outcome: RecoveryOutcome): string {
   }
   if (outcome.left.length > 0) {
     parts.push(`NOT running. Check prior work before resuming with Agent({resume, prompt}) or replacing a missing checkpoint.\n${list(outcome.left)}`);
+  }
+  if (outcome.blocked?.length) {
+    parts.push(`Recovery blocked. Do NOT restart until ownership is verified.\n${list(outcome.blocked)}`);
   }
   return `<interrupted-agents>\n${parts.join("\n\n")}\n</interrupted-agents>`;
 }

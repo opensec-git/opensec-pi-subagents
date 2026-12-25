@@ -14,9 +14,11 @@ import {
   type AgentSessionEvent,
   createAgentSession,
   createCodemodeExtension,
+  createEventBus,
   createMcpExtension,
   createToolSearchExtension,
   DefaultResourceLoader,
+  type EventBus,
   type ExtensionAPI,
   getAgentDir,
   type InlineExtension,
@@ -1237,15 +1239,41 @@ function isAnswer(msg: AssistantMessage): boolean {
   return msg.stopReason !== "error" && msg.stopReason !== "aborted" && !msg.content.some((c) => c.type === "toolCall");
 }
 
+type ChildExtension = LoadExtensionsResult["extensions"][number];
+const childExtensions = new WeakMap<AgentSession, { bus: EventBus; jobs?: ChildExtension; closing?: Promise<void> }>();
+
+// A stopped session can be resumed. Close only the job owner, leaving the
+// other extensions and the conversation attached to the child.
+async function jobLifecycle(session: AgentSession, jobs: ChildExtension, type: "session_shutdown" | "session_start"): Promise<void> {
+  const event = type === "session_shutdown" ? { type, reason: "quit" } : { type, reason: "resume" };
+  const ctx = session.extensionRunner.createContext();
+  for (const handler of jobs.handlers.get(type) ?? []) await handler(event, ctx);
+}
+
+/**
+ * Stop a child. Pi gives an `agent_before_settle` handler no abort signal, so an extension waiting there for its own
+ * work (a background shell job) would keep a stopped child running until that work ends. The event ends such a wait;
+ * the abort comes first, so that Pi settles the run as aborted when the handler returns.
+ */
+function abortChild(session: AgentSession): void {
+  void session.abort();
+  const child = childExtensions.get(session);
+  if (!child) return;
+  child.bus.emit("subagents:notice-queued", { sessionId: session.sessionManager.getSessionId() });
+  // A wake-up alone misses a wait that hasn't started yet and lets the job
+  // queue a late follow-up. Its owner can stop the whole process group.
+  if (child.jobs) child.closing ??= jobLifecycle(session, child.jobs, "session_shutdown").catch(() => {});
+}
+
 function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => void {
   if (!signal) return () => {};
   // An abort that landed before the session existed (a stop during startup,
   // or a parent interrupt before a queued spawn started) fires no event now.
   if (signal.aborted) {
-    session.abort();
+    abortChild(session);
     return () => {};
   }
-  const onAbort = () => session.abort();
+  const onAbort = () => abortChild(session);
   signal.addEventListener("abort", onAbort, { once: true });
   return () => signal.removeEventListener("abort", onAbort);
 }
@@ -1782,6 +1810,7 @@ export async function runAgent(
       ? options.worktreeBase
       : configCwd;
   let loader: ResourceLoader;
+  let eventBus: EventBus | undefined;
   if (noExtensions && createRuntimeFn !== undefined) {
     const skillsResult = noSkills
       ? EMPTY_SKILLS_RESULT
@@ -1789,10 +1818,12 @@ export async function runAgent(
     loader = createStaticResourceLoader(systemPrompt, createRuntimeFn, skillsResult);
   } else {
     const disabledBuiltins = disabledBuiltinExtensions(keepNames.has("builtin:mcp"));
+    eventBus = createEventBus();
     loader = new DefaultResourceLoader({
       cwd: loaderCwd,
       agentDir,
       settingsManager,
+      eventBus,
       noExtensions,
       additionalExtensionPaths,
       extensionFactories: [
@@ -2134,6 +2165,12 @@ export async function runAgent(
     });
   }
 
+  if (eventBus && !noExtensions) {
+    const jobs = loader.getExtensions().extensions.find(e =>
+      e.tools.has("bg_run") && e.tools.has("bg_wait") && e.tools.has("bg_stop") &&
+      e.handlers.has("session_shutdown") && e.handlers.has("session_start"));
+    childExtensions.set(session, { bus: eventBus, jobs });
+  }
   options.onSessionCreated?.(session);
 
   // Build the effective prompt: optionally prepend parent context
@@ -2228,6 +2265,12 @@ export interface DriveResult {
  * exactly like a fresh one. The turn count starts at zero for every run.
  */
 export async function driveSession(session: AgentSession, prompt: string, options: DriveOptions): Promise<DriveResult> {
+  const child = childExtensions.get(session);
+  if (child?.closing && child.jobs) {
+    await child.closing;
+    await jobLifecycle(session, child.jobs, "session_start");
+    child.closing = undefined;
+  }
   const toolTimeouts = installToolTimeouts(session);
 
   let turnCount = 0;
