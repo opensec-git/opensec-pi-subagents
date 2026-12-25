@@ -54,6 +54,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
   createMcpExtension: () => () => {},
   createCodemodeExtension: () => () => {},
   createToolSearchExtension: () => () => {},
+  createEventBus: () => ({ emit: () => {}, on: () => () => {}, clear: () => {} }),
   // Identity, as pi's own is: `defineTool` exists for the type inference, and
   // the structured-output tool is built through it.
   defineTool: (definition: unknown) => definition,
@@ -192,6 +193,7 @@ function createSession(finalText: string) {
       });
     }),
     abort: vi.fn(),
+    sessionManager: { getSessionId: () => "child-session" },
     steer: vi.fn(),
     // Stateful, so the active set reflects what the scope installer actually did
     // and `renarrow`'s no-op guard behaves as it does against real pi.
