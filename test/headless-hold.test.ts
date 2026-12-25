@@ -188,6 +188,53 @@ const settleBoundary = (b: BootedPi, parentCtx: any, extra: Record<string, unkno
 const eventHandler = (b: BootedPi, name: string) => b.pi.events.on.mock.calls.find((c: any[]) => c[0] === name)?.[1];
 
 describe("the hold at the run's last boundary", () => {
+  it.each(["toolUse", "queued", "continuing", "tui"])("delivers a burst at turn end when Pi can use it immediately (%s)", async mode => {
+    const runs = controllableRuns();
+    const b = await boot(mode === "tui" ? "tui" : "json");
+    for (const name of ["alpha", "beta", "gamma"]) await spawn(b, b.parentCtx, name);
+    runs.settle("alpha");
+    runs.settle("beta");
+    await new Promise(resolve => setImmediate(resolve));
+    const turn = await b.lifecycle.get("turn_end")({
+      message: { role: "assistant", stopReason: mode === "toolUse" ? "toolUse" : "stop" },
+      entries: [], continue: mode === "continuing", context: { pendingMessages: mode === "queued" ? [{ role: "user" }] : [] },
+    }, b.parentCtx);
+    expect(turn.entries).toHaveLength(1);
+    expect(turn.entries[0].content).toContain("alpha done");
+    expect(turn.entries[0].content).toContain("beta done");
+    runs.settle("gamma");
+  });
+
+  it("batches a burst that landed during the parent's reply with a final result arriving just after it", async () => {
+    const runs = controllableRuns();
+    const b = await boot();
+    for (const name of ["alpha", "beta", "gamma"]) await spawn(b, b.parentCtx, name);
+    vi.useFakeTimers();
+    try {
+      runs.settle("alpha");
+      runs.settle("beta");
+      await vi.advanceTimersByTimeAsync(0);
+      const turn = await b.lifecycle.get("turn_end")({
+        message: { role: "assistant", stopReason: "stop" }, entries: [], continue: false, context: { pendingMessages: [] },
+      }, b.parentCtx);
+      expect(turn).toBeUndefined();
+      const delivered = vi.fn();
+      void settleBoundary(b, b.parentCtx).then(delivered);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(delivered).not.toHaveBeenCalled();
+      runs.settle("gamma");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(delivered).toHaveBeenCalledOnce();
+      const { entries } = delivered.mock.calls[0][0];
+      expect(entries).toHaveLength(1);
+      for (const name of ["alpha", "beta", "gamma"]) expect(entries[0].content).toContain(`${name} done`);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(b.pi.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["before", "poll", "batch"] as const)("delivers the last answer without waiting for a timer (%s)", async phase => {
     const runs = controllableRuns();
     const b = await boot("print", { PI_SUBAGENTS_HOLD_POLL_MS: "500" });

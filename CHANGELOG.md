@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-24
+
 ### Changed
 
 - **Wake the headless parent on the final completion.** Print and JSON runs still batch partial results while other agents or workflows are active.
@@ -14,10 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Reduce repeated work during recovery and startup.** Skip macOS process lookups for confirmed dead writers, reuse known run metadata when reading saved answers, and validate each skill directory index once per preload.
 - **Release unused transcripts and replay data sooner.** Evicted agents leave the message cache and settled workflows release their previous journal entries. Saved sessions and journals remain available for resume.
 
-## [0.24.1] - 2026-12-24
-
 ### Fixed
 
+- **Batch results received during a headless reply.** A burst of completions can share the next parent turn with late arrivals. The final result still wakes the parent immediately.
 - **Prevent competing recoveries.** Recheck ownership before reopening saved work. Honor deliberate stops and per-agent persistence settings, even when startup was interrupted.
 - **Keep answers through reload, shutdown and session switches.** Save results before notifying listeners. Track unread answers across grouped delivery, explicit reads and resumes.
 - **Preserve queued work and saved sessions.** Wait for visible jobs across session switches. Canceling a queued reopen keeps the prior conversation available. Reopened agents retain transcript updates and their original turn limit.

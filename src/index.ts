@@ -3133,6 +3133,10 @@ export default function (pi: ExtensionAPI) {
     }
     if (Array.isArray(event.entries) && reason !== "aborted" && reason !== "error") {
       if (disposed || ctx?.signal?.aborted) return;
+      // A burst can arrive while the parent is replying. Let the existing
+      // settle window collect its tail unless Pi already has work to do.
+      if (reason === "stop" && !event.continue && event.context?.pendingMessages?.length === 0
+          && holdApplies(ctx) && outbox.pendingIds().length > 1 && moreCompletionsExpected()) return;
       const notice = takeNotice();
       if (notice) return { entries: [...event.entries, notice], continue: true };
       return;
