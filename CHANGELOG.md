@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-12-25
+
+### Fixed
+
+- **Stop a child's background jobs when the child stops.** This works even if the stop arrives before the wait begins. A resume starts a fresh job manager. Based on [#34](https://github.com/opensec-git/opensec-pi-subagents/pull/34), thanks [@opensec-intelligence](https://github.com/opensec-intelligence).
+- **Isolate broken recovery claims.** Other interrupted agents can still restart.
+- **Identify blocked agents in the headless recovery notice.** If ownership cannot be verified, the claim stays intact for a later restart.
+
 ## [0.24.1] - 2026-12-24
 
 ### Changed

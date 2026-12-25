@@ -2538,8 +2538,9 @@ export default function (pi: ExtensionAPI) {
     if (!currentSession) return;
     const release = claimRecovery(currentSession, id);
     try {
-      if (release) refreshRecovery(ctx, currentSession);
-      if (!release || liveElsewhere.has(id)) throw new Error(`Agent ${id} is already running in another session.`);
+      if (!release) throw new Error(`Cannot verify recovery ownership for agent ${id}. Check for another running session.`);
+      refreshRecovery(ctx, currentSession);
+      if (liveElsewhere.has(id)) throw new Error(`Agent ${id} is already running in another session.`);
       return release;
     } catch (err) {
       release?.();
@@ -2843,14 +2844,17 @@ export default function (pi: ExtensionAPI) {
           // so check the attempt identity as well as the current writer.
           const latest = refreshRecovery(ctx, currentSession);
           const claimed = new Map<string, OpenLaunch>();
+          const blocked: NamedAgent[] = [];
           for (const [id, open] of launches) {
             const next = latest.get(id);
-            if (releases.has(id) && next && next.launch.launchId === open.launch.launchId && !liveElsewhere.has(id)) claimed.set(id, open);
+            if (!next || next.launch.launchId !== open.launch.launchId || liveElsewhere.has(id)) continue;
+            if (releases.has(id)) claimed.set(id, open);
+            else blocked.push(open.launch);
           }
           const outcome = await recoverAgents(ctx, agents, launches, claimed);
           settled = outcome.left;
-          named = [...outcome.resumed, ...outcome.launched, ...settled];
-          if (named.length) notices.push(formatRecoveryNotice(outcome));
+          named = [...outcome.resumed, ...outcome.launched, ...settled, ...blocked];
+          if (named.length) notices.push(formatRecoveryNotice({ ...outcome, blocked }));
         } catch {
           return; // the session was replaced meanwhile
         } finally {
