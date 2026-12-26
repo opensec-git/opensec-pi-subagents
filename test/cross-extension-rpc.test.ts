@@ -562,9 +562,8 @@ describe("cross-extension RPC", () => {
     let prevEnabled: boolean;
 
     beforeEach(() => {
-      // resolveEnabledModels memoizes on (patterns, mtime+size of both settings
-      // files) — a fresh project dir per test keeps one case's allowlist from
-      // being served to the next. Same harness as test/model-scope.test.ts.
+      // A fresh project dir per test keeps one case's settings file from
+      // reaching the next. Same harness as test/model-scope.test.ts.
       projectDir = mkdtempSync(join(tmpdir(), "pi-rpc-scope-project-"));
       agentDir = mkdtempSync(join(tmpdir(), "pi-rpc-scope-global-"));
       prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -626,6 +625,12 @@ describe("cross-extension RPC", () => {
       expect(manager.spawn).toHaveBeenCalledWith(
         deps.pi, ctx, "general-purpose", "x", { model: ALLOWED },
       );
+    });
+
+    it("ignores the project's enabledModels when the session does not trust the project", async () => {
+      ctx = { ...ctx, isProjectTrusted: () => false };
+      const call = await spawn("req-sc5", "sonnet");
+      expect(call).toEqual({ success: true, data: { id: "agent-42" } });
     });
 
     it("does not check scope while the setting is off", async () => {

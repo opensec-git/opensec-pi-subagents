@@ -20,53 +20,20 @@ vi.mock("../src/agent-runner.js", async () => {
 });
 
 import { runAgent } from "../src/agent-runner.js";
-import { type HoldConfig, readHoldConfig, refusal, runClock, waitSeconds } from "../src/headless-hold.js";
+import { type HoldConfig, isIdleSleep, readHoldConfig, refusal, runClock } from "../src/headless-hold.js";
 import subagentsExtension from "../src/index.js";
 import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
-describe("waitSeconds", () => {
-  it.each([
-    ["sleep 30", 30],
-    ["sleep 5m", 300],
-    ["/bin/sleep 2h", 7200],
-    ["sleep $((60*3))", 180],
-    ["sleep infinity", Infinity],
-    ["sleep $DELAY", Infinity],
-    ["sleep 900 &", 0],
-    ["echo 'sleep 900'", 0],
-    ["ls # sleep 900", 0],
-    ["cat > notes.txt <<EOF\nsleep 900\nEOF", 0],
-    ["python3 - <<EOF\nimport time\ntime.sleep(90)\nEOF", 90],
-    ["while ! test -f done; do sleep 5; done", Infinity],
-    ["for i in 1 2 3; do sleep 10; done", 30],
-    ["for i in $(seq 1 6); do sleep 10; done", 60],
-    ["tail -f server.log", Infinity],
-    ["timeout 20 tail -f server.log", 20],
-    ["node -e \"setTimeout(() => {}, 120000)\"", 120],
-    ["npm test", 0],
-    ["git log --oneline | head", 0],
-    ["for x in a b; do ls; done; for i in {1..30}; do sleep 30; done", 900],
-    ['rg "sleep 120" /workspace', 0],
-    ["grep -rn 'sleep 60' src/", 0],
-    ['git grep "sleep 900" -- src', 0],
-    ["grep -c x f && sleep 900", 900],
-    ["grep -m1 READY <(tail -f server.log)", Infinity],
-    ["rg -q ready <(sleep 900; echo ready)", 900],
-    ["grep x $(sleep 900; echo f)", 900],
-    ["rg -n x `sleep 900`", 900],
-    ["for i in {1..30}\ndo\n  sleep 30\ndone", 900],
-    ["while true\ndo\n  sleep 5\ndone", Infinity],
-  ])("%s → %s", (cmd, expected) => {
-    expect(waitSeconds(cmd)).toBe(expected);
+describe("idle sleeps", () => {
+  it.each(["sleep 20", "sleep 20; echo waited", "/bin/sleep 1s && echo done"])("recognizes %s", cmd => {
+    expect(isIdleSleep(cmd)).toBe(true);
   });
 
-  it("treats a wait-for helper on what the poll pattern names as unbounded, and others as work", () => {
-    const pattern = /audit-state|candidates\.json|agents\//;
-    expect(waitSeconds("node wait-for.cjs run-1/agents/w1-h01/result.json", pattern)).toBe(Infinity);
-    expect(waitSeconds("node wait-for.cjs http://localhost:8080/health", pattern)).toBe(0);
-    expect(waitSeconds("node wait-for.cjs run-1/agents/w1-h01/result.json")).toBe(0);
+  it.each(["sleep 0", "sleep 2 && make test", "sleep 2; curl localhost", "sleep 1; echo ok > flag",
+    "sleep 1; echo $(date)", "sleep 1 &", "echo sleep 20"])("preserves %s", cmd => {
+    expect(isIdleSleep(cmd)).toBe(false);
   });
 });
 
@@ -84,7 +51,22 @@ describe("refusal", () => {
       expect(long.reason).toContain("Not run: 3 background subagents are running");
       expect(long.reason).toContain("300 s of sleep");
     }
-    expect(refusal("while true; do sleep 1; done", 0, 1, CFG).refuse).toBe(true);
+    for (const cmd of ["sleep 5m", "/bin/sleep 2h", "sleep infinity", "sleep 90; echo waited"]) {
+      expect(refusal(cmd, 0, 1, CFG).refuse, cmd).toBe(true);
+    }
+  });
+
+  it.each([
+    "gh run watch 123",
+    "until curl -sf localhost:3000/health; do sleep 1; done",
+    "npm start & for i in {1..30}; do curl -s localhost:3000 && break; sleep 5; done",
+    "sed -i '' 's/OLD/setTimeout(fn, 90000)/' src/app.js",
+    "sleep 90 && make test",
+    "node -e \"setTimeout(() => {}, 120000)\"",
+    "timeout 120 tail -f server.log",
+    "python3 - <<EOF\nimport time\ntime.sleep(90)\nEOF",
+  ])("lets work run, however long it waits: %s", (cmd) => {
+    expect(refusal(cmd, 500, 3, { ...CFG, pollPattern: /audit-state\.cjs/ })).toEqual({ refuse: false, addWaited: 0 });
   });
 
   it("adds up short polling waits only for commands the poll pattern names", () => {
@@ -95,6 +77,21 @@ describe("refusal", () => {
     expect(second.refuse).toBe(true);
     // Not polling: short sleeps in the main's own work never add up.
     expect(refusal("sleep 50; make test", 100, 2, cfg)).toEqual({ refuse: false, addWaited: 0 });
+  });
+
+  it("refuses an unbounded wait for what the poll pattern names, and lets a look at it through", () => {
+    const cfg = { ...CFG, pollPattern: /agents\// };
+    for (const cmd of ["while ! test -f run/agents/a.json; do sleep 5; done", "tail -f run/agents/a.log", "watch -n 2 ls run/agents/"]) {
+      expect(refusal(cmd, 0, 1, cfg).refuse, cmd).toBe(true);
+    }
+    expect(refusal("cat run/agents/a.json", 500, 1, cfg)).toEqual({ refuse: false, addWaited: 0 });
+  });
+
+  it("refuses a wait-for helper only on what its pattern names", () => {
+    const cfg = { ...CFG, waitForPattern: /candidates\.json|agents\// };
+    expect(refusal("node wait-for.cjs run-1/agents/w1-h01/result.json", 0, 1, cfg).refuse).toBe(true);
+    expect(refusal("node wait-for.cjs http://localhost:8080/health", 0, 1, cfg).refuse).toBe(false);
+    expect(refusal("node wait-for.cjs run-1/agents/w1-h01/result.json", 0, 1, CFG).refuse).toBe(false);
   });
 
   it("appends the configured hint to the reason", () => {
@@ -332,6 +329,23 @@ describe("the main-session wait refusal", () => {
     expect(refused.reason).toContain("Then merge what returned.");
     expect(bash(b, b.parentCtx, "sleep 5")).toBeUndefined();
     runs.settle("alpha");
+  });
+
+  it("skips an idle delay only while a report awaits delivery in the headless parent", async () => {
+    const runs = controllableRuns();
+    const b = await boot("json");
+    const cmd = "sleep 20; echo waited";
+    await spawn(b, b.parentCtx, "alpha");
+    expect(bash(b, b.parentCtx, cmd)).toBeUndefined();
+    runs.settle("alpha");
+    await new Promise(resolve => setImmediate(resolve));
+    expect(bash(b, b.parentCtx, cmd)).toMatchObject({ block: true, terminate: true });
+    expect(bash(b, b.parentCtx, "sleep 2 && make test")).toBeUndefined();
+    for (const mode of ["tui", "rpc"]) expect(bash(b, ctx({ mode }), cmd)).toBeUndefined();
+    expect(bash(b, ctx({ mode: "print", sessionManager: { getHeader: () => ({ parentSession: "parent" }) } }), cmd)).toBeUndefined();
+    b.lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "toolUse" } });
+    expect(b.pi.sendMessage).toHaveBeenCalledOnce();
+    expect(bash(b, b.parentCtx, cmd)).toBeUndefined();
   });
 
   it("never refuses in the TUI", async () => {

@@ -12,6 +12,7 @@ import { getConfig } from "../agent-types.js";
 import type { AgentInvocation, SubagentType, WidgetMode } from "../types.js";
 import { type EventedSessionLike, getCachedSessionContextPercent, getLifetimeCost, getLifetimeTotal, type LifetimeUsage } from "../usage.js";
 import { RefreshTicker } from "./refresh-ticker.js";
+import { sanitizeTerminalLine } from "./terminal-text.js";
 
 // ---- Constants ----
 
@@ -295,7 +296,8 @@ export function describeActivity(activeTools: Map<string, string>, responseText?
 
   // No tools active — show truncated response text if available (never .trim() the whole rope)
   if (responseText) {
-    const preview = truncateLine(responseText);
+    // Cleaned after the cut, so only the preview is scanned, never the whole reply.
+    const preview = sanitizeTerminalLine(truncateLine(responseText));
     if (preview) return preview;
   }
 
@@ -539,7 +541,7 @@ export class AgentWidget {
       statusText = theme.fg("dim", " stopped");
     } else if (a.status === "error") {
       icon = theme.fg("error", "✗");
-      const errMsg = a.error ? `: ${a.error.slice(0, 60)}` : "";
+      const errMsg = a.error ? `: ${sanitizeTerminalLine(a.error).slice(0, 60)}` : "";
       statusText = theme.fg("error", ` error${errMsg}`);
     } else {
       // aborted
@@ -559,7 +561,7 @@ export class AgentWidget {
     parts.push(duration);
 
     const modeTag = modeLabel ? ` ${theme.fg("dim", `(${modeLabel})`)}` : "";
-    return `${icon} ${renderAgentName(a.type, theme, { fallbackColor: "dim" })}${modeTag}  ${theme.fg("dim", a.description)} ${theme.fg("dim", "·")} ${theme.fg("dim", parts.join(" · "))}${statusText}`;
+    return `${icon} ${renderAgentName(a.type, theme, { fallbackColor: "dim" })}${modeTag}  ${theme.fg("dim", sanitizeTerminalLine(a.description))} ${theme.fg("dim", "·")} ${theme.fg("dim", parts.join(" · "))}${statusText}`;
   }
 
   /** Format one running agent as its two lines: header and activity. */
@@ -600,7 +602,7 @@ export class AgentWidget {
     const activity = bg ? describeActivity(bg.activeTools, bg.responseText) : "thinking…";
 
     return [
-      truncate(theme.fg("dim", "├─") + ` ${theme.fg("accent", frame)} ${renderAgentName(a.type, theme, { bold: true })}${modeTag}  ${theme.fg("muted", a.description)} ${theme.fg("dim", "·")} ${fgPreservingNestedStyles(theme, "dim", statsText)}`),
+      truncate(theme.fg("dim", "├─") + ` ${theme.fg("accent", frame)} ${renderAgentName(a.type, theme, { bold: true })}${modeTag}  ${theme.fg("muted", sanitizeTerminalLine(a.description))} ${theme.fg("dim", "·")} ${fgPreservingNestedStyles(theme, "dim", statsText)}`),
       truncate(theme.fg("dim", "│  ") + theme.fg("dim", `  ⎿  ${activity}`)),
     ];
   }

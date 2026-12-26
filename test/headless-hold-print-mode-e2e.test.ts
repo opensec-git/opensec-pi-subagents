@@ -6,7 +6,8 @@
  * review by reproducing it in real pi): a finished agent's notice must reach the
  * parent while another agent still runs, not after every agent has ended.
  */
-import type { Context } from "@earendil-works/pi-ai";
+import { type Context, fauxToolCall } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 import { agentCall, type PrintModeRun, runPrintMode } from "./helpers/print-mode-runner.js";
 
@@ -18,6 +19,37 @@ afterEach(async () => {
   run = undefined;
   if (savedPoll === undefined) delete process.env.PI_SUBAGENTS_HOLD_POLL_MS;
   else process.env.PI_SUBAGENTS_HOLD_POLL_MS = savedPoll;
+});
+
+it("delivers a workflow that finished during model generation instead of sleeping through the notice", async () => {
+  const sessionManager = SessionManager.inMemory();
+  // Keep this result late even when Pi catches short scripts at launch.
+  let releaseChild!: () => void;
+  const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
+  let turn = 0;
+  run = await runPrintMode({
+    prompt: "go", live: false, hold: "extension", sessionManager,
+    respond: async ctx => {
+      if (!ctx.tools?.some(tool => tool.name === "SubagentWorkflow")) {
+        await childGate;
+        return "ready";
+      }
+      if (++turn === 1) {
+        return fauxToolCall("SubagentWorkflow", { script: 'export const meta = { name: "probe", description: "probe" }; await agent("probe"); return 17;' });
+      }
+      if (turn === 2) {
+        releaseChild();
+        await vi.waitFor(() => expect(sessionManager.getEntries().some(entry =>
+          entry.type === "custom" && entry.customType === "subagents:workflow-run" &&
+          (entry.data as { status: string }).status === "finished")).toBe(true), { timeout: 5000 });
+        return fauxToolCall("bash", { command: "sleep 20; echo waited" });
+      }
+      const transcript = JSON.stringify(ctx.messages);
+      return transcript.includes("Skipped idle wait") && transcript.includes("<result>17</result>") ? "received" : "missing";
+    },
+  });
+  expect(run.responseText).toBe("received");
+  expect(turn).toBe(3);
 });
 
 it("delivers alpha's notice to the parent while beta still runs", async () => {

@@ -87,7 +87,7 @@ describe("backgroundByDefault", () => {
 
     expect(out).toContain("Agent ID:");
     // The whole point of backgrounding: the orchestrator does NOT get the
-    // output here — it arrives later as a notification preview.
+    // output here — it arrives in full with the completion notification.
     expect(out).not.toContain("THE-PAYLOAD");
   });
 

@@ -137,7 +137,7 @@ async function respond(ctx: Context): Promise<FauxReply> {
   if (turn === "start" && agentResultsSince(ctx, "start").length === 0) {
     return agentCall({ prompt: "long-job", description: "long job", run_in_background: true });
   }
-  if (turn.includes("finished while another session was open")) return "GOT THE RESULT";
+  if (turn.includes("<task-notification>")) return "GOT THE RESULT";
   return "ok";
 }
 
@@ -208,27 +208,26 @@ describe("a background agent across a session switch (real session runtime)", ()
     const fileB = runtime.session.sessionFile as string;
 
     // Not stopped at the switch, and not this session's to see.
-    expect(entriesOf(fileA).some((e) => e.customType === "subagents:record" && e.data?.id === id)).toBe(false);
+    expect(entriesOf(fileA).some((e) => e.customType === "subagents:record" && e.data?.shortId === id)).toBe(false);
     expect(registry()?.getRecord(id)).toBeUndefined();
 
     // Finishes while B is open: recorded in A for delivery, B hears nothing.
     release();
-    expect(await waitFor(() => entriesOf(fileA).some((e) => e.customType === "subagents:record" && e.data?.id === id))).toBe(true);
-    const recorded = entriesOf(fileA).find((e) => e.customType === "subagents:record" && e.data?.id === id);
+    expect(await waitFor(() => entriesOf(fileA).some((e) => e.customType === "subagents:record" && e.data?.shortId === id))).toBe(true);
+    const recorded = entriesOf(fileA).find((e) => e.customType === "subagents:record" && e.data?.shortId === id);
     expect(recorded?.data).toMatchObject({ status: "completed", result: "LONG-JOB-RESULT", pending: true });
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(runtime.session.messages.map((m) => textOf(m as { content?: unknown })).join("\n")).not.toContain("LONG-JOB-RESULT");
-    expect(parentTurns.some((turn) => turn.includes("finished while another session was open"))).toBe(false);
+    const hasResult = (turn: string) => turn.includes(`<task-id>${id}</task-id>`) && turn.includes("<result>LONG-JOB-RESULT</result>");
+    expect(parentTurns.some(hasResult)).toBe(false);
 
     // Back in A: the result is delivered, and the parent takes a turn on it.
     await runtime.switchSession(fileA);
     await runtime.session.bindExtensions({});
     expect(runtime.session.sessionFile).toBe(fileA);
-    expect(await waitFor(() => parentTurns.some((turn) => turn.includes("finished while another session was open")))).toBe(true);
-    const delivered = parentTurns.find((turn) => turn.includes("finished while another session was open")) ?? "";
-    expect(delivered).toContain("LONG-JOB-RESULT");
-    expect(delivered).toContain(`<task-id>${id}</task-id>`);
-    expect(await waitFor(() => entriesOf(fileA).some((e) => e.customType === "subagents:delivered"))).toBe(true);
+    expect(await waitFor(() => parentTurns.some(hasResult))).toBe(true);
+    expect(parentTurns.filter(hasResult)).toHaveLength(1);
+    expect(await waitFor(() => entriesOf(fileA).some(e => e.type === "custom_message" && e.customType === "subagent-notification"))).toBe(true);
     // Shown in A again, as finished.
     expect(registry()?.getRecord(id)?.status).toBe("completed");
     expect(fileB).not.toBe(fileA);
@@ -242,7 +241,7 @@ describe("a background agent across a session switch (real session runtime)", ()
     await runtime.dispose();
     runtime = undefined;
 
-    const recorded = entriesOf(fileA).filter((e) => e.customType === "subagents:record" && e.data?.id === id).at(-1);
-    expect(recorded?.data).toMatchObject({ status: "stopped", resume: expect.objectContaining({ id }) });
+    const recorded = entriesOf(fileA).filter((e) => e.customType === "subagents:record" && e.data?.shortId === id).at(-1);
+    expect(recorded?.data).toMatchObject({ status: "stopped", resume: expect.objectContaining({ shortId: id }) });
   });
 });

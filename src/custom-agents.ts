@@ -5,9 +5,10 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { BUILTIN_TOOL_NAMES, isDefaultsDisabled } from "./agent-types.js";
+import { BUILTIN_TOOL_NAMES, isDefaultsDisabled, POWERSHELL_TOOL_NAME } from "./agent-types.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { createDiscoveryCache } from "./discovery-cache.js";
+import { splitThinkingSuffix } from "./model-resolver.js";
 import type { AgentConfig, IsolationMode, MemoryScope, ThinkingLevel } from "./types.js";
 
 /**
@@ -32,8 +33,9 @@ interface ParsedAgentFile {
   displayName: string | undefined;
   color: string | undefined;
   description: string | undefined;
-  builtinToolNames: string[];
+  builtinToolNames: string[] | undefined;
   extSelectors: string[] | undefined;
+  mcpToolPatterns: string[] | undefined;
   disallowedTools: string[] | undefined;
   extensions: true | string[] | false;
   excludeExtensions: string[] | undefined;
@@ -56,14 +58,18 @@ interface ParsedAgentFile {
 }
 
 const readAgentDirectory = createDiscoveryCache(
-  (path) => readdirSync(path).filter(f => f.endsWith(".md")),
+  // Sorted: Bun returns raw directory order where Node sorts, and the order
+  // decides which file wins a name clash and how agents are listed.
+  (path) => readdirSync(path).filter(f => f.endsWith(".md")).sort(),
   64,
 );
 const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
   (path) => {
     const parsed = parseAgentFrontmatter<Record<string, unknown>>(readFileSync(path, "utf-8"));
     const fm = parsed.frontmatter;
-    const { builtinToolNames, extSelectors } = parseToolsField(fm.tools);
+    const { builtinToolNames, extSelectors, mcpToolPatterns } = parseToolsField(fm.tools);
+    const modelPin = str(fm.model);
+    const { model, thinking } = modelPin ? splitThinkingSuffix(modelPin) : { model: undefined, thinking: undefined };
     return {
       frontmatter: fm,
       body: parsed.body,
@@ -73,12 +79,19 @@ const readParsedAgent = createDiscoveryCache<ParsedAgentFile>(
       description: str(fm.description),
       builtinToolNames,
       extSelectors,
-      disallowedTools: csvListOptional(fm.disallowed_tools),
+      mcpToolPatterns,
+      // `disallowedTools` is Claude Code's spelling of the key. Each entry denies
+      // the tool with exactly that name and the pi built-in it maps to, so an
+      // extension tool named `glob` stays denied rather than becoming `find`.
+      disallowedTools: csvListOptional(fm.disallowed_tools ?? fm.disallowedTools)?.flatMap(n => [
+        ...new Set([n, normalizeToolName(n)]),
+      ]),
       extensions: inheritField(fm.extensions ?? fm.inherit_extensions),
       excludeExtensions: csvListOptional(fm.exclude_extensions),
       skills: inheritField(fm.skills ?? fm.inherit_skills),
-      model: str(fm.model),
-      thinking: str(fm.thinking) as ThinkingLevel | undefined,
+      model,
+      // An explicit `thinking:` wins over a `model: provider/id:<level>` suffix.
+      thinking: (str(fm.thinking) as ThinkingLevel | undefined) ?? thinking,
       maxTurns: nonNegativeInt(fm.max_turns),
       persistSession: fm.persist_session != null ? fm.persist_session === true : undefined,
       outputTranscript: fm.output_transcript != null ? fm.output_transcript !== false : undefined,
@@ -226,8 +239,9 @@ function loadFromDir(dir: string, agents: Map<string, AgentConfig>, source: "pro
       displayName: parsed.displayName,
       color: parsed.color,
       description: parsed.description ?? name,
-      builtinToolNames: [...parsed.builtinToolNames],
+      builtinToolNames: parsed.builtinToolNames ? [...parsed.builtinToolNames] : undefined,
       extSelectors: parsed.extSelectors ? [...parsed.extSelectors] : undefined,
+      mcpToolPatterns: parsed.mcpToolPatterns ? [...parsed.mcpToolPatterns] : undefined,
       disallowedTools: parsed.disallowedTools ? [...parsed.disallowedTools] : undefined,
       extensions: Array.isArray(parsed.extensions) ? [...parsed.extensions] : parsed.extensions,
       excludeExtensions: parsed.excludeExtensions ? [...parsed.excludeExtensions] : undefined,
@@ -324,7 +338,9 @@ function tryFastParseFrontmatter<T extends Record<string, unknown>>(
     const colon = line.indexOf(":");
     if (colon <= 0) return undefined;
     const key = line.slice(0, colon);
-    if (!SIMPLE_KEY_RE.test(key)) return undefined;
+    // A duplicate key goes to the full parser, which refuses it as pi does,
+    // rather than keeping the last value.
+    if (!SIMPLE_KEY_RE.test(key) || Object.hasOwn(frontmatter, key)) return undefined;
     const rest = line.slice(colon + 1);
     if (rest.length > 0 && rest[0] !== " " && rest[0] !== "\t") return undefined;
     const val = rest.trim();
@@ -441,31 +457,49 @@ function parseAllowedSubagents(val: unknown): "all" | string[] | undefined {
   return items.some(i => i === "*" || i.toLowerCase() === "all") ? "all" : items;
 }
 
+/** Claude Code tool names whose pi built-in is named differently. Keys are lowercase. */
+const CLAUDE_CODE_TOOL_ALIASES: Record<string, string> = { glob: "find", multiedit: "edit" };
+
 /**
- * Parse a comma-separated list field with defaults.
- * omitted → defaults; "none"/empty → []; csv → listed items.
+ * A tool name as pi spells it. Built-ins match case-insensitively, so Claude Code's
+ * `Read` and `LS` work, and a Claude Code name with a differently named pi built-in
+ * maps to it. Anything else comes back unchanged, so runAgent still warns about it.
  */
-function csvList(val: unknown, defaults: string[]): string[] {
-  if (val === undefined || val === null) return defaults;
-  return parseCsvField(val) ?? [];
+function normalizeToolName(name: string): string {
+  const lower = name.toLowerCase();
+  if (BUILTIN_TOOL_NAMES.includes(lower) || lower === POWERSHELL_TOOL_NAME) return lower;
+  return Object.hasOwn(CLAUDE_CODE_TOOL_ALIASES, lower) ? CLAUDE_CODE_TOOL_ALIASES[lower] : name;
 }
 
 /**
- * Partition the `tools:` CSV into the built-in tool allowlist and raw `ext:` selectors.
+ * Partition the `tools:` CSV into the built-in tool allowlist, raw `ext:` selectors and `mcp__` entries.
  * `*` (and the case-insensitive alias `all`, for `tools: all`) expands to all
- * built-ins; plain entries are built-in names; `ext:` entries are extension-tool
- * selectors parsed later by the runner. omitted → all built-ins, no selectors.
- * `tools:` present with only `ext:` entries → zero built-ins (use `*`).
+ * built-ins; plain entries are built-in names, in pi's or Claude Code's spelling;
+ * `ext:` entries are extension-tool selectors parsed later by the runner;
+ * `mcp__<server>__<tool>` entries (exact or `*` patterns) narrow MCP tools, as Pi's `--tools` does.
+ * omitted → undefined: all built-ins, as nothing was listed.
+ * `tools:` present with only `ext:` or `mcp__` entries → zero built-ins (use `*`).
  */
-function parseToolsField(val: unknown): { builtinToolNames: string[]; extSelectors: string[] | undefined } {
-  const entries = csvList(val, BUILTIN_TOOL_NAMES);
+function parseToolsField(val: unknown): Pick<ParsedAgentFile, "builtinToolNames" | "extSelectors" | "mcpToolPatterns"> {
+  const entries = parseCsvField(val) ?? [];
   const isWildcard = (e: string) => e === "*" || e.toLowerCase() === "all";
+  const isMcp = (e: string) => e.startsWith("mcp__");
   const hasWildcard = entries.some(isWildcard);
-  const plain = entries.filter(e => !isWildcard(e) && !e.startsWith("ext:"));
+  const plain = [
+    ...new Set(entries.filter(e => !isWildcard(e) && !e.startsWith("ext:") && !isMcp(e)).map(normalizeToolName)),
+  ];
   const extEntries = entries.filter(e => e.startsWith("ext:"));
+  // A server-level `mcp__<server>` means every tool of that server, as in Claude Code.
+  const mcpEntries = entries.filter(isMcp).map(e => {
+    const server = e.slice("mcp__".length);
+    return server && !server.includes("__") && !server.includes("*") ? `${e}__*` : e;
+  });
   return {
-    builtinToolNames: hasWildcard ? [...new Set([...BUILTIN_TOOL_NAMES, ...plain])] : plain,
+    builtinToolNames: val === undefined || val === null ? undefined
+      : hasWildcard ? [...new Set([...BUILTIN_TOOL_NAMES, ...plain])]
+      : plain,
     extSelectors: extEntries.length > 0 ? extEntries : undefined,
+    mcpToolPatterns: mcpEntries.length > 0 ? mcpEntries : undefined,
   };
 }
 
@@ -511,6 +545,5 @@ function parseIsolation(val: unknown): IsolationMode | undefined {
 function inheritField(val: unknown): true | string[] | false {
   if (val === undefined || val === null || val === true) return true;
   if (val === false || val === "none") return false;
-  const items = csvList(val, []);
-  return items.length > 0 ? items : false;
+  return parseCsvField(val) ?? false;
 }

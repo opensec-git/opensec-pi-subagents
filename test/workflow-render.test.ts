@@ -459,7 +459,7 @@ describe("size warning", () => {
       progress: [agentEntry({ index: 0, label: "a" })],
       agentCount: 40,
     });
-    expect(lines.at(-1)).toBe("  ⚠ Large workflow · /agents → Workflows to stop");
+    expect(lines.at(-1)).toBe("  ⚠ Large workflow · stop with workflow_stop or /agents → Workflows");
   });
 
   it("stays away for a small run", () => {

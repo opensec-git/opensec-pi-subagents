@@ -8,7 +8,8 @@
  * silently becomes a fresh conversation that has forgotten everything.
  */
 
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import {
   buildSessionContext,
   migrateSessionEntries,
@@ -19,6 +20,64 @@ import { extractText } from "./context.js";
 
 const HEADER_READ_BYTES = 4096;
 const TAIL_READ_BYTES = 65536;
+
+export const CONTINUATION_ENTRY = "subagents:continuation";
+
+/** Read only the appended portion. Pi's parser skips a torn final JSONL line. */
+function* appendedEntries(path: string, offset: number) {
+  const fd = openSync(path, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(TAIL_READ_BYTES);
+    const decoder = new StringDecoder("utf8");
+    let pending = "";
+    const endOffset = fstatSync(fd).size;
+    while (offset < endOffset) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, endOffset - offset), offset);
+      if (!count) break;
+      offset += count;
+      const chunk = decoder.write(buffer.subarray(0, count));
+      const end = chunk.lastIndexOf("\n") + 1;
+      if (end) {
+        yield* parseSessionEntries(pending + chunk.slice(0, end));
+        pending = chunk.slice(end);
+      } else pending += chunk;
+    }
+    yield* parseSessionEntries(pending + decoder.end());
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Pin the interrupted branch and its last nonempty assistant text independently. */
+export function interruptedCheckpoints(path: string, startLeaf?: string, offset?: number) {
+  let sessionLeafId = startLeaf;
+  let interruptedResultId: string | null = null;
+  // Older running records have only a leaf. A fresh file can also flush
+  // buffered setup entries before the prompt, including that starting leaf.
+  let atStart = !startLeaf || !!offset;
+  let prompted = false;
+  let continuation = false;
+  for (const entry of appendedEntries(path, offset ?? 0)) {
+    if (!entry || entry.type === "session" || typeof entry.id !== "string" || !entry.id) continue;
+    if (!atStart) {
+      atStart = entry.id === startLeaf;
+      continue;
+    }
+    if (sessionLeafId && entry.parentId !== sessionLeafId) break;
+    if (entry.type === "custom" && entry.customType === CONTINUATION_ENTRY) continuation = true;
+    if (entry.type === "message" && entry.message?.role === "user") {
+      if (prompted && !continuation) break;
+      prompted = true;
+      continuation = false;
+    }
+    sessionLeafId = entry.id;
+    if (prompted && entry.type === "message" && entry.message?.role === "assistant"
+      && Array.isArray(entry.message.content) && entry.message.content.some(block => block?.type === "text" && block.text?.trim())) {
+      interruptedResultId = entry.id;
+    }
+  }
+  return { sessionLeafId, interruptedResultId };
+}
 
 /** Read up to `maxBytes` from the start of a file without reading the whole file. */
 function readFileHead(path: string, maxBytes: number): string {
@@ -74,9 +133,9 @@ export function sessionFileProblem(path: string): string | undefined {
 
 /** What an agent's saved session says about how its last run ended. */
 export interface SavedResult {
-  /** Text of the last assistant message that has any; "" when none does. */
+  /** Text of the last assistant message with text since the latest user prompt; "" when none does. */
   text: string;
-  /** The provider error the final assistant message stopped on, if it did. */
+  /** The provider error the last run's final assistant message stopped on, if it did. */
   error?: string;
   /** `provider/id` the session last ran on, when it records one. */
   model?: string;
@@ -90,7 +149,7 @@ export interface SavedResult {
  * full `buildSessionContext` parser whenever anything non-linear or incomplete
  * is seen in the tail window.
  */
-function tryReadSavedResultFromTail(path: string, size: number): SavedResult | string | undefined {
+function tryReadSavedResultFromTail(path: string, size: number, leafId?: string): SavedResult | string | undefined {
   const fd = openSync(path, "r");
   try {
     const headBuf = Buffer.allocUnsafe(Math.min(size, HEADER_READ_BYTES));
@@ -114,7 +173,9 @@ function tryReadSavedResultFromTail(path: string, size: number): SavedResult | s
     const result: SavedResult = { text: "" };
     let foundText = false;
     let sawFinalAssistant = false;
-    let expectedParentId: string | null | undefined;
+    // The last run starts at the last user prompt: nothing before it is its answer.
+    let pastLastPrompt = false;
+    let expectedParentId: string | null | undefined = leafId;
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i].trim();
       if (!line) continue;
@@ -148,15 +209,17 @@ function tryReadSavedResultFromTail(path: string, size: number): SavedResult | s
           provider?: string;
           model?: string;
         } | undefined;
+        // Never borrow output from an earlier invocation after an empty resume.
+        if (message?.role === "user") pastLastPrompt = true;
         if (message?.role === "assistant") {
           if (!result.model && typeof message.provider === "string" && typeof message.model === "string") {
             result.model = `${message.provider}/${message.model}`;
           }
-          if (!sawFinalAssistant && message.stopReason === "error") {
+          if (!sawFinalAssistant && !pastLastPrompt && message.stopReason === "error") {
             result.error = message.errorMessage?.trim() || "provider error with no output";
           }
           sawFinalAssistant = true;
-          if (!foundText) {
+          if (!foundText && !pastLastPrompt) {
             const text = extractText(message.content as never).trim();
             if (text) {
               result.text = text;
@@ -165,7 +228,7 @@ function tryReadSavedResultFromTail(path: string, size: number): SavedResult | s
           }
         }
       }
-      if (foundText && result.model && result.thinking) {
+      if ((foundText || pastLastPrompt) && result.model && result.thinking) {
         return result;
       }
     }
@@ -181,25 +244,27 @@ function tryReadSavedResultFromTail(path: string, size: number): SavedResult | s
  * opened through a SessionManager, which writes a header into an empty one.
  * Returns why it cannot be read instead, as `sessionFileProblem` words it.
  */
-export function readSavedResult(path: string): SavedResult | string {
+export function readSavedResult(path: string, leafId?: string): SavedResult | string {
   if (!existsSync(path)) return `its session file is gone (${path})`;
   try {
     const size = statSync(path).size;
     if (size > TAIL_READ_BYTES) {
-      const fast = tryReadSavedResultFromTail(path, size);
+      const fast = tryReadSavedResultFromTail(path, size, leafId);
       if (fast !== undefined) return fast;
     }
     const fileEntries = parseSessionEntries(readFileSync(path, "utf-8"));
     if (fileEntries[0]?.type !== "session") return `its session file is not a pi session (${path})`;
     migrateSessionEntries(fileEntries);
     const entries = fileEntries.filter((entry): entry is SessionEntry => entry.type !== "session");
-    const context = buildSessionContext(entries);
+    if (leafId && !entries.some(entry => entry.id === leafId)) return "its saved checkpoint is missing";
+    const context = buildSessionContext(entries, leafId);
     const result: SavedResult = { text: "" };
     if (context.model) result.model = `${context.model.provider}/${context.model.modelId}`;
     if (context.thinkingLevel) result.thinking = context.thinkingLevel;
     let final = true;
     for (let i = context.messages.length - 1; i >= 0; i--) {
       const message = context.messages[i];
+      if (message.role === "user") break;
       if (message.role !== "assistant") continue;
       if (final && message.stopReason === "error") result.error = message.errorMessage?.trim() || "provider error with no output";
       final = false;

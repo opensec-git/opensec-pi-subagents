@@ -19,6 +19,7 @@ import { existsSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import { type AgentSession, type ExtensionAPI, type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import { AgentReferences, validShortId } from "./agent-references.js";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { extractText } from "./context.js";
@@ -26,10 +27,10 @@ import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
 import { sessionFileProblem } from "./session-file.js";
 import { sessionFileOf, snapshotContext } from "./session-handoff.js";
-import type { AgentInvocation, AgentRecord, AgentResumeState, AgentTombstone, IsolationMode, MentionResolution, StopCause, SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentConfig, AgentInvocation, AgentRecord, AgentResumeState, AgentTombstone, IsolationMode, MentionResolution, StopCause, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
-import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, restoreWorktree } from "./worktree.js";
+import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, restoreWorktree, type WorktreeInfo } from "./worktree.js";
 
 export type OnAgentComplete = (record: AgentRecord) => void;
 export type OnAgentStart = (record: AgentRecord) => void;
@@ -52,6 +53,8 @@ export type OnAgentSteer = (record: AgentRecord, message: string) => void;
 export interface ManagerObservers {
   onComplete?: OnAgentComplete;
   onStart?: OnAgentStart;
+  onReference?: OnAgentStart;
+  onQueued?: OnAgentStart;
   /** A fresh run's session exists: `record.sessionFile` is set (resumed runs already have it at `onStart`). */
   onSession?: OnAgentStart;
   onCompact?: OnAgentCompact;
@@ -246,6 +249,7 @@ interface SpawnOptions {
    * the type's CURRENT config.
    */
   resumeSessionFile?: string;
+  resumeLeafId?: string;
   /**
    * Take an evicted agent's names back verbatim instead of allocating fresh
    * ones, so a resumed conversation keeps the handle the user just typed —
@@ -257,7 +261,7 @@ interface SpawnOptions {
    * duplicate a live agent's name and make `resolveMention` ambiguous, so
    * `spawnTopLevel` strips it from anything a caller sends.
    */
-  reclaim?: { handle: string; alias?: string };
+  reclaim?: { handle: string; alias?: string; shortId?: string };
   /**
    * Reopen under this id instead of a fresh one, so an evicted agent the model
    * resumes by id keeps that id. Internal, like `reclaim`: only the manager's
@@ -317,6 +321,8 @@ interface SpawnOptions {
    * compiled schema. Set only by the workflow host, for `agent({ schema })`.
    */
   structuredOutput?: CompiledSchema;
+  /** The agent's definition when the caller resolved `type` in its own registry (nested delegation). */
+  agentConfig?: AgentConfig;
   /** Isolation mode — "worktree" creates a temp git worktree for the agent. */
   isolation?: IsolationMode;
   /**
@@ -392,6 +398,9 @@ interface SpawnOptions {
 }
 
 interface ResumeOptions {
+  description?: string;
+  /** Looks up the definition of an evicted agent's type, for a caller with its own registry (nested delegation). */
+  agentConfigFor?: (type: string) => AgentConfig | undefined;
   /**
    * Run the resumed turn detached in the background: return immediately with
    * the record still "running" (or "queued" at the concurrency limit) and
@@ -709,11 +718,14 @@ export function resumeStateOf(record: AgentRecord): AgentResumeState | undefined
     type: record.type,
     description: record.description,
     sessionFile: record.sessionFile,
+    sessionLeafId: record.session?.sessionManager?.getLeafId?.() ?? undefined,
     completedAt: record.completedAt ?? Date.now(),
     status: record.status,
     stopCause: record.status === "stopped" ? record.stopCause : undefined,
     handle: record.handle,
     alias: record.alias,
+    shortId: record.shortId,
+    ownerSession: record.ownerSession,
     parentAgentId: record.parentAgentId,
     workflowId: record.workflowId,
     depth: record.depth,
@@ -756,7 +768,7 @@ export function resumeStatesFromEntries(entries: readonly unknown[]): AgentResum
       typeof state?.id !== "string" || typeof state.type !== "string"
       || typeof state.sessionFile !== "string" || typeof state.description !== "string"
     ) continue;
-    out.push({ ...state, completedAt: typeof state.completedAt === "number" ? state.completedAt : 0 } as AgentResumeState);
+    out.push({ ...state, shortId: validShortId(state.shortId), completedAt: typeof state.completedAt === "number" ? state.completedAt : 0 } as AgentResumeState);
   }
   return out;
 }
@@ -769,6 +781,9 @@ export class AgentManager {
   private cleanupInterval: ReturnType<typeof setInterval>;
   private onComplete?: OnAgentComplete;
   private onStart?: OnAgentStart;
+  private onReference?: OnAgentStart;
+  private onQueued?: OnAgentStart;
+  readonly references = new AgentReferences();
   private onSession?: OnAgentStart;
   private onCompact?: OnAgentCompact;
   private onUsage?: OnAgentUsage;
@@ -884,6 +899,8 @@ export class AgentManager {
   setObservers(observers: ManagerObservers): void {
     this.onComplete = observers.onComplete;
     this.onStart = observers.onStart;
+    this.onReference = observers.onReference;
+    this.onQueued = observers.onQueued;
     this.onSession = observers.onSession;
     this.onCompact = observers.onCompact;
     this.onUsage = observers.onUsage;
@@ -935,8 +952,10 @@ export class AgentManager {
   }
 
   private trackRecordInserted(record: AgentRecord): void {
+    this.addTakenHandle(record.id.toLowerCase());
     this.addTakenHandle(record.handle);
     this.addTakenHandle(record.alias);
+    this.addTakenHandle(record.shortId);
     if (record.parentAgentId !== undefined) {
       let set = this.childrenByParent.get(record.parentAgentId);
       if (!set) {
@@ -949,8 +968,10 @@ export class AgentManager {
   }
 
   private trackRecordRemoved(record: AgentRecord): void {
+    this.removeTakenHandle(record.id.toLowerCase());
     this.removeTakenHandle(record.handle);
     this.removeTakenHandle(record.alias);
+    this.removeTakenHandle(record.shortId);
     if (record.parentAgentId !== undefined) {
       const set = this.childrenByParent.get(record.parentAgentId);
       if (set) {
@@ -964,14 +985,18 @@ export class AgentManager {
   private setTombstoneEntry(state: AgentResumeState): void {
     const prev = this.tombstones.get(state.id);
     if (prev) {
+      this.removeTakenHandle(prev.id.toLowerCase());
       this.removeTakenHandle(prev.handle);
       this.removeTakenHandle(prev.alias);
+      this.removeTakenHandle(prev.shortId);
       if (isTopLevelAgent(prev)) this.topLevelTombstoneCount--;
       else this.ownedTombstoneCount--;
     }
     this.tombstones.set(state.id, state);
+    this.addTakenHandle(state.id.toLowerCase());
     this.addTakenHandle(state.handle);
     this.addTakenHandle(state.alias);
+    this.addTakenHandle(state.shortId);
     if (isTopLevelAgent(state)) this.topLevelTombstoneCount++;
     else this.ownedTombstoneCount++;
   }
@@ -980,8 +1005,10 @@ export class AgentManager {
     const prev = this.tombstones.get(id);
     if (!prev) return false;
     this.tombstones.delete(id);
+    this.removeTakenHandle(prev.id.toLowerCase());
     this.removeTakenHandle(prev.handle);
     this.removeTakenHandle(prev.alias);
+    this.removeTakenHandle(prev.shortId);
     if (isTopLevelAgent(prev)) this.topLevelTombstoneCount--;
     else this.ownedTombstoneCount--;
     return true;
@@ -1100,6 +1127,7 @@ export class AgentManager {
         }
       }
     };
+    const leafId = session.sessionManager?.getLeafId?.();
     const stub = {
       get messages(): AgentSession["messages"] {
         if (cachedMessages !== undefined) return cachedMessages;
@@ -1118,7 +1146,7 @@ export class AgentManager {
       isStreaming: false,
       subscribe: () => () => {},
       getToolDefinition: () => undefined,
-      sessionManager: { getSessionFile: () => sessionFile },
+      sessionManager: { getSessionFile: () => sessionFile, getLeafId: () => leafId },
       ...(stats !== undefined ? { getSessionStats: () => stats } : {}),
       ...(contextUsage !== undefined ? { getContextUsage: () => contextUsage } : {}),
     };
@@ -1130,7 +1158,7 @@ export class AgentManager {
   }
 
   /** Whether resuming must reopen the conversation from its file: the live session is gone or stuck. */
-  private needsReopen(record: AgentRecord): boolean {
+  needsReopen(record: AgentRecord): boolean {
     return this.released.has(record) || record.session?.isStreaming === true;
   }
 
@@ -1208,6 +1236,16 @@ export class AgentManager {
     if (!run || run.settled || run.graceTimer) return;
     run.graceTimer = setTimeout(() => { void this.abandonRun(run); }, this.stopGraceMs);
     (run.graceTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * The run has ended on its own; what is left is its settle (committing the
+   * worktree), not a tool ignoring the stop. Abandoning it now would run that
+   * cleanup a second time beside the first and report a stop it honoured.
+   */
+  private endStopGrace(run: LiveRun): void {
+    if (run.graceTimer) clearTimeout(run.graceTimer);
+    run.graceTimer = undefined;
   }
 
   /**
@@ -1311,6 +1349,10 @@ export class AgentManager {
     if (options.reuseId !== undefined && this.agents.has(options.reuseId)) {
       throw new Error(`Agent ${options.reuseId} is already loaded.`);
     }
+    const ownerSession = options.parentAgentId !== undefined
+      ? this.agents.get(options.parentAgentId)?.ownerSession
+      : sessionFileOf(ctx);
+    const issued = this.references.reserved(ownerSession);
     const id = options.reuseId ?? randomUUID().slice(0, 17);
     const abortController = new AbortController();
     const record: AgentRecord = {
@@ -1323,11 +1365,12 @@ export class AgentManager {
         ? undefined
         // A reclaimed handle is used as-is: it belongs to the conversation this
         // spawn is reopening, and re-deriving it would lose the numbering.
-        : options.reclaim?.handle ?? assignHandle(handleBase(type), this.takenHandles()),
+        : options.reclaim?.handle ?? assignHandle(handleBase(type), this.takenHandles(), issued),
       description: options.description,
       // Reclaimed here, or filled in below from `name` — in which case it must
       // see the handle this record just took, since both come out of the same
       // namespace.
+      shortId: isTopLevelAgent(options) ? options.reclaim?.shortId : undefined,
       alias: isTopLevelAgent(options) ? options.reclaim?.alias : undefined,
       // Overwritten below when the spawn is actually queued; a foreground spawn
       // that queues flips to "queued" there rather than being guessed at here,
@@ -1358,9 +1401,7 @@ export class AgentManager {
       isolated: options.isolated,
       // An owned child belongs where its root does: its ctx is its parent
       // agent's own session, not the user's.
-      ownerSession: options.parentAgentId !== undefined
-        ? this.agents.get(options.parentAgentId)?.ownerSession
-        : sessionFileOf(ctx),
+      ownerSession,
     };
     this.agents.set(id, record);
     this.trackRecordInserted(record);
@@ -1368,8 +1409,15 @@ export class AgentManager {
     // handle — a spawn named after its own type gets `explore-2`, not a
     // duplicate `explore` that would make resolution ambiguous.
     if (record.handle !== undefined && record.alias === undefined && options.name !== undefined) {
-      record.alias = assignHandle(handleBase(options.name), this.takenHandles());
+      record.alias = assignHandle(handleBase(options.name), this.takenHandles(), issued);
       this.addTakenHandle(record.alias);
+    }
+
+    // Claim synchronously before the background queue can return an id.
+    if (record.handle !== undefined && !options.reuseId) {
+      record.shortId = this.references.allocate(options.name, record.ownerSession, this.takenHandles());
+      this.addTakenHandle(record.shortId);
+      this.onReference?.(record);
     }
 
     const args: SpawnArgs = { pi, ctx, type, prompt, options };
@@ -1392,6 +1440,7 @@ export class AgentManager {
         start: () => this.launch(id, record, args, pool),
         release: () => release(),
       });
+      this.onQueued?.(record);
       options.onQueued?.(id, pos);
       return id;
     }
@@ -1547,6 +1596,7 @@ export class AgentManager {
     const pool = this.poolFor(record);
     record.status = "running";
     record.startedAt = Date.now();
+    this.invalidateAgentCaches();
     record.startGate = undefined;
     record.cwd = customCwd;
     record.baseCwd = baseCwd;
@@ -1559,12 +1609,15 @@ export class AgentManager {
         record.status = "stopped";
         record.completedAt = Date.now();
       }
+      this.endStopGrace(run);
       // Free the slot before the git cleanup, so the queue need not wait on it.
       this.releaseRunSlot(run);
       this.drainQueue();
       try {
         record.worktreeResult = await svc.cleanupWorktree(pi, baseCwd, wt, options.description);
       } catch { /* best effort */ }
+      // An inline caller returns the stopped record itself, as on every other foreground settle.
+      if (record.isBackground === false) record.resultConsumed = true;
       this.endRun(run);
     };
 
@@ -1582,24 +1635,27 @@ export class AgentManager {
     // worktree it ran in comes back through `restoreWorktree` below.
     const isolation = options.workflowId !== undefined || options.resumeSessionFile !== undefined
       ? options.isolation
-      : svc.getAgentConfig(type)?.isolation ?? options.isolation;
+      : (options.agentConfig ?? svc.getAgentConfig(type))?.isolation ?? options.isolation;
     let worktreeCwd: string | undefined;
     // What an earlier run of a reopened agent left on its branch. A resumed
     // run that changes nothing keeps reporting that, not "no changes".
-    const priorWorktreeResult = options.restoreWorktree?.prior;
+    let priorResult = options.restoreWorktree?.prior;
     if (options.restoreWorktree) {
       if (!svc.isWorktreeIsolationEnabled()) {
         this.discardRun(run);
-        throw new Error(`Cannot resume agent ${id}: it ran in a git worktree, and worktree isolation is turned off in this project.`);
+        throw new Error(`Cannot resume agent ${record.shortId ?? id}: it ran in a git worktree, and worktree isolation is turned off in this project.`);
       }
-      const wt = { ...options.restoreWorktree.worktree };
-      const error = await svc.restoreWorktree(pi, baseCwd, wt, priorWorktreeResult);
+      const wt: WorktreeInfo = { ...options.restoreWorktree.worktree };
+      const error = await svc.restoreWorktree(pi, baseCwd, wt, priorResult);
       if (error) {
         this.discardRun(run);
-        throw new Error(`Cannot resume agent ${id} in its git worktree: ${error}. Nothing was run.`);
+        throw new Error(`Cannot resume agent ${record.shortId ?? id} in its git worktree: ${error}. Nothing was run.`);
       }
+      const { recovered } = wt;
+      delete wt.recovered;
+      priorResult = recovered ?? priorResult;
       record.worktree = wt;
-      record.worktreeResult = priorWorktreeResult;
+      record.worktreeResult = priorResult;
       worktreeCwd = customCwd !== undefined ? wt.workPath : wt.path;
       this.worktreeRepos.add(baseCwd);
       if (record.status !== "running" || options.signal?.aborted) {
@@ -1664,7 +1720,10 @@ export class AgentManager {
       inheritContext: options.inheritContext,
       thinkingLevel: options.thinkingLevel,
       structuredOutput: options.structuredOutput,
+      agentConfig: options.agentConfig,
       resumeSessionFile: options.resumeSessionFile,
+      resumeLeafId: options.resumeLeafId,
+      onDetachedPrompt: pending => this.trackExecution(record, pending),
       nested: options.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,
       // Worktree wins for the working dir (the agent must run in the copy —
@@ -1736,6 +1795,7 @@ export class AgentManager {
         // Abandoned after a stop it ignored: the record was settled without
         // this run, and may already belong to a newer one.
         if (run.abandoned) return responseText;
+        this.endStopGrace(run);
         record.maxTurns = maxTurns;
         record.modelNote ??= modelNote;
         // Don't overwrite status if externally stopped via abort()
@@ -1775,7 +1835,7 @@ export class AgentManager {
           // committed and while its tree still exists; what it changes is
           // discarded, so a gate's output never lands on the branch.
           const wtResult = await svc.cleanupWorktree(pi, baseCwd, record.worktree, options.description, options.onBeforeWorktreeCleanup);
-          record.worktreeResult = wtResult.hasChanges || !priorWorktreeResult ? wtResult : priorWorktreeResult;
+          record.worktreeResult = wtResult.hasChanges || !priorResult ? wtResult : priorResult;
           // Appended to the prose only. A structured child's caller parses
           // `structuredJson`, which stays untouched — but `result` is also
           // what a human reads, so the note still belongs on it.
@@ -1791,6 +1851,7 @@ export class AgentManager {
       })
       .catch(async (err) => {
         if (run.abandoned) return "";
+        this.endStopGrace(run);
         // Don't overwrite status if externally stopped via abort()
         if (record.status !== "stopped") {
           record.status = "error";
@@ -1812,7 +1873,7 @@ export class AgentManager {
         if (record.worktree) {
           try {
             const wtResult = await svc.cleanupWorktree(pi, baseCwd, record.worktree, options.description);
-            record.worktreeResult = wtResult.hasChanges || !priorWorktreeResult ? wtResult : priorWorktreeResult;
+            record.worktreeResult = wtResult.hasChanges || !priorResult ? wtResult : priorResult;
             // A failed run can still have changed files: say where they went,
             // on the error every failure surface shows.
             const note = worktreeNote(record.worktreeResult, baseCwd, customCwd !== undefined);
@@ -1839,7 +1900,7 @@ export class AgentManager {
       if (record.worktree) {
         try {
           const wtResult = await svc.cleanupWorktree(pi, baseCwd, record.worktree, options.description);
-          record.worktreeResult = wtResult.hasChanges || !priorWorktreeResult ? wtResult : priorWorktreeResult;
+          record.worktreeResult = wtResult.hasChanges || !priorResult ? wtResult : priorResult;
           const note = worktreeNote(record.worktreeResult, baseCwd, customCwd !== undefined);
           if (note) record.result = (record.result ?? "") + note;
         } catch { /* ignore cleanup errors */ }
@@ -1862,7 +1923,8 @@ export class AgentManager {
   }
 
   /**
-   * Stop the nested children a settled parent owns. Nested records are hidden
+   * Stop nested work left behind by a failed, stopped or turn-limited
+   * parent. A normal run drains its children first. Nested records are hidden
    * from the UI and only their owner can consume them, so a child outliving its
    * parent would burn tokens unseen with no way to reach it. Grandchildren are
    * covered transitively — each abort lands in that child's own settle path.
@@ -1876,6 +1938,23 @@ export class AgentManager {
     for (const id of [...children]) {
       this.abort(id, cause);
     }
+  }
+
+  /** Inspect only this parent's children. Wait for final cleanup even after a stop. */
+  childRuns(parentId: string): { settled: AgentRecord[]; pending: Promise<void>[] } {
+    const settled: AgentRecord[] = [];
+    const pending: Promise<void>[] = [];
+    for (const id of this.childrenByParent.get(parentId) ?? []) {
+      const child = this.agents.get(id);
+      if (!child) continue;
+      const startup = this.startups.get(id);
+      const run = this.runs.get(id);
+      if (startup) pending.push(startup.catch(() => {}));
+      else if (run) pending.push(run.done);
+      else if (isBusy(child) && child.promise) pending.push(child.promise.then(() => {}, () => {}));
+      else settled.push(child);
+    }
+    return { settled, pending };
   }
 
   private queueFor(pool: Pool) {
@@ -2038,14 +2117,16 @@ export class AgentManager {
     signal?: AbortSignal,
     options?: ResumeOptions,
   ): Promise<AgentRecord | undefined> {
+    id = id.trim().replace(/^@/, "");
     const record = this.agents.get(id);
     // Evicted: reopen its conversation from the session file, as `@handle`
     // does, so the model can resume an agent for as long as that file exists
     // — not only in the ten minutes its record stays in memory.
     if (!record) {
-      const entry = this.tombstones.get(id);
+      const entry = this.findTombstone(id);
       return entry ? this.reopen(entry, prompt, signal, options) : undefined;
     }
+    if (isTopLevelAgent(record) && !this.isVisible(record)) return undefined;
     if (!record.session) return undefined;
     if (isBusy(record)) return undefined;
 
@@ -2055,9 +2136,10 @@ export class AgentManager {
     // "Agent is already processing", or lets the old settle path overwrite the
     // new run's status, append its worktree note to the new result and remove
     // the worktree under it. Wait for it, then check again: another resume may
-    // have claimed the record meanwhile.
+    // have claimed the record meanwhile — or reopened the agent, replacing the
+    // record with a new one that this resume must not remove and reopen again.
     await this.waitForSettle(record);
-    if (isBusy(record)) return undefined;
+    if (this.agents.get(id) !== record || isBusy(record) || (isTopLevelAgent(record) && !this.isVisible(record))) return undefined;
 
     // Its last run settled, but the session is still inside it: a tool that
     // ignored the stop (the run was abandoned) or the watchdog. Prompting it
@@ -2070,7 +2152,7 @@ export class AgentManager {
       const state = resumeStateOf(record);
       if (!state) {
         throw new Error(
-          `Cannot resume agent ${id}: its last run is stuck in a tool call that ignored the stop request, `
+          `Cannot resume agent ${record.shortId ?? id}: its last run is stuck in a tool call that ignored the stop request, `
           + "and it has no saved session to reopen.",
         );
       }
@@ -2101,10 +2183,15 @@ export class AgentManager {
         record.status = before.status;
         record.completedAt = before.completedAt;
       }
+      // Nothing ran: the session goes back to being released on schedule.
+      this.scheduleRelease(record);
       throw err;
     }
     // Stopped while it was being prepared.
     if (record.status !== "queued") return record;
+    record.structuredJson = undefined;
+    record.structuredRetried = undefined;
+    if (options?.description) record.description = options.description;
     options?.onRecord?.(record);
 
     // Background resume: settle asynchronously and notify on completion exactly
@@ -2129,6 +2216,8 @@ export class AgentManager {
       record.stopCause = undefined;
       record.completedAt = undefined;
       record.status = "queued";
+      record.startedAt = Date.now();
+      this.invalidateAgentCaches();
 
       const start = () => this.startResume(id, record, prompt, signal, options);
       if (occupiesPoolSlot(record) && !this.poolHasRoom("background")) {
@@ -2137,6 +2226,7 @@ export class AgentManager {
         // queue is shared with spawns, whose startup is async, so entries are
         // promise-shaped even though a resume starts synchronously; failures
         // land on the record here, since drainQueue no longer catches.
+        this.onQueued?.(record);
         this.enqueue({
           id,
           pool: "background",
@@ -2164,6 +2254,7 @@ export class AgentManager {
     record.resultConsumed = true;
     record.status = "running";
     record.startedAt = Date.now();
+    this.invalidateAgentCaches();
     record.completedAt = undefined;
     record.result = undefined;
     record.error = undefined;
@@ -2181,9 +2272,12 @@ export class AgentManager {
     const promise = (async () => {
       try {
         try { this.onStart?.(record); } catch { /* a start observer must not fail the run */ }
+        try { options?.onStarted?.(); } catch { /* ignore caller wiring errors */ }
         if (signal?.aborted) this.abort(id);
         else signal?.addEventListener("abort", onParentAbort, { once: true });
         const { text, failure, aborted, steered } = abortController.signal.aborted ? { text: "" } : await this.svc().resumeAgent(session, prompt, {
+          children: { manager: this, parentAgentId: id },
+          onDetachedPrompt: pending => this.trackExecution(record, pending),
           maxTurns: options?.maxTurns ?? record.maxTurns,
           onTurnEnd: options?.onTurnEnd,
           onToolActivity: (activity) => {
@@ -2216,6 +2310,7 @@ export class AgentManager {
         salvagePartial(record, runStart);
       }
       signal?.removeEventListener("abort", onParentAbort);
+      this.endStopGrace(run);
       this.abortOwnedChildren(id);
       await this.finishResumedWorktree(record);
       // Completion observers never replace the inline result: endRun guards them.
@@ -2257,16 +2352,16 @@ export class AgentManager {
     const pi = options?.pi ?? this.pi;
     const ctx = options?.ctx;
     if (!pi || !ctx) {
-      throw new Error(`Agent ${entry.id} has finished and is no longer in memory, and it cannot be reopened from here.`);
+      throw new Error(`Agent ${entry.shortId ?? entry.id} has finished and is no longer in memory, and it cannot be reopened from here.`);
     }
     const problem = this.svc().sessionFileProblem(entry.sessionFile);
     if (problem) {
       // Gone for good: a row that can only ever fail is worse than none.
       if (!existsSync(entry.sessionFile)) this.deleteTombstoneEntry(entry.id);
-      throw new Error(`Cannot resume agent ${entry.id}: ${problem}.`);
+      throw new Error(`Cannot resume agent ${entry.shortId ?? entry.id}: ${problem}.`);
     }
     const typeProblem = options?.checkType?.(entry.type);
-    if (typeProblem) throw new Error(`Cannot resume agent ${entry.id}: ${typeProblem}`);
+    if (typeProblem) throw new Error(`Cannot resume agent ${entry.shortId ?? entry.id}: ${typeProblem}`);
 
     // The model the session ran on, when this session can still reach it;
     // otherwise the type's/parent's, as for a fresh spawn.
@@ -2279,14 +2374,16 @@ export class AgentManager {
     const cwd = entry.cwd ?? (entry.baseCwd !== undefined && entry.baseCwd !== ctx.cwd ? entry.baseCwd : undefined);
 
     const spawnOptions: SpawnOptions = {
-      description: entry.description,
+      description: options?.description || entry.description,
       reuseId: entry.id,
       carry,
-      reclaim: entry.handle !== undefined ? { handle: entry.handle, alias: entry.alias } : undefined,
+      reclaim: entry.handle !== undefined ? { handle: entry.handle, alias: entry.alias, shortId: entry.shortId } : undefined,
       resumeSessionFile: entry.sessionFile,
+      resumeLeafId: entry.sessionLeafId,
       model,
       maxTurns: options?.maxTurns ?? entry.maxTurns,
       isolated: entry.isolated,
+      agentConfig: options?.agentConfigFor?.(entry.type),
       cwd,
       restoreWorktree: entry.worktree ? { worktree: entry.worktree, prior: entry.worktreeResult } : undefined,
       parentAgentId: entry.parentAgentId,
@@ -2317,7 +2414,7 @@ export class AgentManager {
       // gone) rejects here and drops the record; the tombstone stays.
       await this.awaitStartup(newId);
       const rec = this.agents.get(newId);
-      if (!rec) throw new Error(`Agent ${entry.id} could not be reopened.`);
+      if (!rec) throw new Error(`Agent ${entry.shortId ?? entry.id} could not be reopened.`);
       return rec;
     }
     const { record } = await this.spawnAndWait(pi, ctx, entry.type, prompt, { ...spawnOptions, signal });
@@ -2338,7 +2435,7 @@ export class AgentManager {
     if (worktree?.path && !existsSync(worktree.path)) {
       if (!this.svc().isWorktreeIsolationEnabled()) {
         throw new Error(
-          `Cannot resume agent ${record.id}: it ran in a git worktree, and worktree isolation is turned off in this project.`,
+          `Cannot resume agent ${record.shortId ?? record.id}: it ran in a git worktree, and worktree isolation is turned off in this project.`,
         );
       }
       const pi = options?.pi ?? this.pi;
@@ -2347,7 +2444,7 @@ export class AgentManager {
         ? await this.svc().restoreWorktree(pi, repo, worktree, record.worktreeResult)
         : "the repository it ran in is unknown";
       if (error) {
-        throw new Error(`Cannot resume agent ${record.id} in its git worktree: ${error}. Nothing was run.`);
+        throw new Error(`Cannot resume agent ${record.shortId ?? record.id} in its git worktree: ${error}. Nothing was run.`);
       }
       if (repo) this.worktreeRepos.add(repo);
     }
@@ -2398,6 +2495,7 @@ export class AgentManager {
 
     record.status = "running";
     record.startedAt = Date.now();
+    this.invalidateAgentCaches();
     const runStart = messageCount(record.session);
     recordRunModel(record, record.session);
     const run = this.beginRun(id, record, occupiesPoolSlot(record) ? "background" : undefined);
@@ -2441,11 +2539,14 @@ export class AgentManager {
     };
     run.onAbandon = windDown;
     const settle = async () => {
+      this.endStopGrace(run);
       await windDown();
       this.endRun(run);
     };
 
     const promise = this.svc().resumeAgent(record.session, prompt, {
+      onDetachedPrompt: pending => this.trackExecution(record, pending),
+      children: { manager: this, parentAgentId: id },
       maxTurns: options.maxTurns ?? record.maxTurns,
       onTurnEnd: options.onTurnEnd,
       onToolActivity: (activity) => {
@@ -2519,39 +2620,43 @@ export class AgentManager {
   }
 
   /**
-   * Resolve an `@name` from the prompt. Matches a top-level agent's handle
-   * case-insensitively, preferring one that can still be steered and otherwise
-   * the most recently started (which is the one a resume should continue), then
-   * falls back to an exact agent id so `@<agentId>` works too.
+   * Exact ids win over handles and aliases, including after eviction.
+   * Among names, prefer an active agent and then the most recent run.
    */
   resolveMention(name: string): MentionResolution | undefined {
+    name = name.trim().replace(/^@/, "");
+    const byId = this.agents.get(name);
+    if (byId) return isTopLevelAgent(byId) && this.isVisible(byId) ? { kind: "live", record: byId } : undefined;
+    const saved = this.tombstones.get(name);
+    if (saved) return isTopLevelTombstone(saved) && this.isVisible(saved) ? { kind: "tombstone", entry: saved } : undefined;
     const wanted = name.toLowerCase();
     let fallback: AgentRecord | undefined;
     for (const record of this.agents.values()) {
-      if (record.parentAgentId !== undefined || !this.isVisible(record)) continue;
+      if (!isTopLevelAgent(record) || !this.isVisible(record)) continue;
       // Handle and alias share one namespace, so at most one agent answers a
       // name and it makes no difference which of the two matched.
-      if (record.handle?.toLowerCase() !== wanted && record.alias?.toLowerCase() !== wanted) continue;
+      if (record.shortId !== wanted && record.handle?.toLowerCase() !== wanted && record.alias?.toLowerCase() !== wanted) continue;
       if (record.status === "running" || record.status === "queued") return { kind: "live", record };
       if (!fallback || record.startedAt > fallback.startedAt) fallback = record;
     }
     if (fallback) return { kind: "live", record: fallback };
-    const byId = this.agents.get(name);
-    if (byId?.parentAgentId === undefined && byId !== undefined && this.isVisible(byId)) return { kind: "live", record: byId };
-    // Only once nothing live answers: a tombstone is a conversation to reopen,
-    // and reopening one while its record still exists would fork the session.
     for (const entry of this.tombstones.values()) {
-      if (!isTopLevelTombstone(entry)) continue;
-      if (entry.handle.toLowerCase() === wanted || entry.alias?.toLowerCase() === wanted || entry.id === name) {
+      if (!isTopLevelTombstone(entry) || !this.isVisible(entry)) continue;
+      if (entry.shortId === wanted || entry.handle.toLowerCase() === wanted || entry.alias?.toLowerCase() === wanted) {
         return { kind: "tombstone", entry };
       }
     }
     return undefined;
   }
 
-  /** The resume state of an evicted agent, by id. */
+  /**
+   * The resume state of an evicted agent, by id, whichever session it belongs
+   * to: an owner's nested tools and the workflow host reach their children by
+   * id. Top-level surfaces check {@link isVisible} on it.
+   */
   findTombstone(id: string): AgentResumeState | undefined {
-    return this.tombstones.get(id);
+    const entry = this.tombstones.get(id.trim().replace(/^@/, ""));
+    return entry && this.isVisible(entry) ? entry : undefined;
   }
 
   /**
@@ -2570,9 +2675,9 @@ export class AgentManager {
     }
   }
 
-  /** Evicted top-level agents whose conversation can still be reopened, newest first. */
+  /** Evicted top-level agents of the session the surfaces show whose conversation can still be reopened, newest first. */
   listTombstones(): AgentTombstone[] {
-    return [...this.tombstones.values()].filter(isTopLevelTombstone).sort((a, b) => b.completedAt - a.completedAt);
+    return [...this.tombstones.values()].filter(isTopLevelTombstone).filter(entry => this.isVisible(entry)).sort((a, b) => b.completedAt - a.completedAt);
   }
 
   /** Read-only cached view of visible agents, newest first (do not mutate). */
@@ -2645,10 +2750,14 @@ export class AgentManager {
     record.completedAt = Date.now();
     if (record.isBackground === false) record.resultConsumed = true;
     this.notifyComplete(record);
+    // A resume stopped before it ran leaves a finished session to release again.
+    this.scheduleRelease(record);
   }
 
   /** Dispose a record's session and remove it from the map. */
   private removeRecord(id: string, record: AgentRecord): void {
+    // A stale caller must not take a newer record of the same agent with it.
+    if (this.agents.get(id) !== record) return;
     this.tombstone(record);
     this.cancelRelease(record);
     // Already shut down and disposed: once is all a session's extensions get.
@@ -2715,10 +2824,12 @@ export class AgentManager {
   restoreTombstones(states: readonly AgentResumeState[]): void {
     for (const state of states) {
       if (this.agents.has(state.id)) continue;
+      this.references.observe(state.shortId, this.visibleOwner === null ? state.ownerSession : this.visibleOwner);
       // In entry order, so a later entry for the same id (a later run) wins.
       const current = this.tombstones.get(state.id);
-      if (current && current.completedAt > state.completedAt) continue;
-      this.setTombstoneEntry(state);
+      if (current && this.isVisible(current) && current.completedAt > state.completedAt) continue;
+      // Entries restored from the current branch belong to it, including forks.
+      this.setTombstoneEntry(this.visibleOwner === null ? state : { ...state, ownerSession: this.visibleOwner });
     }
     this.trimTombstones();
   }
@@ -2729,6 +2840,8 @@ export class AgentManager {
       // A stopped record whose run has not settled still owns its session.
       if (this.isRunActive(id)) continue;
       if ((record.completedAt ?? 0) >= cutoff) continue;
+      // The parent is the only reader of its in-memory nested results.
+      if (record.parentAgentId !== undefined && this.agents.has(record.parentAgentId)) continue;
       this.removeRecord(id, record);
     }
   }
@@ -2744,7 +2857,8 @@ export class AgentManager {
       if (this.isRunActive(id)) continue;
       // Kept too: another session's agent that finished while that session was
       // closed, until it is opened again and told (or the cleanup evicts it).
-      if (skipUnconsumed && !record.resultConsumed) continue;
+      if (record.parentAgentId !== undefined && this.agents.has(record.parentAgentId)) continue;
+      if (skipUnconsumed && !record.resultConsumed && record.parentAgentId === undefined) continue;
       this.removeRecord(id, record);
     }
     // Unconditional: both callers are session boundaries (`session_start` and
@@ -2773,15 +2887,11 @@ export class AgentManager {
   /** Abort all running and queued agents immediately (`cause`: see {@link abort}). */
   abortAll(cause?: StopCause): number {
     let count = 0;
-    // Clear queued agents first
+    // Clear queued agents first: those waiting for a slot, and a resume still
+    // being prepared (restoring its worktree), which is "queued" in no queue.
     const queued: AgentRecord[] = [];
-    for (const entry of this.bgQueue.values()) {
-      const r = this.agents.get(entry.id);
-      if (r?.status === "queued") queued.push(r);
-    }
-    for (const entry of this.fgQueue.values()) {
-      const r = this.agents.get(entry.id);
-      if (r?.status === "queued") queued.push(r);
+    for (const r of this.agents.values()) {
+      if (r.status === "queued") queued.push(r);
     }
     this.clearQueue();
     for (const record of queued) {
@@ -2932,6 +3042,7 @@ export class AgentManager {
     const sessions = [...this.agents.values()].filter(record => !this.released.has(record)).map(record => record.session);
     this.agents.clear();
     this.childrenByParent.clear();
+    this.references.clear();
     this.handleCounts.clear();
     this.takenHandleSet.clear();
     this.topLevelTombstoneCount = 0;

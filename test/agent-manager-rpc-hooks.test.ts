@@ -116,6 +116,21 @@ describe("AgentManager — waitForSettled", () => {
     expect(settled).toBe(true);
   });
 
+  it("keeps a watchdog-detached prompt in the stop wait", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, opts) => {
+      opts?.onDetachedPrompt?.(pending);
+      return { responseText: "", session: mockSession(), aborted: true, steered: false };
+    });
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "go", { description: "stuck", isBackground: true });
+    await manager.getRecord(id)?.promise;
+    expect(await manager.waitForSettled(id, 30)).toBe(false);
+    finish();
+    expect(await manager.waitForSettled(id, 100)).toBe(true);
+  });
+
   it("reports false at the bound when a descendant never settles", async () => {
     const { parentId, openGate } = parentAndStubbornChild();
 

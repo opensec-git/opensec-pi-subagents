@@ -61,9 +61,8 @@ export interface SubagentsSettings {
    * returned its result inline.
    *
    * Top-level only. Nested spawns (a subagent spawning its own) always default
-   * to foreground regardless of this setting — see `nested-tools.ts`, where a
-   * detached child would be killed by `abortOwnedChildren` when its parent
-   * settles, with no notification path to deliver its result.
+   * to foreground regardless of this setting. Explicit background children
+   * report to their parent before it returns.
    *
    * An explicit `run_in_background` on the call, or in the agent file's
    * frontmatter, overrides this in both directions; the setting only decides
@@ -588,7 +587,9 @@ export function saveSettings(s: SubagentsSettings, cwd: string = process.cwd()):
   const path = projectPath(cwd);
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(s, null, 2), "utf-8");
+    const stored: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf-8")) : {};
+    if (typeof stored !== "object" || stored === null || Array.isArray(stored)) return false;
+    writeFileSync(path, JSON.stringify({ ...stored, ...s }, null, 2), "utf-8");
     return true;
   } catch {
     return false;
@@ -671,8 +672,15 @@ export function saveAndEmitChanged(
   successMsg: string,
   emit: SettingsEmit,
   cwd: string = process.cwd(),
+  previous: SubagentsSettings = {},
+  trusted = true,
 ): { message: string; level: "info" | "warning" } {
-  const persisted = saveSettings(snapshot, cwd);
+  // An unset value removes the project override. Leave inherited defaults and
+  // changes from other sessions alone.
+  const changes = Object.fromEntries(Object.entries(snapshot).filter(([key, value]) =>
+    JSON.stringify(value) !== JSON.stringify(previous[key as keyof SubagentsSettings])));
+  const persisted = trusted && saveSettings(changes, cwd);
   emit("subagents:settings_changed", { settings: snapshot, persisted });
-  return persistToastFor(successMsg, persisted);
+  return trusted ? persistToastFor(successMsg, persisted)
+    : { message: successMsg + " (session only in an untrusted project)", level: "warning" };
 }

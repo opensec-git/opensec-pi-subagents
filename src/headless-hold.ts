@@ -25,10 +25,10 @@
  * wall clock runs on, and a poll that returns far later than it slept counts
  * as one poll.
  *
- * While the hold applies, a bash call of the MAIN session that would wait a
- * long time (a long `sleep`, a sleep loop, `tail -f`) is refused, and the
- * reason says the run is held, not ended, when the agent ends its turn.
- * Subagent sessions and the TUI are never refused.
+ * While the hold applies, a bash call of the MAIN session that does nothing but
+ * sleep for a long time, or polls for what the user's own pattern names, is
+ * refused, and the reason says the run is held, not ended, when the agent ends
+ * its turn. Subagent sessions and the TUI are never refused.
  *
  * Configuration (environment; the `VAB_*` names are the scan runtime's and
  * keep working):
@@ -122,97 +122,38 @@ export function runClock(pollMs: number, slackMs: number, now: () => number = Da
 
 const UNIT: Record<string, number> = { "": 1, s: 1, m: 60, h: 3600, d: 86400 };
 
-// A sleep argument: a number with a unit, simple $(( )) arithmetic, or anything else (a variable, infinity): unknown.
-function sleepArg(a: string): number {
-  const arg = a.replace(/^["']|["']$/g, "");
-  const n = /^(\d*\.?\d+)([smhd]?)$/.exec(arg);
-  if (n) return Number(n[1]) * UNIT[n[2]];
-  if (/^inf(inity)?$/i.test(arg)) return Infinity;
-  const ar = /^\$\(\(\s*([\d\s+*\-/()]+)\)\)$/.exec(arg);
-  if (ar) {
-    try {
-      // Digits, whitespace, + - * / ( ) only (the regex above): plain arithmetic.
-      const v = Function(`"use strict"; return (${ar[1]});`)();
-      if (typeof v === "number" && Number.isFinite(v)) return v;
-    } catch {
-      /* unknown */
-    }
-    return Infinity;
-  }
-  if (/^\$/.test(arg)) return Infinity; // a variable: a real sleep of unknown, possibly long, duration
-  return 0; // a bare word after "sleep" is prose ("sleep on it", "sleep while"), not a duration
+const seconds = (n: string, unit: string): number => (/^inf/i.test(n) ? Infinity : Number(n) * UNIT[unit]);
+
+/** Seconds of a standalone delay, optionally followed by a literal marker; 0 for a command that does work. */
+function idleSeconds(command: string): number {
+  const match = /^(?:\/(?:usr\/)?bin\/)?sleep[ \t]+(\d*\.?\d+|inf(?:inity)?)([smhd]?)(?:[ \t]*(?:;|&&)[ \t]*echo[ \t]+[\w.-]+)?;?$/.exec(command.trim());
+  return match ? seconds(match[1], match[2]) : 0;
+}
+
+/** A standalone delay. Leave commands that do work alone. */
+export function isIdleSleep(command: string): boolean {
+  return idleSeconds(command) > 0;
 }
 
 /**
- * Seconds a shell command makes the caller wait (ported unchanged from the scan
- * runtime, reviewed 2026-11-20). Heredoc bodies that write a file and comments
- * are ignored, and so is a backgrounded `sleep N &`; `/bin/sleep`, `sleep
- * infinity`, `sleep $((..))`, Perl/Python sleeps and `tail -f` count; a
- * while/until loop that sleeps waits as long as its condition holds, a for loop
- * as many times as it iterates.
+ * Seconds a command that polls what the user's poll pattern names waits: the
+ * sum of its sleeps, without limit in a loop or for a follow. 0 when it only looks.
  */
-export function waitSeconds(raw: string, waitForPattern?: RegExp): number {
-  // A heredoc fed to an interpreter (python3 - <<EOF, node <<EOF, bash <<EOF) runs its body, so its sleeps count; one
-  // that writes a file (cat > x <<EOF, tee x <<EOF) does not, so its body is dropped. The redirection `>` marks a write.
-  let cmd = raw.replace(
-    /([^\n]*?)<<-?\s*(['"]?)([A-Za-z_][\w-]*)\2([^\n]*)\n([\s\S]*?)\n[ \t]*\3[ \t]*(?=\n|$)/g,
-    (_full, before: string, _q, _tag, _rest, body: string) => {
-      const interp =
-        /(?:^|[\s;&|(])(?:command\s+)?(python3?|node|deno|bash|sh|dash|zsh|perl|ruby|php)\b[^\n>]*$/.test(before) &&
-        !/>/.test(before);
-      return interp ? `${before}; ${body}` : `${before}<<stripped`;
-    },
-  );
-  cmd = cmd.replace(/(^|[\s;&|])#[^\n]*/g, "$1");
-  // Inert text: echo/printf arguments are printed, not run, and a search's arguments (grep, rg, ag, git grep or log)
-  // are patterns, so a "sleep 900" inside them is not a wait.
-  // The strip ends at a command or process substitution: $(sleep 900), `sleep 900` or <(tail -f x) inside them runs.
-  cmd = cmd.replace(/(^|[\s;&|(`])(echo|printf|[ef]?grep|rg|ag|git\s+(?:grep|log))\b(?:[^\n;&|`$<>]|\$(?!\()|[<>](?!\())*/g, "$1$2");
-  // A wait-for helper pointed at what the pattern names is polling for a subagent: unbounded. Any such call counts.
-  if (waitForPattern) {
-    for (const m of cmd.matchAll(/wait-for\.cjs[^\n;|&]*/g)) if (waitForPattern.test(m[0])) return Infinity;
-  }
-  // A real shell loop that sleeps (while/until … ; do … sleep …), not the words appearing in a string or a reason.
-  if (
-    /(?:^|[;&|(]|\bdo\b|\bthen\b)\s*(while|until)\b[\s\S]*?[;\n]\s*do\b[\s\S]*?\b(sleep|time\.sleep)\b/.test(cmd) ||
-    /\bwatch\s+(-n\s*)?\d/.test(cmd)
-  )
-    return Infinity;
-  let total = 0;
-  const re = /(?:^|[\s;&|(`'"])(?:\/(?:usr\/)?bin\/)?sleep\s+(\$\(\([^)]*\)\)|"[^"]*"|'[^']*'|[^\s;&|)`'"]+)(\s*&(?!&))?/g;
-  for (const m of cmd.matchAll(re)) if (!m[2]) total += sleepArg(m[1]);
-  for (const m of cmd.matchAll(/(?:time\.sleep|\bsleep)\(\s*(\d+(?:\.\d+)?)\s*\)/g)) total += Number(m[1]);
-  // Node timers (node -e "setTimeout(.., ms)", a Promise around it) and `read -t N`.
-  for (const m of cmd.matchAll(/\bset(?:Timeout|Interval)\s*\([^;]*?,\s*(\d+(?:\.\d+)?)\s*\)/g))
-    total += /setInterval/.test(m[0]) ? Infinity : Number(m[1]) / 1000;
-  for (const m of cmd.matchAll(/(?:^|[\s;&|(])read\s+(?:-\w+\s+)*-t\s*(\d+(?:\.\d+)?)/g)) total += Number(m[1]);
-  if (/\btail\b[^\n|;&]*?\s-(?:-follow\b|[A-Za-z]*[fF])/.test(cmd)) {
-    const t = /\btimeout\s+(\d+)([smhd]?)\s+tail\b/.exec(cmd);
-    total += t ? Number(t[1]) * UNIT[t[2]] : Infinity;
-  }
-  // A for loop that sleeps: its per-pass sleep (counted only inside its do…done body) times its passes (a word list,
-  // {1..N} or $(seq ..)); unknown count: unbounded. Sleeps outside the loop keep their own total. Every such loop: a second loop after a first that does not sleep still counts.
-  for (const loop of cmd.matchAll(/\bfor\s+\w+\s+in\s+([^;\n]*?)\s*[;\n]\s*do\b([\s\S]*?)\bdone\b/g)) {
-    let body = 0;
-    for (const m of loop[2].matchAll(re)) if (!m[2]) body += sleepArg(m[1]);
-    for (const m of loop[2].matchAll(/(?:time\.sleep|\bsleep)\(\s*(\d+(?:\.\d+)?)\s*\)/g)) body += Number(m[1]);
-    if (body > 0) {
-      const list = loop[1].trim();
-      const seq = /^\$\(seq\s+(?:(\d+)\s+)?(\d+)\)$/.exec(list) || /^\{(\d+)\.\.(\d+)\}$/.exec(list);
-      const passes = seq
-        ? Number(seq[2]) - Number(seq[1] ?? 1) + 1
-        : /[$`]/.test(list)
-          ? Infinity
-          : list.split(/\s+/).filter(Boolean).length;
-      total += body * (Math.max(passes, 1) - 1); // the body's own pass is already in total
-    }
-  }
-  return total;
+function pollSeconds(command: string): number {
+  const sleeps = [...command.matchAll(/\bsleep\s+(\S+)/g)];
+  if (/\bwatch\s|\btail\b[^\n|;&]*\s-(?:-follow\b|[A-Za-z]*[fF])/.test(command)) return Infinity;
+  if (sleeps.length > 0 && /\b(?:while|until|for)\b/.test(command)) return Infinity;
+  return sleeps.reduce((total, [, arg]) => {
+    const n = /^(\d*\.?\d+|inf(?:inity)?)([smhd]?)(?=$|[;&|)'"])/.exec(arg);
+    return total + (n ? seconds(n[1], n[2]) : Infinity);
+  }, 0);
 }
 
 /**
  * Whether a main-session bash command must be refused while agents run, and
- * why. `waited` is the seconds of allowed polling waits since the last notice.
+ * why: a standalone delay of `waitLimitS` or more, or polling for what the
+ * user's own patterns name. Everything else may be work, however long it waits.
+ * `waited` is the seconds of allowed polling waits since the last notice.
  */
 export function refusal(
   cmd: string,
@@ -220,17 +161,14 @@ export function refusal(
   running: number,
   cfg: HoldConfig,
 ): { refuse: false; addWaited: number } | { refuse: true; reason: string; log: string } {
-  const wait = waitSeconds(cmd, cfg.waitForPattern ?? cfg.pollPattern);
-  if (wait <= 0) return { refuse: false, addWaited: 0 };
-  // Short waits add up only in commands that look at what the poll pattern names (polling for subagents); short
-  // sleeps inside the main's own PoC or build work never add up to a refusal.
-  const polls = !!cfg.pollPattern?.test(cmd);
-  if (wait < cfg.waitLimitS && (!polls || waited + wait < cfg.turnWaitLimitS)) {
-    return { refuse: false, addWaited: polls ? wait : 0 };
-  }
+  const waitFor = cfg.waitForPattern;
+  const helper = waitFor !== undefined && [...cmd.matchAll(/wait-for\.cjs[^\n;|&]*/g)].some((m) => waitFor.test(m[0]));
+  const polled = helper ? Infinity : cfg.pollPattern?.test(cmd) ? pollSeconds(cmd) : 0;
+  const wait = Math.max(polled, idleSeconds(cmd));
+  if (wait < cfg.waitLimitS && (polled === 0 || waited + polled < cfg.turnWaitLimitS)) return { refuse: false, addWaited: polled };
   const what =
     wait === Infinity
-      ? "an unbounded wait (a sleep loop, tail -f, or polling for a subagent's result)"
+      ? "an unbounded wait"
       : wait < cfg.waitLimitS
         ? `${Math.round(waited + wait)} s of sleep since the last subagent notice`
         : `${wait} s of sleep`;

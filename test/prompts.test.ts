@@ -40,11 +40,15 @@ describe("buildAgentPrompt", () => {
     expect(prompt).not.toContain("Branch:");
   });
 
-  it("Explore prompt is read-only", () => {
+  it("Explore reviews across files without shell access or claims of execution", () => {
     const config = getDefaultConfig("Explore");
     const prompt = buildAgentPrompt(config, "/workspace", env);
     expect(prompt).toContain("READ-ONLY");
-    expect(prompt).toContain("file search specialist");
+    expect(prompt).toContain("trace callers, implementations, error paths and relevant tests");
+    expect(prompt).toContain("continue with offset and limit");
+    expect(prompt).toContain("absolute file paths and line numbers");
+    expect(prompt).toContain("Never claim to have executed a command");
+    expect(config.description).not.toContain("Do NOT use it for code review");
   });
 
   it("Plan prompt is read-only", () => {
@@ -177,10 +181,12 @@ describe("buildAgentPrompt", () => {
   it("append mode bridge is the worker contract", () => {
     const config = getDefaultConfig("general-purpose");
     const prompt = buildAgentPrompt(config, "/workspace", env, "Parent prompt.");
-    expect(prompt).toContain("Nobody answers questions while you run.");
-    expect(prompt).toContain("You cannot start other agents. Do the work with your own tools.");
-    expect(prompt).toContain("Stop when the task is answered.");
-    expect(prompt).toContain("status (done, partial or blocked)");
+    expect(prompt).toContain("Work autonomously");
+    expect(prompt).toContain("tools available to you");
+    expect(prompt).not.toContain("You cannot start other agents");
+    expect(prompt).toContain("assumptions or blockers");
+    expect(prompt).toContain("Your final message goes to the parent");
+    expect(prompt).toContain("Follow the requested format");
   });
 
   it("append mode child is told to save results early, not to avoid bash", () => {

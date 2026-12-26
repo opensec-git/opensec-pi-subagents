@@ -3,8 +3,9 @@
  * such, and the next start of that session tells the parent, once, to resume
  * them. Real extension (src/index.ts), mocked runner.
  */
-import { writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/agent-runner.js", async () => {
@@ -15,6 +16,7 @@ vi.mock("../src/mention-clone.js", () => ({ runMentionClone: vi.fn() }));
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension, { crashedAgentsFromEntries, formatInterruptedNotice, interruptedAgentsFromEntries } from "../src/index.js";
+import { sessionTaskDir } from "../src/output-file.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
@@ -62,11 +64,11 @@ function runUntilAborted(file: string) {
   }) as any);
 }
 
-async function bootSession(branch: unknown[] = [], parentFile?: string) {
+async function bootSession(branch: unknown[] = [], parentFile?: string, mode = "tui") {
   const b = makePi();
   subagentsExtension(b.pi);
   booted.push(b.lifecycle);
-  await b.lifecycle.get("session_start")?.({}, ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => branch, getSessionFile: () => parentFile } }));
+  await b.lifecycle.get("session_start")?.({ reason: "startup" }, ctx({ mode, sessionManager: { getSessionId: () => "s1", getBranch: () => branch, getSessionFile: () => parentFile } }));
   return b;
 }
 
@@ -79,7 +81,7 @@ async function spawn(b: any, description: string, toolCtx = ctx()): Promise<stri
     `tc-${description}`, { prompt: "go", description, subagent_type: "Explore", run_in_background: true },
     undefined, undefined, toolCtx,
   );
-  return /Agent ID: (\S+)/.exec(textOf(r))![1];
+  return r.details.agentId;
 }
 
 /** Stop an agent as a user does (here through the cross-extension RPC stop). */
@@ -101,6 +103,92 @@ async function quit(b: any) {
   booted.splice(booted.indexOf(b.lifecycle), 1);
   delete (globalThis as any)[MANAGER_KEY];
 }
+
+describe("interrupted workflow recovery", () => {
+  const id = "wf_0123456789ab";
+  const run = (data: object = {}) => ({
+    type: "custom", customType: "subagents:workflow-run",
+    data: { id, owner: "s1", name: "audit", status: "running", hasArgs: true, ...data },
+  });
+
+  it("names the interrupted run only once and reminds the parent to provide inputs", async () => {
+    const dir = sessionTaskDir(ctx().cwd, "s1");
+    writeFileSync(join(dir, id + ".workflow.js"), "return args;");
+    writeFileSync(join(dir, id + ".workflow.jsonl"), JSON.stringify({ index: 0, key: "q", ok: true, text: "answer" }));
+    const entries = [run()];
+    const b = await bootSession(entries);
+    const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
+    expect(notice.message.content).toContain(`resumeFromRunId: "${id}" and the original args`);
+    expect(runAgent).not.toHaveBeenCalled();
+    crash(b);
+    const c = await bootSession([...entries, ...entriesOf(b.pi)]);
+    expect(await c.lifecycle.get("before_agent_start")({}, ctx())).toBeUndefined();
+  });
+
+  it("does not suggest replay when a valid answer is followed by a broken record", async () => {
+    const dir = sessionTaskDir(ctx().cwd, "s1");
+    writeFileSync(join(dir, id + ".workflow.js"), "return args;");
+    writeFileSync(join(dir, id + ".workflow.jsonl"), '{"index":0,"key":"q","ok":true,"text":"answer"}\n{');
+    const b = await bootSession([run()]);
+    const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
+    expect(notice.message.content).toContain("No complete replay checkpoint");
+    expect(notice.message.content).not.toContain("resumeFromRunId");
+  });
+
+  it("does not suggest replay without a journal, or wake a stopped or foreign workflow", async () => {
+    const b = await bootSession([run(), run({ id: "wf_111111111111", owner: "other" }),
+      run({ id: "wf_222222222222" }), run({ id: "wf_222222222222", status: "stopped" })]);
+    const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
+    expect(notice.message.details.ids).toEqual([id]);
+    expect(notice.message.content).toContain("No complete replay checkpoint");
+    expect(notice.message.content).not.toContain("resumeFromRunId");
+  });
+
+  it.each(["print", "json"])("hands a saved result to the prompt %s mode was started with, not to a turn of its own", async mode => {
+    vi.useFakeTimers();
+    try {
+      const b = await bootSession([run({ status: "finished", message: { content: "SAVED", details: { id } } })], undefined, mode);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(b.pi.sendMessage).not.toHaveBeenCalled();
+      const start = async () => (await Promise.all(b.pi.on.mock.calls
+        .filter(([event]: [string]) => event === "before_agent_start")
+        .map(([, handler]: [string, any]) => handler({}, ctx({ mode }))))).filter(Boolean);
+      expect(await start()).toEqual([{ message: expect.objectContaining({ customType: "subagent-notification", content: "SAVED", details: { id } }) }]);
+      expect(await start()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("restores the full result of a settled workflow after a failed send without rerunning it", async () => {
+    const content = "answer".repeat(4000);
+    const branch = [run(), run({ status: "finished", message: { content, details: { id } } })];
+    const b = await bootSession(branch);
+    const end = { message: { role: "assistant", stopReason: "stop" } };
+    b.pi.sendMessage.mockImplementationOnce(() => { throw new Error("busy"); });
+    await b.lifecycle.get("turn_end")(end);
+    crash(b);
+    const c = await bootSession([...branch, ...entriesOf(b.pi)]);
+    expect(await c.lifecycle.get("before_agent_start")({}, ctx())).toBeUndefined();
+    await c.lifecycle.get("turn_end")(end);
+    expect(c.pi.sendMessage.mock.calls[0][0].content).toBe(content);
+    // A successful send followed by a cleared queue leaves no custom_message.
+    expect(c.pi.appendEntry).not.toHaveBeenCalledWith("subagents:delivered", expect.anything());
+    crash(c);
+    const missing = [...branch, ...entriesOf(c.pi)];
+    const d = await bootSession(missing);
+    const prior = { type: "custom", customType: "another-extension", data: {} };
+    const boundary = await d.lifecycle.get("turn_end")({ ...end, entries: [prior] }, ctx());
+    expect(boundary.entries).toEqual([prior, expect.objectContaining({ type: "custom_message", content })]);
+    expect(boundary.continue).toBe(true);
+    expect(d.pi.sendMessage).not.toHaveBeenCalled();
+    crash(d);
+    const reopened = await bootSession([...missing, ...boundary.entries]);
+    await reopened.lifecycle.get("turn_end")(end);
+    expect(reopened.pi.sendMessage).not.toHaveBeenCalled();
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+});
 
 describe("an agent interrupted by its session's end", () => {
   it("is recorded with stopCause session-end, on the record and in its resume state", async () => {
@@ -130,8 +218,8 @@ describe("an agent interrupted by its session's end", () => {
     // Order follows the shutdown's records, which do not order agents started in the same millisecond.
     expect(result.message).toMatchObject({ customType: "subagents-interrupted", display: true });
     expect([...result.message.details.ids].sort()).toEqual([a, b].sort());
-    expect(result.message.content).toContain(`- ${a} (Explore): audit`);
-    expect(result.message.content).toContain(`- ${b} (Explore): fuzz`);
+    expect(result.message.content).toContain("- river1 (Explore): audit");
+    expect(result.message.content).toContain("- tiger2 (Explore): fuzz");
     expect(second.pi.appendEntry).toHaveBeenCalledWith("subagents:interrupted-notice", { ids: result.message.details.ids });
     // Once: the next run gets nothing.
     expect(await second.lifecycle.get("before_agent_start")({ type: "before_agent_start", prompt: "again" }, ctx())).toBeUndefined();
@@ -190,6 +278,25 @@ describe("an agent the process died under (0.20.10)", () => {
   /** The main session's ctx, as Pi hands it to a tool: it names the session file. */
   const pctx = () => ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => [], getSessionFile: () => parent() } });
 
+  it("names an interrupted queued job without inventing a checkpoint", async () => {
+    hermetic?.restore();
+    hermetic = hermeticDir({ settings: { outputTranscript: false, maxConcurrent: 1 } });
+    runUntilAborted(sessionPath());
+    const first = await bootSession([], parent());
+    await spawn(first, "busy", pctx());
+    const id = await spawn(first, "audit", pctx());
+    const branch = entriesOf(first.pi);
+    const queued = branch.find((e: any) => e.customType === "subagents:running" && e.data.id === id) as any;
+    expect(queued.data.queued).toBe(true);
+    crash(first);
+    vi.mocked(runAgent).mockClear();
+    const b = await bootSession(branch, parent());
+    const notice = await b.lifecycle.get("before_agent_start")({}, ctx());
+    expect(notice.message.content).toContain(`${queued.data.shortId} (Explore, no checkpoint, cannot resume)`);
+    expect(notice.message.content).toContain("resume with Agent");
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
   it("is named once to the next start, recorded as interrupted, and resumable by its id", async () => {
     const file = sessionPath();
     runUntilAborted(file);
@@ -218,7 +325,7 @@ describe("an agent the process died under (0.20.10)", () => {
       undefined, undefined, pctx(),
     );
     expect(textOf(resumed)).not.toContain("Agent not found");
-    expect(textOf(resumed)).toContain(`Agent ID: ${a}`);
+    expect(textOf(resumed)).toContain("Agent ID: river1");
     await flush();
     // The resumed run is running again, so it gets its own entry.
     expect(entriesOf(second.pi).some((e: any) => e.customType === "subagents:running" && e.data.id === a)).toBe(true);
@@ -276,6 +383,98 @@ describe("crashedAgentsFromEntries", () => {
     const entries = [by("live", 111), by("dead", 222), running("old"), by("moved", 111), by("moved", 222)];
     expect(crashedAgentsFromEntries(entries, "/p.jsonl", alive).map((d) => d.id)).toEqual(["dead", "old", "moved"]);
     expect(crashedAgentsFromEntries([by("back", 222), by("back", 111)], "/p.jsonl", alive)).toEqual([]);
+  });
+});
+
+describe("reading an interrupted run after a crash", () => {
+  function say(text: string) {
+    return { role: "assistant", content: [{ type: "text", text }], provider: "x", model: "y", stopReason: "stop", timestamp: 1 } as never;
+  }
+
+  // Exercise Pi's actual JSONL persistence and the extension's restart path.
+  async function crashDuring(work: (child: SessionManager) => void, resumed = true) {
+    const child = SessionManager.create(process.cwd(), join(process.cwd(), "children"));
+    child.appendModelChange("x", "y");
+    if (resumed) {
+      child.appendMessage({ role: "user", content: "first run", timestamp: 1 });
+      child.appendMessage(say("OLD ANSWER"));
+    }
+    const parent = sessionPath();
+    vi.mocked(runAgent).mockImplementation((_c, _t, _p, opts) => new Promise(() => {
+      opts?.onSessionCreated?.({ ...fakeSession(""), sessionManager: child });
+    }));
+    const first = await bootSession([], parent);
+    const parentCtx = ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => [], getSessionFile: () => parent } });
+    const id = await spawn(first, "scan", parentCtx);
+    await flush();
+    work(child);
+    crash(first);
+    let entries = entriesOf(first.pi);
+    async function read() {
+      const next = await bootSession(entries, parent);
+      const text = textOf(await next.tools.get("get_subagent_result").execute("tc-r", { agent_id: id }, undefined, undefined, parentCtx));
+      entries = [...entries, ...entriesOf(next.pi)];
+      crash(next);
+      return text;
+    }
+    return { child, read };
+  }
+
+  it.each([false, true])("pins the partial answer across restarts (resumed=%s)", async resumed => {
+    const { child, read } = await crashDuring(session => {
+      session.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+      session.appendMessage(say("PARTIAL"));
+    }, resumed);
+    expect(await read()).toContain("PARTIAL");
+    child.appendMessage({ role: "user", content: "later", timestamp: 3 });
+    child.appendMessage(say("NEWER"));
+    expect(await read()).toContain("PARTIAL");
+  });
+
+  it.each([false, true])("never borrows a previous answer (prompt saved=%s)", async prompted => {
+    const { read } = await crashDuring(session => {
+      if (prompted) session.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+    });
+    expect(await read()).toContain("No output.");
+  });
+
+  it("keeps text before a steer, an empty assistant turn and a torn final line", async () => {
+    const partial = "測".repeat(70000) + "END";
+    const { read } = await crashDuring(session => {
+      session.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+      session.appendMessage(say(partial));
+      session.appendMessage({ role: "user", content: "steer", timestamp: 3 });
+      session.appendMessage(say(""));
+      appendFileSync(session.getSessionFile()!, '{"type":"message","id":');
+    });
+    expect((await read()).endsWith(partial)).toBe(true);
+  });
+
+  it("ignores a later run already present when the parent restarts", async () => {
+    const { child, read } = await crashDuring(session => {
+      session.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+      session.appendMessage(say("PARTIAL"));
+    });
+    child.appendMessage({ role: "user", content: "later", timestamp: 3 });
+    child.appendMessage(say("NEWER"));
+    expect(await read()).toContain("PARTIAL");
+  });
+
+  it("recovers older running records by leaf and never treats a queued resume as started", () => {
+    const child = SessionManager.create(process.cwd(), join(process.cwd(), "children"));
+    child.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+    const start = child.appendMessage(say("PRIOR"));
+    const resume = { id: "a", sessionFile: child.getSessionFile(), sessionLeafId: start };
+    const entry = { type: "custom", customType: "subagents:running", data: { id: "a", owner: "/parent", resume } };
+    child.appendMessage({ role: "user", content: "scan", timestamp: 2 });
+    child.appendMessage(say("PARTIAL"));
+    child.appendCustomEntry("subagents:continuation");
+    child.appendMessage({ role: "user", content: "steer", timestamp: 3 });
+    const result = child.appendMessage(say("UPDATED"));
+    const last = child.appendCustomEntry("metadata");
+    expect(crashedAgentsFromEntries([entry], "/parent")[0].resume).toMatchObject({ sessionLeafId: last, interruptedResultId: result });
+    const queued = { ...entry, data: { ...entry.data, queued: true } };
+    expect(crashedAgentsFromEntries([queued], "/parent")[0].resume).toMatchObject({ sessionLeafId: start, interruptedResultId: null });
   });
 });
 
@@ -341,14 +540,16 @@ describe("interruptedAgentsFromEntries", () => {
 });
 
 describe("the texts the parent reads", () => {
-  it("the Agent tool says stopped and failed agents keep their context and are resumed", async () => {
+  it("the Agent tool checks session availability before recommending resume after a stop or failure", async () => {
     const b = await bootSession();
     const agent = b.tools.get("Agent");
-    expect(agent.description).toContain("An agent that stopped or failed (a provider error, a restart of your own session) keeps its whole context: resume it rather than starting a fresh one");
+    expect(agent.description).toContain("For stopped or failed agents, use list_subagents to check whether a session is available to resume.");
+    expect(agent.description).toContain("Use resume with an agent ID or its @handle and a new prompt to continue the same conversation.");
+    expect(agent.description).not.toContain("keeps its whole context:");
     expect(agent.parameters.properties.resume.description).toContain("Finished, stopped and failed agents stay resumable, with their context");
   });
 
-  it("a background notification of a stopped run carries the resume hint", async () => {
+  it("a user stop still reports the outcome without prompting a resume", async () => {
     const file = sessionPath();
     runUntilAborted(file);
     const b = await bootSession();
@@ -358,6 +559,7 @@ describe("the texts the parent reads", () => {
     b.lifecycle.get("turn_end")?.({ type: "turn_end", message: { role: "assistant", stopReason: "stop" } });
     await new Promise((r) => setTimeout(r, 300)); // past the notification hold
     const sent: string[] = b.pi.sendMessage.mock.calls.map((c: any[]) => String(c[0]?.content ?? ""));
-    expect(sent.join("\n")).toContain(`<resume>It keeps its context: pass ${id} as \`resume\``);
+    expect(sent.join("\n")).toContain("STOPPED BY THE USER");
+    expect(sent.join("\n")).not.toContain("<resume>");
   });
 });
