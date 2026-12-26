@@ -16,7 +16,14 @@
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AgentRecord } from "../types.js";
-import { pauseWorkflowTask, resumeWorkflowTask, type WorkflowTask } from "../workflow/task.js";
+import {
+  pauseWorkflowTask,
+  resumeWorkflowTask,
+  skipWorkflowAgent,
+  stopWorkflowTask,
+  type WorkflowTask,
+  workflowStoppedNotice,
+} from "../workflow/task.js";
 import { WorkflowDialog } from "./workflow-dialog.js";
 
 /** Everything the menu and the inspector need from the extension around them. */
@@ -90,10 +97,9 @@ export async function showWorkflowDialog(
         theme,
         done,
         {
+          // The same stop the `workflow_stop` tool makes (`stopWorkflowTask`).
           onKill: () => {
-            if (task.abortController.signal.aborted) return;
-            task.abortController.abort();
-            ctx.ui.notify(`Stopped workflow "${task.meta?.name ?? task.id}".`, "info");
+            if (stopWorkflowTask(task)) ctx.ui.notify(workflowStoppedNotice(task), "info");
           },
           onPause: () => {
             if (pauseWorkflowTask(task)) {
@@ -106,7 +112,7 @@ export async function showWorkflowDialog(
             if (resumeWorkflowTask(task)) ctx.ui.notify("Resumed.", "info");
           },
           onSkipAgent: index => {
-            if (task.control?.skip(index) !== true) {
+            if (!skipWorkflowAgent(task, index)) {
               ctx.ui.notify("Nothing to skip — that agent has already finished.", "info");
             }
           },

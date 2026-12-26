@@ -1,7 +1,9 @@
 /**
- * subagent-error-status-e2e.test.ts — regression for issue #144: a subagent
- * whose final assistant turn is a provider error must be reported as a
- * failure, not as "completed" with an empty (or stale) result.
+ * subagent-error-status-e2e.test.ts — a subagent whose final assistant turn
+ * failed must be reported as a failure, not as "completed" with an empty (or
+ * stale) result. Covers a provider error (#144), and a run cut short from
+ * inside the child: its own extension aborted it (upstream #494), or it died
+ * right after a tool call (upstream #355).
  *
  * Full-stack: real pi loader + real extension + real runAgent + real child
  * sessions on a faux model. Faux is the point, not a shortcut — the scenario is
@@ -9,10 +11,15 @@
  * request. Each run pins `live: false` so the pre-publish smoke's global
  * `PI_E2E_LIVE=1` can't swap a real model in and turn this suite red.
  */
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { registerAgents } from "../src/agent-types.js";
+import { loadCustomAgents } from "../src/custom-agents.js";
 import {
   agentCall,
   type PrintModeRun,
@@ -130,5 +137,48 @@ describe("issue #144 — empty-error final turns must not be 'completed'", () =>
     const path = agentToolResult(run.parentSession).match(/Session file \(every turn of this agent\): (\S+)/)?.[1];
     expect(path).toBeDefined();
     expect(existsSync(path!)).toBe(true);
+  });
+});
+
+const ABORT_GUARD_FIXTURE = resolve(fileURLToPath(new URL("./fixtures/e2e-abort-guard-ext.mjs", import.meta.url)));
+
+// #494 — an extension inside the child calls ctx.abort(): no parent stop, no
+// turn limit. The guard is a real extension running pi's real abort path, not a
+// scripted "aborted" message.
+describe("issue #494 — a child aborted by its own extension must not be 'completed'", () => {
+  let run: PrintModeRun | undefined;
+  let cwd: string | undefined;
+  afterEach(async () => {
+    await run?.dispose();
+    run = undefined;
+    // Temporary fixtures are removed by test global teardown.
+    cwd = undefined;
+  });
+
+  it("ctx.abort() from the child's extension fails the run with the abort reason", async () => {
+    cwd = mkdtempSync(join(tmpdir(), "abort-guard-e2e-"));
+    mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "agents", "guarded.md"),
+      `---\ndescription: Guarded worker\ntools: read\nextensions: ${ABORT_GUARD_FIXTURE}\n---\nDo the work.\n`,
+    );
+    const agentCwd = cwd;
+    run = await runPrintMode({
+      prompt: "Delegate.",
+      cwd,
+      respond: routeBySession({
+        parentInitial: agentCall({ subagent_type: "guarded", run_in_background: false, description: "guarded", prompt: "Do work." }),
+        parentFinal: "parent done",
+        // Queued so the faux provider reaches its abort check; never streamed.
+        subagent: () => "SHOULD-NEVER-ARRIVE",
+      }),
+      live: false,
+      beforeRun: () => { registerAgents(loadCustomAgents(agentCwd)); },
+    });
+
+    const toolResult = agentToolResult(run.parentSession);
+    expect(toolResult).toContain("Request was aborted");
+    expect(toolResult).not.toContain("SHOULD-NEVER-ARRIVE");
+    expect(toolResult).not.toContain("No output.");
   });
 });

@@ -15,6 +15,7 @@ import {
   resolveEnabledTypeIn,
   resolveTypeIn,
 } from "./agent-types.js";
+import { notificationAnswers } from "./completion-outbox.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { isModelOverrideAllowed, isolationParam, resolveAgentInvocationConfig } from "./invocation-config.js";
 import { resolveModelDetailed, unresolvedModelNote, unresolvedReason } from "./model-resolver.js";
@@ -25,6 +26,7 @@ import {
   streamToOutputFile,
   writeInitialEntry,
 } from "./output-file.js";
+import { isProjectTrustedBy } from "./project-trust.js";
 import { agentIdLine, getForegroundOutcomeNote, getStatusNote, isFailedStatus, partialOutputSuffix, sessionFileLine } from "./status-note.js";
 import { argumentRepair, NESTED_AGENT_ARG_SHAPE, RESULT_ARG_SHAPE, STEER_ARG_SHAPE } from "./tool-args.js";
 import type {
@@ -55,6 +57,8 @@ interface NestedSpawnOptions {
   model?: Model<any>;
   maxTurns?: number;
   isolated?: boolean;
+  /** Resolved here, so the run uses the definition this call saw. */
+  agentConfig?: AgentConfig;
   inheritContext?: boolean;
   thinkingLevel?: ThinkingLevel;
   isBackground?: boolean;
@@ -94,6 +98,7 @@ export interface NestedAgentManager {
   getRecord(id: string): AgentRecord | undefined;
   /** Whether the agent's run is still in flight, including a stopped one still winding down. */
   isRunActive?(id: string): boolean;
+  childRuns?(parentId: string): { settled: AgentRecord[]; pending: Promise<void>[] };
   /** An evicted child, still resumable from its session file. */
   findTombstone?(id: string): { parentAgentId?: string } | undefined;
   resume(
@@ -101,8 +106,10 @@ export interface NestedAgentManager {
     prompt: string,
     signal?: AbortSignal,
     options?: {
+      description?: string;
       pi?: ExtensionAPI;
       ctx?: ExtensionContext;
+      agentConfigFor?: (type: string) => AgentConfig | undefined;
       onAssistantUsage?: (usage: { input: number; output: number; cacheWrite: number }) => void;
     },
   ): Promise<AgentRecord | undefined>;
@@ -166,6 +173,23 @@ function formatRecord(record: AgentRecord, position: ResultPosition): string {
   return (note ? `Nested agent${note}.\n\n${text}` : text) + sessionLine + idLine;
 }
 
+export function formatChildCompletions(records: readonly AgentRecord[]): string {
+  const header = records.length === 1
+    ? "A background nested agent you started finished:"
+    : `${records.length} background nested agents you started finished:`;
+  const answers = notificationAnswers(records.map(r => ({ id: r.id, text: formatRecord(r, "fetched") })));
+  const blocks = records.map((r, i) => `Agent ${r.id} (${r.description}):\n${answers[i]}`);
+  return [header, ...blocks].join("\n\n");
+}
+
+/** Avoid delivering an inline or explicitly read answer a second time. */
+function readRecord(record: AgentRecord, position: ResultPosition, context: NestedToolContext): string {
+  if (!context.manager.isRunActive?.(record.id) && record.status !== "queued" && record.status !== "running") {
+    record.resultConsumed = true;
+  }
+  return formatRecord(record, position);
+}
+
 /** Build child-safe orchestration tools scoped to one parent agent instance. */
 export function createNestedSubagentTools(context: NestedToolContext): ToolDefinition[] {
   /**
@@ -207,11 +231,11 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
     label: "Agent",
     description:
       "Launch a child-safe nested subagent for bounded delegated work. " +
-      "Only use agent types allowed by this parent agent; nesting is depth-limited.",
+      "Only use agent types allowed by this parent agent; nesting is depth-limited. Background children report back before you return, so wait for their results before giving a final answer.",
     parameters: Type.Object({
       prompt: Type.String({ description: "Self-contained task for the nested agent." }),
-      description: Type.String({ description: "Short 3-5 word task description." }),
-      subagent_type: Type.String({ description: `Allowed nested agent type. Available: ${availableIn(loadRegistry()).join(", ") || "none"}.` }),
+      description: Type.Optional(Type.String({ description: "Task label for a new child." })),
+      subagent_type: Type.Optional(Type.String({ description: `New child type. Available: ${availableIn(loadRegistry()).join(", ") || "none"}.` })),
       // Offered only under `allowModelOverride`; otherwise a nested child runs
       // on its parent agent's model and thinking level, or its agent file's.
       ...(isModelOverrideAllowed()
@@ -223,10 +247,10 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       max_turns: Type.Optional(Type.Number({ minimum: 1 })),
       run_in_background: Type.Optional(
         Type.Boolean({
-          description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true only for work you will collect later with get_subagent_result; a detached child is stopped when you finish.",
+          description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true to run it alongside your work. Unread results return to you before your run ends.",
         }),
       ),
-      resume: Type.Optional(Type.String({ description: "Resume a nested agent owned by this parent." })),
+      resume: Type.Optional(Type.String({ description: "Continue this parent’s finished child with just its ID and prompt." })),
       isolated: Type.Optional(Type.Boolean()),
       inherit_context: Type.Optional(Type.Boolean()),
       ...isolationParam(isWorktreeIsolationEnabled()),
@@ -247,18 +271,23 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         let resumed: AgentRecord | undefined;
         try {
           resumed = await context.manager.resume(params.resume, params.prompt, signal, {
+            description: params.description,
             pi: context.pi,
             ctx,
+            agentConfigFor: type => getAgentConfigIn(loadRegistry(), type),
             onAssistantUsage: bookIntoAncestors,
           });
         } catch (err) {
           return textResult(err instanceof Error ? err.message : String(err), true);
         }
         return resumed
-          ? textResult(formatRecord(resumed, "inline"), isFailedStatus(resumed.status))
+          ? textResult(readRecord(resumed, "inline", context), isFailedStatus(resumed.status))
           : textResult(`Nested agent "${params.resume}" is still running — it can only be resumed once its current run finishes.`, true);
       }
 
+      if (!params.description?.trim() || !params.subagent_type?.trim()) {
+        return textResult("A new nested agent requires description and subagent_type. To continue a child, use resume and prompt.", true);
+      }
       if (context.depth >= context.maxSubagentDepth) {
         return textResult(
           `Nested subagent call blocked (depth=${context.depth}, max=${context.maxSubagentDepth}). Complete the task directly.`,
@@ -318,6 +347,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       const scopeVerdict = checkModelScope({
         model,
         cwd: context.configCwd,
+        projectTrusted: isProjectTrustedBy(ctx),
         modelRegistry: ctx.modelRegistry,
         callerSupplied: invocation.modelFromParams,
         agentLabel: config?.displayName ?? resolvedType,
@@ -334,6 +364,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         model,
         maxTurns: invocation.maxTurns,
         isolated: invocation.isolated,
+        agentConfig: config,
         inheritContext: invocation.inheritContext,
         thinkingLevel: invocation.thinking,
         isolation: invocation.isolation,
@@ -414,7 +445,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           { ...options, signal },
           attachTranscript,
         );
-        return textResult(notePrefix + formatRecord(record, "inline"), isFailedStatus(record.status));
+        return textResult(notePrefix + readRecord(record, "inline", context), isFailedStatus(record.status));
       } catch (err) {
         return textResult(err instanceof Error ? err.message : String(err), true);
       }
@@ -446,7 +477,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         }
         if (record.promise) await abortable(record.promise, signal);
       }
-      return textResult(formatRecord(record, "fetched"), isFailedStatus(record.status));
+      return textResult(readRecord(record, "fetched", context), isFailedStatus(record.status));
     },
   });
 

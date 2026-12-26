@@ -15,7 +15,7 @@
 
 import { cpus } from "node:os";
 import { Worker } from "node:worker_threads";
-import { journalKey, type WorkflowJournalEntry } from "./journal.js";
+import { JournalReplay, journalKey, type WorkflowJournalEntry } from "./journal.js";
 import { type CompiledSchema, compileJsonSchema } from "./json-schema.js";
 import { extractMeta, type WorkflowMeta } from "./meta.js";
 import { appendProgress, tailText, type WorkflowAgentEntry, type WorkflowEntry } from "./progress.js";
@@ -332,7 +332,7 @@ export interface RunWorkflowOptions {
    * spawning is behind {@link WorkflowHost}.
    */
   journal?: {
-    /** A previous run's settled calls, in position order. Empty replays nothing. */
+    /** A previous run's settled calls, in the order they answered. Empty replays nothing. */
     entries?: readonly WorkflowJournalEntry[];
     /** Called as each call of *this* run settles, so it can be resumed in turn. */
     append?(entry: WorkflowJournalEntry): void;
@@ -366,15 +366,8 @@ function boundaryError(what: string, path: string): WorkflowRuntimeError {
 function walk(value: unknown, path: string, seen: Set<object>): void {
   if (value === null) return;
   const kind = typeof value;
-  if (kind === "string" || kind === "boolean") return;
-  if (kind === "number") {
-    if (!Number.isFinite(value)) throw boundaryError("a non-finite number", path);
-    return;
-  }
-  if (kind === "undefined") {
-    if (path === "args") return;
-    throw boundaryError("undefined", path);
-  }
+  // JSON's own rules cover these: undefined is left out, NaN becomes null.
+  if (kind === "string" || kind === "boolean" || kind === "number" || kind === "undefined") return;
   if (kind === "bigint") throw boundaryError("a BigInt", path);
   if (kind === "symbol") throw boundaryError("a symbol", path);
   if (kind === "function") throw boundaryError("a function", path);
@@ -390,7 +383,6 @@ function walk(value: unknown, path: string, seen: Set<object>): void {
 
   if (Array.isArray(object)) {
     for (let i = 0; i < object.length; i++) {
-      if (!Object.hasOwn(object, i)) throw boundaryError("a sparse array", `${path}[${i}]`);
       walk(object[i], `${path}[${i}]`, seen);
     }
     seen.delete(object);
@@ -490,7 +482,8 @@ interface AgentCallPayload {
 }
 
 type WorkerMessage =
-  | { type: "call"; callId: number; method: string; payload: AgentCallPayload }
+  | { type: "call"; callId: number; method: string; payload: AgentCallPayload; after: number }
+  | { type: "pong" }
   | { type: "progress"; entries: WorkflowEntry[] }
   | { type: "complete"; resultJson?: string }
   | { type: "error"; message: string; stack?: string };
@@ -687,22 +680,14 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
 
   /* --- resume state ---------------------------------------------------- */
 
-  const journalEntries = options.journal?.entries ?? [];
   const recordJournal = options.journal?.append;
-  /**
-   * Whether the replayable prefix is still intact.
-   *
-   * Once a position misses — different key, a journaled failure, or nothing
-   * recorded there — every later call runs live, however well it matches.
-   * See the header of journal.ts for why this is a prefix and not a lookup.
-   */
-  // A journal from a run that used `agent({ resume })` is declined whole when
-  // those entries carry no `ref`: see journal.ts on why such a replayed agent
-  // leaves nothing for a later resume to continue. Declining up front beats
-  // stranding the first `resume` call partway through a run that has already
-  // spent its cheap half.
-  const journalResumes = journalEntries.some(entry => entry.resumed && entry.ref === undefined);
-  let prefixIntact = journalEntries.length > 0 && !journalResumes;
+  /** Plays the earlier run's answers back before anything runs: see journal.ts. */
+  const replay = new JournalReplay(options.journal?.entries ?? []);
+  /** Pings the worker has not answered, and nested workflows still being read. */
+  let pings = 0;
+  let loads = 0;
+  /** Agents the script has an answer from. The journal records it with each call. */
+  let answered = 0;
   let replayedCount = 0;
 
   /* --- live control ---------------------------------------------------- */
@@ -781,17 +766,6 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
     },
   });
 
-  /** The journal entry to reuse at `index`, or undefined to run it live. */
-  function replayAt(index: number, key: string): WorkflowJournalEntry | undefined {
-    if (!prefixIntact) return undefined;
-    const entry = journalEntries[index];
-    if (entry === undefined || entry.index !== index || entry.key !== key || !entry.ok) {
-      prefixIntact = false;
-      return undefined;
-    }
-    return entry;
-  }
-
   const worker = new Worker(WORKER_SOURCE, {
     eval: true,
     workerData: {
@@ -818,9 +792,27 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // already finishing is not an unawaited launch either.
       openLaunches.delete(callId);
       if (settled) return;
-      // `spent` rides on every response, so the worker's `budget.spent()` is a
-      // mirror of this number rather than a second tally of its own.
-      worker.postMessage({ type: "response", callId, ok, value, error, fatal, spent: spentOutputTokens });
+      // `spent` and `answered` ride on every response, so the worker's copies
+      // are mirrors of these numbers rather than second tallies of its own.
+      worker.postMessage({ type: "response", callId, ok, value, error, fatal, answered, spent: spentOutputTokens });
+      awaitReaction();
+    };
+
+    /**
+     * During a replay, have the worker say when the script has made every call
+     * it makes on what it was sent so far: the next answer waits for that.
+     */
+    const awaitReaction = () => {
+      if (replay.over) return;
+      pings++;
+      worker.postMessage({ type: "ping" });
+    };
+
+    /** Journal what an agent answered, then hand it to the script. */
+    const answer = (callId: number, entry: WorkflowJournalEntry) => {
+      recordJournal?.(entry);
+      answered++;
+      respond(callId, true, entry.ok ? entry.text : null);
     };
 
     const finish = (result: Omit<WorkflowRunResult, "meta" | "progress" | "agentCount" | "replayedCount">) => {
@@ -857,7 +849,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    async function handleAgent(callId: number, payload: AgentCallPayload): Promise<void> {
+    async function handleAgent(callId: number, payload: AgentCallPayload, after: number): Promise<void> {
       // Bound now: the optional methods are checked once, up front, so a
       // capability the host lacks fails before an agent is spawned rather than
       // after — a gate that never ran must not be mistaken for a gate that
@@ -957,27 +949,20 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
 
       // Replay before the semaphore, not after: a cached answer is not model
       // running, so it must not hold a concurrency slot that a live agent
-      // could use. Compute `journalKey` at most once (and skip completely when
-      // neither replay nor journal recording is active).
-      const needKey = prefixIntact || recordJournal !== undefined;
-      const key = needKey
+      // could use. The key is skipped when nothing replays or records.
+      const key = !replay.over || recordJournal !== undefined
         ? journalKey({
             ...payload,
             schema: serializedSchema,
           })
         : "";
-      let replayed = prefixIntact ? replayAt(index, key) : undefined;
       // A replayed answer still has to satisfy the schema. The key covers a
       // schema that *changed*, but not a journal that was hand-edited, and not
       // the empty text a torn entry leaves behind — either would hand the
       // script a null from an entry the journal claims succeeded.
-      if (replayed !== undefined && compiledSchema !== undefined) {
-        const recheck = applySchema({ ok: true, text: replayed.text ?? "" }, compiledSchema);
-        if (!recheck.ok) {
-          prefixIntact = false;
-          replayed = undefined;
-        }
-      }
+      const replayed = replay.over ? undefined : await replay.take(key, ({ text = "" }) =>
+        compiledSchema === undefined || applySchema({ ok: true, text }, compiledSchema).ok);
+      if (settled) return;
       if (replayed !== undefined) {
         replayedCount++;
         const replayedText = replayed.text ?? "";
@@ -997,7 +982,6 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
             resultPreview: preview(replayedText),
           },
         ]);
-        openLaunches.delete(callId);
         // A replayed child with a known record can still be continued by a
         // later `resume`: the host reopens it from its session file.
         if (replayed.ref !== undefined) {
@@ -1012,16 +996,8 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
         }
         // Re-recorded so this run's journal is complete on its own terms: a
         // resume of a resume must not have to walk back through a chain of
-        // earlier files to find the prefix.
-        recordJournal?.({
-          index,
-          key: replayed.key,
-          ok: true,
-          text: replayedText,
-          ...(replayed.resumed ? { resumed: true as const } : {}),
-          ...(replayed.ref !== undefined ? { ref: replayed.ref } : {}),
-        });
-        respond(callId, true, replayedText);
+        // earlier files.
+        answer(callId, { ...replayed, index, after, text: replayedText });
         return;
       }
 
@@ -1029,11 +1005,10 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
 
       /** A skip the user asked for, before the child ever started. */
       const settleSkipped = (extra: Partial<WorkflowAgentEntry>) => {
-        recordJournal?.({ index, key, ok: false, ...resumeMark });
         emit([{ ...base, queuedAt, ...extra, state: "error", skipped: true, error: "Skipped by user." }]);
         // `null`, exactly as a terminal failure gives — a skipped agent is one
         // the script's `.filter(Boolean)` was already written to survive.
-        respond(callId, true, null);
+        answer(callId, { index, key, after, ok: false, ...resumeMark });
       };
 
       // Registered for exactly as long as the call is unanswered, which is the
@@ -1046,6 +1021,14 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // since changed.
       const intent = (): LiveAgent["intent"] => live.intent;
       let attempt = 1;
+      // What attempts the user retried away spent. Still spent, so it stays on
+      // the row, in the run's totals and in `budget.spent()`.
+      let carriedTokens = 0;
+      let carriedToolCalls = 0;
+      const carriedUsage = () => ({
+        ...(carriedTokens > 0 ? { tokens: carriedTokens } : {}),
+        ...(carriedToolCalls > 0 ? { toolCalls: carriedToolCalls } : {}),
+      });
       try {
         for (;;) {
           // Held before the slot, not after: a paused run must not sit on
@@ -1080,7 +1063,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
           // why it is on its second attempt instead of losing it to the next
           // progress update.
           const attemptMark =
-            attempt > 1 ? { attempt, lastAttemptReason: "user-retry" as const } : {};
+            attempt > 1 ? { attempt, lastAttemptReason: "user-retry" as const, ...carriedUsage() } : {};
 
           const startedAt = Date.now();
           emit([{ ...base, queuedAt, startedAt, ...attemptMark }]);
@@ -1177,18 +1160,20 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
           // The stop that produced this result was ours, so run the same call
           // again rather than reporting it. The script is still awaiting this
           // `agent()`, which is the only reason a retry can mean anything.
+          // A retried attempt still spent tokens.
+          spentOutputTokens += result.outputTokens ?? 0;
           if (intent() === "retry" && !aborted) {
             live.intent = undefined;
             attempt++;
-            emit([{ ...base, queuedAt, attempt, lastAttemptReason: "user-retry" }]);
+            carriedTokens += result.tokens ?? 0;
+            carriedToolCalls += result.toolCalls ?? 0;
+            emit([{ ...base, queuedAt, attempt, lastAttemptReason: "user-retry", ...carriedUsage() }]);
             continue;
           }
 
           // Counted before the response is sent, so the very call that spent
           // them already sees them in `budget.spent()`. Failed and skipped
           // agents count too — they burned the tokens either way.
-          spentOutputTokens += result.outputTokens ?? 0;
-
           const finishedAt = Date.now();
           const common = {
             ...base,
@@ -1197,8 +1182,12 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
             ...attemptMark,
             lastProgressAt: finishedAt,
             durationMs: finishedAt - startedAt,
-            ...(result.tokens !== undefined ? { tokens: result.tokens } : {}),
-            ...(result.toolCalls !== undefined ? { toolCalls: result.toolCalls } : {}),
+            ...(result.tokens !== undefined || carriedTokens > 0
+              ? { tokens: carriedTokens + (result.tokens ?? 0) }
+              : {}),
+            ...(result.toolCalls !== undefined || carriedToolCalls > 0
+              ? { toolCalls: carriedToolCalls + (result.toolCalls ?? 0) }
+              : {}),
             ...(result.branch !== undefined ? { branch: result.branch } : {}),
             ...(result.worktreePath !== undefined ? { worktreePath: result.worktreePath } : {}),
           };
@@ -1206,9 +1195,10 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
           if (result.ok) {
             const text = result.text ?? "";
             emit([{ ...common, state: "done", resultPreview: preview(text) }]);
-            recordJournal?.({
+            answer(callId, {
               index,
               key,
+              after,
               ok: true,
               text,
               ...resumeMark,
@@ -1216,15 +1206,8 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
               // entry can still continue the agent.
               ...(base.recordId !== undefined ? { ref: base.recordId } : {}),
             });
-            respond(callId, true, text);
             return;
           }
-          // Recorded as a failure rather than left out: a gap would be read as an
-          // unchanged prefix on the next resume, silently skipping the retry this
-          // whole mechanism exists to make cheap.
-          recordJournal?.({ index, key, ok: false, ...resumeMark });
-          // A dead agent is a null in the script, not a thrown error: Claude Code
-          // scripts .filter(Boolean) rather than try/catch around every call.
           emit([
             {
               ...common,
@@ -1237,7 +1220,9 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
               ...(result.skipped ? { skipped: true } : {}),
             },
           ]);
-          respond(callId, true, null);
+          // A dead agent is a null in the script, not a thrown error: Claude Code
+          // scripts .filter(Boolean) rather than try/catch around every call.
+          answer(callId, { index, key, after, ok: false, ...resumeMark });
           return;
         }
       } finally {
@@ -1295,14 +1280,18 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
           break;
         case "call":
           if (message.method === "workflow") {
-            void handleLoadWorkflow(message.callId, message.payload as WorkflowScriptRef);
+            loads++;
+            void handleLoadWorkflow(message.callId, message.payload as WorkflowScriptRef).finally(() => { loads--; });
             break;
           }
           if (message.method !== "agent") {
             respond(message.callId, false, undefined, `Unknown workflow host method "${message.method}".`, true);
             break;
           }
-          void handleAgent(message.callId, message.payload as AgentCallPayload);
+          void handleAgent(message.callId, message.payload as AgentCallPayload, message.after);
+          break;
+        case "pong":
+          if (--pings === 0 && loads === 0) replay.next();
           break;
         case "complete": {
           // The script is done, so every launch it made should have been
@@ -1335,5 +1324,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // we did not initiate, or a hard crash.
       finish({ status: "failed", error: "Workflow worker exited before completing." });
     });
+
+    awaitReaction();
   });
 }

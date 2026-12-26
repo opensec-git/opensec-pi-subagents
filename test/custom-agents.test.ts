@@ -17,7 +17,8 @@ describe("loadCustomAgents", () => {
     originalHome = process.env.HOME;
     originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.HOME = tmpDir;
-    delete process.env.PI_CODING_AGENT_DIR;
+    // Bun's os.homedir() ignores a runtime HOME change, so point the agent dir at the sandbox too.
+    process.env.PI_CODING_AGENT_DIR = join(tmpDir, ".pi", "agent");
   });
 
   afterEach(() => {
@@ -176,7 +177,7 @@ Just a prompt.`);
     expect(agent.displayName).toBeUndefined();
     expect(agent.color).toBeUndefined();
     expect(agent.description).toBe("minimal"); // defaults to filename
-    expect(agent.builtinToolNames).toEqual(BUILTIN_TOOL_NAMES); // all tools
+    expect(agent.builtinToolNames).toBeUndefined(); // no `tools:` line: all tools
     expect(agent.extensions).toBe(true); // inherit all
     expect(agent.skills).toBe(true); // inherit all
     expect(agent.model).toBeUndefined();
@@ -201,7 +202,7 @@ Just a prompt.`);
 
     expect(agent.name).toBe("bare");
     expect(agent.description).toBe("bare");
-    expect(agent.builtinToolNames).toEqual(BUILTIN_TOOL_NAMES);
+    expect(agent.builtinToolNames).toBeUndefined();
     expect(agent.systemPrompt).toBe("Just a system prompt, no frontmatter.");
   });
 
@@ -445,6 +446,31 @@ Think hard.`);
 
     const result = loadCustomAgents(tmpDir);
     expect(result.get("deepthink")!.thinking).toBe("max");
+  });
+
+  it("reads a model's :<level> suffix as its thinking level", () => {
+    writeAgent("suffixed", `---
+model: "anthropic/claude-sonnet-4-6:high"
+---
+
+Suffixed.`);
+    writeAgent("both", `---
+model: anthropic/claude-sonnet-4-6:high
+thinking: low
+---
+
+Both.`);
+    writeAgent("tagged", `---
+model: ollama-cloud/glm-5.3-flash:cloud
+---
+
+Tagged.`);
+
+    const result = loadCustomAgents(tmpDir);
+    expect(result.get("suffixed")).toMatchObject({ model: "anthropic/claude-sonnet-4-6", thinking: "high" });
+    // An explicit thinking: wins over the suffix.
+    expect(result.get("both")).toMatchObject({ model: "anthropic/claude-sonnet-4-6", thinking: "low" });
+    expect(result.get("tagged")).toMatchObject({ model: "ollama-cloud/glm-5.3-flash:cloud", thinking: undefined });
   });
 
   it("accepts max_turns: 0 as unlimited", () => {
@@ -1075,6 +1101,59 @@ Good body.`);
     }
   });
 
+  // Claude Code agent files name tools in PascalCase (`Read`, `Glob`) and deny
+  // with `disallowedTools`. Read literally, such a file got no built-in tools and
+  // an ignored denylist (upstream #396).
+  describe("Claude Code tool names", () => {
+    it("maps built-in names case-insensitively and Glob/MultiEdit to their pi names", () => {
+      writeAgent("cc", `---
+tools: Read, Grep, glob, LS, Bash, Edit, MultiEdit, Write, WebFetch
+---
+Prompt.`);
+      // WebFetch has no pi built-in: it passes through so runAgent still warns about it.
+      expect(loadCustomAgents(tmpDir).get("cc")!.builtinToolNames)
+        .toEqual(["read", "grep", "find", "ls", "bash", "edit", "write", "WebFetch"]);
+    });
+
+    it("reads Claude Code's disallowedTools key and maps its names", () => {
+      writeAgent("cc", `---
+disallowedTools: Write, Glob
+---
+Prompt.`);
+      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["Write", "write", "Glob", "find"]);
+    });
+
+    it("keeps the exact deny entry next to the built-in it maps to", () => {
+      // An extension tool named `glob` must stay denied, not turn into a deny of `find` only.
+      writeAgent("cc", `---
+disallowed_tools: glob, read
+---
+Prompt.`);
+      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["glob", "find", "read"]);
+    });
+
+    it("prefers disallowed_tools when both keys are present", () => {
+      writeAgent("cc", `---
+disallowed_tools: bash
+disallowedTools: write
+---
+Prompt.`);
+      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["bash"]);
+    });
+
+    it("leaves pi-style entries unchanged", () => {
+      writeAgent("pi", `---
+tools: read, grep, ext:foo/bar
+disallowed_tools: write
+---
+Prompt.`);
+      const agent = loadCustomAgents(tmpDir).get("pi")!;
+      expect(agent.builtinToolNames).toEqual(["read", "grep"]);
+      expect(agent.extSelectors).toEqual(["ext:foo/bar"]);
+      expect(agent.disallowedTools).toEqual(["write"]);
+    });
+  });
+
   // `/agents → Eject` writes an AgentConfig back out as frontmatter. That writer
   // and this loader are the two halves of one format, but nothing pinned them
   // together — so a field can serialize to something the loader reads back
@@ -1097,9 +1176,18 @@ Good body.`);
       expect(roundTrip({ builtinToolNames: ["read", "grep"] }).builtinToolNames).toEqual(["read", "grep"]);
     });
 
-    it("preserves the full built-in set", () => {
+    it("preserves `ext:` and `mcp__` entries", () => {
+      const own = { builtinToolNames: ["read"], extSelectors: ["ext:foo/bar"], mcpToolPatterns: ["mcp__gh__*"] };
+      expect(roundTrip(own)).toMatchObject(own);
+      expect(roundTrip({ ...own, builtinToolNames: undefined })).toMatchObject({ ...own, builtinToolNames: BUILTIN_TOOL_NAMES });
+      expect(roundTrip({ ...own, builtinToolNames: [] })).toMatchObject({ ...own, builtinToolNames: [] });
+    });
+
+    it("preserves the full built-in set, listed or not", () => {
       expect(roundTrip({ builtinToolNames: [...BUILTIN_TOOL_NAMES] }).builtinToolNames)
         .toEqual([...BUILTIN_TOOL_NAMES]);
+      // A list overrides the user's default tools, so an agent without one must not get one.
+      expect(roundTrip({}).builtinToolNames).toBeUndefined();
     });
 
     it("preserves an empty tool list instead of widening it to every built-in", () => {

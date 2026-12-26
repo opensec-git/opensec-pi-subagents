@@ -39,18 +39,26 @@
  *
  * Because `Date` and `Math` come *from the realm*, they cannot be neutered by
  * injection — there is nothing to inject over. So the compiled source is
- * prefixed with a prelude that runs inside the realm and reassigns `Date.now`
- * and `Math.random` in place, then lexically shadows `Date` with a subclass
- * whose zero-argument constructor throws. Lexical shadowing rather than a global
- * assignment because a `const` in the IIFE scope cannot be reached around.
+ * prefixed with a prelude that runs inside the realm and lexically shadows both
+ * names: `Date` with a subclass whose `now()` and zero-argument constructor
+ * throw, `Math` with an object that inherits the realm's and overrides
+ * `random`. Lexical shadowing because it is the one thing every runtime allows:
+ * standalone Pi-Bolt makes built-ins read-only in every realm, so assigning
+ * over `Date.now` or `Math.random` there changes nothing, without an error. The
+ * prelude still makes those assignments, and points `globalThis.Date` and
+ * `globalThis.Math` at its own, as a best effort that covers
+ * `new globalThis.Date()` and the like where the realm allows it.
  *
- * Determinism is enforced because a workflow's journal is replayed by prefix on
- * resume: a script that reads the clock produces a different prefix on the
- * second run and the replay silently diverges.
+ * Determinism is enforced because a resume replays the workflow's journal by
+ * making the same calls again: a script that reads the clock makes other calls
+ * on the second run, and nothing recorded matches them.
  */
 
 /**
- * Runs inside the realm, ahead of the script body, on a single line.
+ * Runs inside the realm, ahead of the script body, on a single line. The body
+ * then runs in an inner function, so its own declarations — a `const Math`, or
+ * in a nested script a `const args` — shadow the prelude's and the wrapper's
+ * names instead of colliding with them.
  *
  * One line matters: the body starts on the same line as the wrapper and this
  * prelude, so the script's line N is the compiled source's line N and reported
@@ -61,18 +69,26 @@
  * positive `lineOffset` but ignores a negative one, which put every frame one
  * line below the line the author wrote.
  */
-const DETERMINISM_PRELUDE =
-  "const Date = (function () {" +
+export const DETERMINISM_PRELUDE =
+  "const { Date, Math } = (function () {" +
   " const RealDate = globalThis.Date;" +
+  " const RealMath = globalThis.Math;" +
   " const die = function (what) {" +
   " throw new Error(what + \" is unavailable in workflow scripts (breaks resume)." +
   " Stamp results after the workflow returns, or pass timestamps via `args`.\");" +
   " };" +
-  " RealDate.now = function () { return die(\"Date.now()\"); };" +
-  " Math.random = function () { return die(\"Math.random()\"); };" +
-  " return class WorkflowDate extends RealDate {" +
+  " const now = function () { return die(\"Date.now()\"); };" +
+  " const random = function () { return die(\"Math.random()\"); };" +
+  " const WorkflowDate = class WorkflowDate extends RealDate {" +
+  " static now() { return now(); }" +
   " constructor() { if (arguments.length === 0) die(\"new Date()\"); super(...arguments); }" +
   " };" +
+  " const WorkflowMath = Object.create(RealMath, { random: { value: random } });" +
+  " try { RealDate.now = now; } catch (error) {}" +
+  " try { RealMath.random = random; } catch (error) {}" +
+  " try { globalThis.Date = WorkflowDate; } catch (error) {}" +
+  " try { globalThis.Math = WorkflowMath; } catch (error) {}" +
+  " return { Date: WorkflowDate, Math: WorkflowMath };" +
   "})();";
 
 export const WORKER_SOURCE = `"use strict";
@@ -104,6 +120,11 @@ const pendingCalls = new Map();
  * agents, and an agent's response is the only thing the script waits on.
  */
 let spentOutput = 0;
+/**
+ * Agents the script has an answer from, mirrored like the tokens. Every call
+ * carries it: what the script knew when it made the call.
+ */
+let answered = 0;
 
 function callHost(method, payload) {
   // Drain first, so the phase() that named this agent reaches the host ahead of
@@ -112,13 +133,20 @@ function callHost(method, payload) {
   return new Promise(function (resolve, reject) {
     const callId = nextCallId++;
     pendingCalls.set(callId, { resolve: resolve, reject: reject });
-    port.postMessage({ type: "call", callId: callId, method: method, payload: payload });
+    port.postMessage({ type: "call", callId: callId, method: method, payload: payload, after: answered });
   });
 }
 
 port.on("message", function (message) {
+  if (message && message.type === "ping") {
+    // The script reacts to a message in the microtasks that follow it, so its
+    // calls are on their way before this.
+    setImmediate(function () { port.postMessage({ type: "pong" }); });
+    return;
+  }
   if (!message || message.type !== "response") return;
   if (typeof message.spent === "number") spentOutput = message.spent;
+  if (typeof message.answered === "number") answered = message.answered;
   const waiter = pendingCalls.get(message.callId);
   if (!waiter) return;
   pendingCalls.delete(message.callId);
@@ -213,10 +241,10 @@ function flushProgress() {
 /* ------------------------------------------------------------------ *
  * The JSON boundary
  *
- * Checked here rather than relying on structured clone, which happily
- * carries cycles, BigInt and Maps that the progress log and the resume
- * journal cannot represent. Rejecting loudly beats writing a journal
- * that will not replay.
+ * What crosses is JSON, by JSON's own rules: an undefined property is left
+ * out, and undefined, NaN or Infinity in a value's place becomes null. What
+ * JSON has no answer for (a cycle, a BigInt, a function) or would turn into
+ * an empty object (a Map) is refused by name.
  * ------------------------------------------------------------------ */
 
 let realmObjectPrototype = null;
@@ -261,15 +289,7 @@ function boundaryError(what, path) {
 function assertBoundary(value, path, seen) {
   if (value === null) return;
   const kind = typeof value;
-  if (kind === "string" || kind === "boolean") return;
-  if (kind === "number") {
-    if (!Number.isFinite(value)) throw boundaryError("a non-finite number", path);
-    return;
-  }
-  if (kind === "undefined") {
-    if (path === "the workflow result") return;
-    throw boundaryError("undefined", path);
-  }
+  if (kind === "string" || kind === "boolean" || kind === "number" || kind === "undefined") return;
   if (kind === "bigint") throw boundaryError("a BigInt", path);
   if (kind === "symbol") throw boundaryError("a symbol", path);
   if (kind === "function") throw boundaryError("a function", path);
@@ -285,11 +305,6 @@ function assertBoundary(value, path, seen) {
   if (Array.isArray(value)) {
     const length = value.length;
     for (let i = 0; i < length; i++) {
-      // A sparse array round-trips through JSON as nulls, which silently
-      // changes the data. Reject instead.
-      if (!Object.prototype.hasOwnProperty.call(value, i)) {
-        throw boundaryError("a sparse array", path + "[" + i + "]");
-      }
       assertBoundary(value[i], path + "[" + i + "]", seen);
     }
     seen.delete(value);
@@ -525,7 +540,7 @@ async function agentIn(scope, prompt, opts) {
   const gate = optionalText(options.gate, "agent() opts.gate");
   const resume = optionalText(options.resume, "agent() opts.resume");
   const effort = optionalText(options.effort, "agent() opts.effort");
-  const schema = options.schema;
+  let schema = options.schema;
   if (schema !== undefined) {
     if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
       throw new Error("agent() opts.schema must be a JSON Schema object.");
@@ -533,7 +548,7 @@ async function agentIn(scope, prompt, opts) {
     // Structured clone would happily carry a Map or a cycle that neither the
     // journal key nor the tool's parameters can survive. Same check the return
     // value gets.
-    checkBoundary(schema, "agent() opts.schema");
+    schema = JSON.parse(JSON.stringify(checkBoundary(schema, "agent() opts.schema")));
   }
   if (effort !== undefined && EFFORT_LEVELS.indexOf(effort) === -1) {
     throw new Error("agent() opts.effort must be one of: " + EFFORT_LEVELS.join(", ") + ".");
@@ -607,6 +622,11 @@ async function agentIn(scope, prompt, opts) {
   }
 }
 
+/** Say why a parallel()/pipeline() slot is null: the run's \`<failures>\` lists it. */
+function reportFailure(slot, error) {
+  emit({ type: "workflow_log", message: slot + " failed: " + describe(error), failure: true });
+}
+
 /**
  * A barrier: every thunk starts now, and nothing past the await runs until all
  * of them have settled. A thunk that throws resolves to null rather than
@@ -620,11 +640,12 @@ async function parallel(thunks) {
     }
   }
   const settled = await Promise.all(
-    list.map(async function (thunk) {
+    list.map(async function (thunk, index) {
       try {
         return await thunk();
       } catch (error) {
         if (isFatal(error)) throw error;
+        reportFailure("parallel[" + index + "]", error);
         return null;
       }
     })
@@ -639,7 +660,10 @@ async function parallel(thunks) {
  * the stages that latency is measured in minutes.
  *
  * A stage that throws drops that item to null and skips its remaining stages.
- * Every stage sees (previousResult, originalItem, index).
+ * A stage that returns null ends the item's chain too, as does a null item: the
+ * next stage would otherwise spend an agent on "verify null", and a failed
+ * agent() is exactly what hands a stage that null. An item that is a promise is
+ * awaited first. Every stage sees (previousResult, originalItem, index).
  */
 async function pipeline(items, ...stages) {
   const list = toList(items, "pipeline(items, ...stages)");
@@ -649,17 +673,19 @@ async function pipeline(items, ...stages) {
     }
   }
   const settled = await Promise.all(
-    list.map(async function (item, index) {
-      let value = item;
-      for (let s = 0; s < stages.length; s++) {
-        try {
+    list.map(async function (entry, index) {
+      try {
+        const item = await entry;
+        let value = item;
+        for (let s = 0; s < stages.length && value !== null; s++) {
           value = await stages[s](value, item, index);
-        } catch (error) {
-          if (isFatal(error)) throw error;
-          return null;
         }
+        return value;
+      } catch (error) {
+        if (isFatal(error)) throw error;
+        reportFailure("pipeline[" + index + "]", error);
+        return null;
       }
-      return value;
     })
   );
   return toRealmArray(settled);
@@ -738,9 +764,11 @@ async function workflowIn(scope, nameOrRef, args) {
     try {
       const compiled = new vm.Script(
         // \`meta\` is deliberately not a parameter: the body still opens with its
-        // own \`const meta = { ... }\` (extractMeta strips only the \`export\`), so a
-        // parameter of that name would collide with it.
-        "(async (agent, phase, log, workflow, console, args) => {" + PRELUDE + loaded.body + "\\n})",
+        // own \`const meta = { ... }\` (extractMeta strips only the \`export\`).
+        // The body's inner function lets its own declarations shadow these
+        // parameters (see PRELUDE).
+        "(async (agent, phase, log, workflow, console, args) => {" + PRELUDE +
+          " return (async () => {" + loaded.body + "\\n})(); })",
         { filename: "workflow:" + loaded.name + ".js" }
       );
       run = compiled.runInContext(realmContext);
@@ -751,7 +779,8 @@ async function workflowIn(scope, nameOrRef, args) {
   }
 
   const value = await run(child.agent, child.phase, child.log, child.workflow, child.console, args);
-  checkBoundary(value, 'the result of workflow("' + label + '")');
+  // A child that returns nothing hands back undefined, as a top-level script may.
+  if (value !== undefined) checkBoundary(value, 'the result of workflow("' + label + '")');
   return value;
 }
 
@@ -821,7 +850,7 @@ async function main() {
 
   // The wrapper and prelude share the body's first line (see PRELUDE), so a
   // thrown error points at the line the author wrote with no lineOffset.
-  const script = new vm.Script("(async () => {" + PRELUDE + workerData.body + "\\n})()", {
+  const script = new vm.Script("(async () => {" + PRELUDE + " return (async () => {" + workerData.body + "\\n})(); })()", {
     filename: "workflow.js",
   });
 

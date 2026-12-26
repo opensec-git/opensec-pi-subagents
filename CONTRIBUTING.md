@@ -1,4 +1,4 @@
-# Contributing to @kushalkhemka/opensec-pi-subagents
+# Contributing to opensec-pi-subagents
 
 This guide exists to save both sides time.
 

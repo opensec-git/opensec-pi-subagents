@@ -28,7 +28,7 @@ vi.mock("../src/settings.js", async (importOriginal) => ({
   globalProjectTrustMode: () => "pi",
 }));
 
-import type { AgentManager } from "../src/agent-manager.js";
+import { AgentManager } from "../src/agent-manager.js";
 import { SUBAGENT_TOOL_NAMES } from "../src/agent-runner.js";
 import { NO_FALLBACK, registerAgents, setFallbackSubagent } from "../src/agent-types.js";
 import subagentsExtension, { WORKFLOW_ENTRY_TYPE, WORKFLOW_FILE_FLAG } from "../src/index.js";
@@ -232,6 +232,7 @@ describe("createWorkflowHost — spawn mapping", () => {
       ctx: ctx({
         modelRegistry: {
           find: vi.fn(() => model),
+          getAll: vi.fn(() => [model]),
           getAvailable: vi.fn(() => [model]),
         },
       }),
@@ -1197,6 +1198,59 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
   });
 });
 
+describe("SubagentWorkflow — agent files edited mid-session", () => {
+  const modelA = { id: "model-a", name: "A", provider: "anthropic" };
+  const modelB = { id: "model-b", name: "B", provider: "anthropic" };
+  const scout = (model: string) => `---\ndescription: scouts\nmodel: ${model}\n---\nbody`;
+  let hermetic: Hermetic;
+  let booted: ReturnType<typeof makePi>;
+
+  beforeEach(() => {
+    hermetic = hermeticDir({
+      settings: { schedulingEnabled: false, workflowsEnabled: true },
+      agentFiles: { scout: scout("anthropic/model-a") },
+    });
+    booted = makePi();
+    subagentsExtension(booted.pi);
+  });
+
+  afterEach(async () => {
+    await flush();
+    hermetic.restore();
+    vi.restoreAllMocks();
+  });
+
+  it("spawns children from the agent file as it is now, not as it was at boot", async () => {
+    const spawnAndWait = vi
+      .spyOn(AgentManager.prototype, "spawnAndWait")
+      .mockImplementation(async (_pi, _ctx, _type, _prompt, _options, onSpawned) => {
+        onSpawned?.("agent-1");
+        return { id: "agent-1", record: record() };
+      });
+    writeFileSync(join(hermetic.dir, ".pi", "agents", "scout.md"), scout("anthropic/model-b"));
+
+    const models = [modelA, modelB];
+    const script = `${inlineScript}await agent("go", { agentType: "scout" });\n`;
+    await booted.tools.get("SubagentWorkflow").execute(
+      "tc-reload",
+      { script },
+      undefined,
+      undefined,
+      ctx({
+        cwd: hermetic.dir,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => models.find(m => m.provider === provider && m.id === id)),
+          getAvailable: vi.fn(() => models),
+        },
+      }),
+    );
+
+    await vi.waitFor(() => expect(spawnAndWait).toHaveBeenCalled(), { timeout: 10_000 });
+    expect(spawnAndWait.mock.calls[0][2]).toBe("scout");
+    expect((spawnAndWait.mock.calls[0][4] as { model?: unknown }).model).toBe(modelB);
+  });
+});
+
 /* ------------------------------------------------------------------------- *
  * The CLI flag
  * ------------------------------------------------------------------------- */
@@ -1337,6 +1391,32 @@ describe("--subagents-workflow-file", () => {
     expect(sent, "the run's outcome must reach the model").toBeTruthy();
     expect(sent![1]).toMatchObject({ deliverAs: "nextTurn" });
     expect(String(sent![0].content)).toContain("<result>all clear</result>");
+  });
+
+  it("under print mode, hands the result to the held run instead of a next turn that never comes", async () => {
+    // A `nextTurn` message is not a pending message, so the headless hold saw
+    // no running work and nothing queued, settled, and pi exited with the
+    // result only in the session entry.
+    const path = join(hermetic.dir, "flow.js");
+    writeFileSync(path, `${fileScript}return "all clear";\n`);
+    const booted = makePi({ [WORKFLOW_FILE_FLAG]: path });
+    subagentsExtension(booted.pi);
+    const printCtx = ctx({ mode: "print", cwd: hermetic.dir });
+
+    await booted.lifecycle.get("session_start")?.({}, printCtx);
+    // The main agent's turn ends while the run is still going.
+    const settled = await booted.lifecycle.get("agent_before_settle")?.(
+      { outcome: "completed", entries: [], context: { pendingMessages: [] } },
+      printCtx,
+    );
+
+    expect(settled?.continue, "the hold has to continue the run with the result").toBe(true);
+    const notice = settled.entries.find((e: any) => e.customType === "subagent-notification");
+    expect(String(notice?.content)).toContain("<result>all clear</result>");
+    expect(booted.pi.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ customType: "workflow-result" }),
+      expect.anything(),
+    );
   });
 
   it("renders the persisted entry through the shared workflow card layout", async () => {
@@ -1720,5 +1800,58 @@ describe("collisions with another extension", () => {
     expect(booted.pi.setActiveTools).not.toHaveBeenCalled();
     expect(booted.pi.getActiveTools()).toContain("SubagentWorkflow");
     expect(warnings(context)).toEqual([]);
+  });
+});
+
+describe("SubagentWorkflow — agent files edited mid-session (#483)", () => {
+  const modelA = { id: "model-a", name: "A", provider: "anthropic" };
+  const modelB = { id: "model-b", name: "B", provider: "anthropic" };
+  const scout = (model: string) => `---\ndescription: scouts\nmodel: ${model}\n---\nbody`;
+  let hermetic: Hermetic;
+  let booted: ReturnType<typeof makePi>;
+
+  beforeEach(() => {
+    hermetic = hermeticDir({
+      settings: { schedulingEnabled: false, workflowsEnabled: true },
+      agentFiles: { scout: scout("anthropic/model-a") },
+    });
+    booted = makePi();
+    subagentsExtension(booted.pi);
+  });
+
+  afterEach(async () => {
+    await flush();
+    hermetic.restore();
+    vi.restoreAllMocks();
+  });
+
+  it("spawns children from the agent file as it is now, not as it was at boot", async () => {
+    const spawnAndWait = vi
+      .spyOn(AgentManager.prototype, "spawnAndWait")
+      .mockImplementation(async (_pi, _ctx, _type, _prompt, _options, onSpawned) => {
+        onSpawned?.("agent-1");
+        return { id: "agent-1", record: record() };
+      });
+    writeFileSync(join(hermetic.dir, ".pi", "agents", "scout.md"), scout("anthropic/model-b"));
+
+    const models = [modelA, modelB];
+    const script = `${inlineScript}await agent("go", { agentType: "scout" });\n`;
+    await booted.tools.get("SubagentWorkflow").execute(
+      "tc-483",
+      { script },
+      undefined,
+      undefined,
+      ctx({
+        cwd: hermetic.dir,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => models.find(m => m.provider === provider && m.id === id)),
+          getAvailable: vi.fn(() => models),
+        },
+      }),
+    );
+
+    await vi.waitFor(() => expect(spawnAndWait).toHaveBeenCalled(), { timeout: 10_000 });
+    expect(spawnAndWait.mock.calls[0][2]).toBe("scout");
+    expect(spawnAndWait.mock.calls[0][4].model).toBe(modelB);
   });
 });

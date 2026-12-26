@@ -110,7 +110,7 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ schedulingEnabled: true });
 
     // Absence — caller's "use default" signal — must not become a stored false.
-    saveSettings({}, projectDir);
+    saveSettings({ schedulingEnabled: undefined }, projectDir);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -196,7 +196,7 @@ describe("settings persistence", () => {
     saveSettings({ backgroundByDefault: true }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ backgroundByDefault: true });
 
-    saveSettings({}, projectDir);
+    saveSettings({ backgroundByDefault: undefined }, projectDir);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -859,6 +859,28 @@ describe("settings persistence", () => {
   });
 
   describe("saveAndEmitChanged", () => {
+    it("only saves changed keys and leaves global defaults and other edits alone", () => {
+      writeGlobal({ graceTurns: 5 });
+      const before = { maxConcurrent: 2, graceTurns: 5 };
+      saveAndEmitChanged({ ...before, maxConcurrent: 4 }, "changed", vi.fn(), projectDir, before);
+      expect(JSON.parse(readFileSync(projectFile(), "utf8"))).toEqual({ maxConcurrent: 4 });
+      writeFileSync(projectFile(), '{"maxConcurrent":4,"unknown":1}');
+      saveAndEmitChanged({ ...before, maxConcurrent: undefined }, "unset", vi.fn(), projectDir, before);
+      expect(JSON.parse(readFileSync(projectFile(), "utf8"))).toEqual({ unknown: 1 });
+      expect(JSON.parse(readFileSync(globalFile(), "utf8"))).toEqual({ graceTurns: 5 });
+    });
+
+    it("keeps untrusted edits in memory and never overwrites invalid project settings", () => {
+      writeGlobal({ graceTurns: 5 });
+      expect(saveAndEmitChanged({ graceTurns: 8 }, "changed", vi.fn(), projectDir, {}, false).level).toBe("warning");
+      expect(existsSync(projectFile())).toBe(false);
+      expect(loadSettings(projectDir)).toEqual({ graceTurns: 5 });
+      writeProject({});
+      writeFileSync(projectFile(), "bad");
+      expect(saveSettings({ graceTurns: 9 }, projectDir)).toBe(false);
+      expect(readFileSync(projectFile(), "utf8")).toBe("bad");
+    });
+
     it("persists, emits with persisted=true, and returns info toast on success", () => {
       const emit = vi.fn();
       const snapshot = { maxConcurrent: 5, graceTurns: 2 };

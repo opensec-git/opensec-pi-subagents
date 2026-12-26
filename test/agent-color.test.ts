@@ -67,3 +67,7 @@ describe("renderAgentNameLabel", () => {
       .toBe("<muted>Agent</muted>");
   });
 });
+
+it("renders a custom display name on one terminal row", () => {
+  expect(renderAgentNameLabel("Code\nReviewer\tA\r", undefined, theme)).toBe("Code Reviewer A");
+});

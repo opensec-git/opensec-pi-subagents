@@ -20,6 +20,25 @@ jobs:
       - run: npm run typecheck
       - run: npm run test
 
+  # The Bun bundle Pi-Bolt loads (dist-bun/), and the publish/ folder it is published from.
+  bun-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - run: npm run build:bun
+      - name: Load dist-bun/index.js under Bun
+        run: npm run test:bun
+      - name: Assemble publish/
+        run: npm run pack:bun
+
   # The earliest Pi the peerDependencies claim (`>=1.1.0`). The devDependencies, and the
   # `overrides` that keep npm from mixing Pi versions, pin the Pi that Pi-Bolt ships (1.10.0);
   # this job pins every @earendil-works package to the floor instead and runs the suite on that

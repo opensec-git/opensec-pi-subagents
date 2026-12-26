@@ -5,8 +5,8 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import type { Model } from "@earendil-works/pi-ai";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, LoadExtensionsResult, ResourceLoader } from "@earendil-works/pi-coding-agent";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import {
@@ -20,11 +20,13 @@ import {
   type ExtensionAPI,
   getAgentDir,
   type InlineExtension,
+  parseArgs,
   SessionManager,
   SettingsManager,
   type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
-import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
+import { abortable } from "./abortable.js";
+import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType, POWERSHELL_TOOL_NAME } from "./agent-types.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { boundCodemodeTimeout, CODEMODE_TOOL_NAME, codemodeDeadlineSeconds, createCodemodeAudit, getCodemodeTimeoutSeconds } from "./codemode-guard.js";
 import { buildParentContext, extractText } from "./context.js";
@@ -33,13 +35,14 @@ import { createDiscoveryCache } from "./discovery-cache.js";
 import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { unresolvedModelNote } from "./model-resolver.js";
-import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
+import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { getWatchdogExemptTools, type PromptTool, stripToolLines } from "./orchestration.js";
 import { isProjectCodeTrusted, isProjectTrustedBy } from "./project-trust.js";
 import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
+import { CONTINUATION_ENTRY } from "./session-file.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentConfig, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -54,7 +57,9 @@ export const SUBAGENT_TOOL_NAMES = {
   WORKFLOW: "SubagentWorkflow",
   GET_RESULT: "get_subagent_result",
   STEER: "steer_subagent",
+  STOP: "stop_subagent",
   LIST: "list_subagents",
+  WORKFLOW_STOP: "workflow_stop",
 } as const;
 
 /** Names of tools registered by this extension that subagents must NOT inherit. */
@@ -121,7 +126,14 @@ function extensionPackageName(extPath: string): string | undefined {
     if (
       typeof pkg.name === "string" &&
       Array.isArray(entries) &&
-      entries.some((e) => typeof e === "string" && resolve(dir, e) === entry)
+      entries.some((e) => {
+        if (typeof e !== "string") return false;
+        // A declaration may name a directory (`"./dist"`) that pi resolves to
+        // `dist/index.js`, so an entry under it belongs to this package too. The
+        // separator keeps `dist-v2` from matching `"./dist"`.
+        const declared = resolve(dir, e);
+        return declared === entry || entry.startsWith(`${declared}${sep}`);
+      })
     ) {
       const short = pkg.name.startsWith("@") ? pkg.name.slice(pkg.name.indexOf("/") + 1) : pkg.name;
       resolved = short.toLowerCase();
@@ -226,6 +238,21 @@ function paceAgentLaunch(signal?: AbortSignal): Promise<void> | undefined {
 
 const MAX_PROMPT_MEMO = 16;
 const stripToolLinesMemo = new Map<string, string>();
+
+// Pi renders the child's own skills, model (since 1.9.1) and cwd. Anchor on
+// the parent's exact cwd so custom prompts and trailing policy sections survive.
+function inheritedInstructions(prompt: string, cwd: string): string {
+  const marker = `\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
+  const at = prompt.lastIndexOf(marker);
+  if (at < 0) return prompt;
+  let head = prompt.slice(0, at);
+  for (const name of ["model", "skills"]) {
+    if (!head.endsWith(`\n</${name}>`)) continue;
+    const start = head.lastIndexOf(`\n\n<${name}>\n`);
+    if (start >= 0) head = head.slice(0, start);
+  }
+  return head + prompt.slice(at + marker.length);
+}
 
 function memoizedStripToolLines(parentPrompt: string, lacked: readonly PromptTool[]): string {
   if (lacked.length === 0) return parentPrompt;
@@ -334,6 +361,23 @@ export function parseExtSelectors(entries: string[]): {
   return { extNames, narrowing };
 }
 
+/** Pi's MCP resource tools, which it counts as MCP tools alongside `mcp__<server>__<tool>`. */
+const MCP_RESOURCE_TOOL_NAMES = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
+
+/** The tools that reach `codemode`/`deferred` MCP tools, which are not declared to the model. */
+const MCP_BRIDGE_TOOL_NAMES = new Set([CODEMODE_TOOL_NAME, "tool_search"]);
+
+const isMcpToolName = (name: string) => name.startsWith("mcp__") || MCP_RESOURCE_TOOL_NAMES.has(name);
+
+/** Whether `name` matches one of the entries: an exact name or a `*` pattern, as in Pi's tool flags. */
+function matchesToolPattern(name: string, patterns: readonly string[]): boolean {
+  return patterns.some((p) =>
+    p.includes("*")
+      ? new RegExp(`^${p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(name)
+      : p === name,
+  );
+}
+
 /** Name of the inline extension that enforces a subagent's tool scope. */
 const TOOL_SCOPE_GUARD_NAME = "subagent-tool-scope";
 /** The loader path pi gives that inline extension. */
@@ -421,6 +465,10 @@ export function installExtensionToolScope(
     disallowedSet: Set<string> | undefined;
     extNames: Set<string>;
     narrowing: Map<string, Set<string>>;
+    /** `mcp__` entries from `tools:`; undefined leaves MCP tools to the rules above. */
+    mcpToolPatterns?: string[];
+    /** Tools the child's extensions turned off at `session_start`; not switched back on here. */
+    turnedOff?: ReadonlySet<string>;
     /**
      * Injected `customTools` to keep active regardless of the built-in list.
      *
@@ -434,7 +482,7 @@ export function installExtensionToolScope(
     guard?: ToolScopeGuard;
   },
 ): void {
-  const { loader, toolNames, disallowedSet, extNames, narrowing, readmitToolNames, guard } = ctx;
+  const { loader, toolNames, disallowedSet, extNames, narrowing, mcpToolPatterns, turnedOff, readmitToolNames, guard } = ctx;
   // A loaded extension's manifest is fixed for the session; read each once, not per tool call.
   const canonsByPath = new Map<string, string[]>();
   let cachedScope: Set<string> | undefined;
@@ -468,6 +516,20 @@ export function installExtensionToolScope(
         keep.add(name);
       }
     }
+    // `mcp__` entries, as in Pi's `--tools`: only matching MCP tools stay, from whichever
+    // extension serves them, even one the `ext:` opt-in left out, and so do the bridges
+    // that reach them.
+    if (mcpToolPatterns) {
+      for (const name of keep) {
+        if (isMcpToolName(name) && !matchesToolPattern(name, mcpToolPatterns)) keep.delete(name);
+      }
+      for (const extension of loadedExts) {
+        for (const name of extension.tools.keys()) {
+          if (disallowedSet?.has(name)) continue;
+          if (MCP_BRIDGE_TOOL_NAMES.has(name) || matchesToolPattern(name, mcpToolPatterns)) keep.add(name);
+        }
+      }
+    }
     for (const name of EXCLUDED_TOOL_NAMES) keep.delete(name);
     // Injected tools are legitimately active for this agent — re-admit them so
     // the renarrow keeps them in the active set and beforeToolCall doesn't
@@ -480,10 +542,15 @@ export function installExtensionToolScope(
     return keep;
   };
 
-  // Names this agent selects explicitly: its built-ins, injected tools, and
-  // `ext:foo/bar` narrowings. Pi activates a named tool even when it is
-  // `defaultActive: false`, as `--tools` does.
-  const named = new Set([...toolNames, ...readmitToolNames, ...[...narrowing.values()].flatMap((s) => [...s])]);
+  // Names this agent selects explicitly: its built-ins, injected tools,
+  // `ext:foo/bar` narrowings and exact `mcp__` entries. Pi activates a named tool
+  // even when it is `defaultActive: false`, as `--tools` does.
+  const named = new Set([
+    ...toolNames,
+    ...readmitToolNames,
+    ...[...narrowing.values()].flatMap((s) => [...s]),
+    ...(mcpToolPatterns ?? []).filter((p) => !p.includes("*")),
+  ]);
 
   // Activate what Pi itself would: only tools declared to the model (`direct`/
   // `model-only` exposure), and of those only named ones or ones not opted out
@@ -523,6 +590,7 @@ export function installExtensionToolScope(
         continue;
       }
       if (exposure !== "direct" && exposure !== "model-only") continue;
+      if (turnedOff?.has(name)) continue;
       if (named.has(name) || session.getToolDefinition(name)?.defaultActive !== false) {
         next.push(name);
       }
@@ -583,8 +651,8 @@ export function setDefaultMaxTurns(n: number | undefined): void { defaultMaxTurn
  * before the run starts, and a second copy of the expression would drift from
  * the one below that enforces it.
  */
-export function resolveEffectiveMaxTurns(type: string, explicit?: number): number | undefined {
-  return normalizeMaxTurns(explicit ?? getAgentConfig(type)?.maxTurns ?? defaultMaxTurns);
+export function resolveEffectiveMaxTurns(type: string, explicit?: number, own?: AgentConfig): number | undefined {
+  return normalizeMaxTurns(explicit ?? (own ?? getAgentConfig(type))?.maxTurns ?? defaultMaxTurns);
 }
 
 /**
@@ -867,6 +935,7 @@ export interface RunOptions {
    * under the type's *current* definition, not the one the original run used.
    */
   resumeSessionFile?: string;
+  resumeLeafId?: string;
   /**
    * True when another agent spawned this one. Its session is persisted under
    * `rememberAgents` like a top-level one: the owning parent can resume it by
@@ -908,6 +977,7 @@ export interface RunOptions {
   /** Called on streaming text deltas from the assistant response. */
   onTextDelta?: (delta: string, fullText: string) => void;
   onSessionCreated?: (session: AgentSession) => void;
+  onDetachedPrompt?: DriveOptions["onDetachedPrompt"];
   /** Called at the end of each agentic turn with the cumulative count. */
   onTurnEnd?: (turnCount: number) => void;
   /**
@@ -934,6 +1004,12 @@ export interface RunOptions {
    * fails at the call that wrote it rather than inside the child.
    */
   structuredOutput?: CompiledSchema;
+  /**
+   * The agent's definition, when the caller resolved `type` in its own registry
+   * (nested delegation reads agent files at each call). Without it `type` is
+   * looked up in the session's registry.
+   */
+  agentConfig?: AgentConfig;
   /** Runtime bridge for opt-in child-safe nested delegation. */
   nestedRuntime?: {
     manager: NestedAgentManager;
@@ -998,39 +1074,49 @@ function getLastAssistantText(session: AgentSession, startIndex = 0): string {
   return "";
 }
 
-/**
- * Error message of THIS invocation's final assistant message, when that turn
- * failed. Two failure shapes, both keyed off how the final turn STOPPED:
- *   - stopReason "error": a provider failure pi resolved instead of rejecting
- *     (any text; partial output is surfaced separately).
- *   - stopReason "length" with NO text: a silent max-token death — the run hit
- *     the output-token ceiling before writing anything, which would otherwise
- *     land as a "completed" run with an empty result (the #144 symptom).
- * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
- * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
- * "aborted" is handled by the manager's abort flag / "stopped" guard, not here.
- * Bounded by `startIndex` (like the text fallback) so a resume that produced no
- * assistant message of its own never inherits a PRIOR turn's stop reason.
- */
-function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
+/** The last assistant message at or after `startIndex`: how this invocation's final turn ended. */
+function finalAssistant(session: AgentSession, startIndex: number): AssistantMessage | undefined {
   for (let i = session.messages.length - 1; i >= startIndex; i--) {
     const msg = session.messages[i];
-    if (msg.role !== "assistant") continue;
-    if (msg.stopReason === "error") {
-      return (msg as { errorMessage?: string }).errorMessage?.trim() || "provider error with no output";
-    }
-    if (msg.stopReason === "length" && !extractText(msg.content).trim()) {
-      return "run hit the output token limit before producing any text";
-    }
-    return undefined;
+    if (msg.role === "assistant") return msg;
   }
   return undefined;
 }
 
 /**
- * Wire an AbortSignal to abort a session.
- * Returns a cleanup function to remove the listener.
+ * Error message of THIS invocation's final assistant message, when that turn
+ * failed. Failure shapes keyed off how the final turn stopped:
+ *   - stopReason "error": a provider failure pi resolved instead of rejecting
+ *     (any text; partial output is surfaced separately).
+ *   - stopReason "aborted": the run was cut short, e.g. an extension inside the
+ *     child called `ctx.abort()`. This also covers a child that died right
+ *     after a tool call: pi leaves a call without a result only on an aborted
+ *     or failed turn. Aborts this extension causes still settle as "stopped"
+ *     (parent/user stop) or "aborted" (turn limit): the manager ranks both
+ *     above a failure.
+ *   - stopReason "length" with NO text: a silent max-token death — the run hit
+ *     the output-token ceiling before writing anything, which would otherwise
+ *     land as a "completed" run with an empty result (the #144 symptom).
+ * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
+ * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
+ * An internal "aborted" is a failure unless the manager already stopped the run.
+ * Bounded by `startIndex` (like the text fallback) so a resume that produced no
+ * assistant message of its own never inherits a PRIOR turn's stop reason.
  */
+function finalTurnError(msg: AssistantMessage | undefined): string | undefined {
+  if (msg?.stopReason === "error") return msg.errorMessage?.trim() || "provider error with no output";
+  if (msg?.stopReason === "aborted") return msg.errorMessage?.trim() || "run was aborted";
+  if (msg?.stopReason === "length" && !extractText(msg.content).trim()) {
+    return "run hit the output token limit before producing any text";
+  }
+  return undefined;
+}
+
+/** Whether a turn ended the agent's work by itself: no tool call, no failure, no abort. */
+function isAnswer(msg: AssistantMessage): boolean {
+  return msg.stopReason !== "error" && msg.stopReason !== "aborted" && !msg.content.some((c) => c.type === "toolCall");
+}
+
 function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => void {
   if (!signal) return () => {};
   // An abort that landed before the session existed (a stop during startup,
@@ -1042,6 +1128,35 @@ function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => 
   const onAbort = () => session.abort();
   signal.addEventListener("abort", onAbort, { once: true });
   return () => signal.removeEventListener("abort", onAbort);
+}
+
+/**
+ * Open an agent's saved session to continue it, or a copy of it when the
+ * session belongs to another parent.
+ *
+ * pi's `/fork` and `/clone` copy the parent's entries, saved agent records
+ * included, so two parent sessions can each resume the same agent. Appending
+ * both continuations to one file would interleave two histories in it. The
+ * child's header names the parent that spawned it; a resume from any other
+ * parent forks the child, and the copy is that parent's from then on. A header
+ * with no parent gives nothing to compare. Even the owner needs a copy
+ * if the checkpoint is no longer the tip.
+ */
+function reopenSession(file: string, parentSessionFile: string | undefined, sessionDir: string | undefined, leafId?: string): SessionManager {
+  const opened = SessionManager.open(file, sessionDir);
+  const owner = opened.getHeader()?.parentSession;
+  if ((owner === undefined || owner === parentSessionFile) && (!leafId || leafId === opened.getLeafId())) return opened;
+  // The original may already have advanced. Only copy the branch that
+  // existed when the parent recorded this result. Legacy records lack a leaf.
+  if (leafId && !opened.getEntry(leafId)) throw new Error("The saved agent checkpoint is missing.");
+  const entries = opened.getBranch(leafId);
+  const forked = SessionManager.create(opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
+  const copy = forked.getSessionFile();
+  const header = forked.getHeader();
+  if (!copy || !header) throw new Error("Cannot create a separate session for the resumed agent.");
+  mkdirSync(dirname(copy), { recursive: true });
+  writeFileSync(copy, [header, ...entries].map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "wx" });
+  return SessionManager.open(copy, sessionDir);
 }
 
 function resolveConfiguredSessionDir(sessionDir: string | undefined, cwd: string): string | undefined {
@@ -1075,7 +1190,7 @@ export function toolsChildLacks(
   } catch {
     return [];
   }
-  const builtins = new Set<string>(BUILTIN_TOOL_NAMES);
+  const builtins = new Set<string>([...BUILTIN_TOOL_NAMES, POWERSHELL_TOOL_NAME]);
   const own = new Set(child.toolNames);
   const denied = new Set(child.disallowed ?? []);
   const excluded = new Set((child.excludeExtensions ?? []).map((n) => n.toLowerCase()));
@@ -1092,6 +1207,67 @@ export function toolsChildLacks(
   };
   return all.filter(lacks).map((tool) => ({ name: tool.name, promptGuidelines: tool.promptGuidelines }));
 }
+
+/** The parent's active tools, or undefined when it cannot say (a stale or partial `pi`). */
+function parentActiveTools(pi: Partial<Pick<ExtensionAPI, "getActiveTools">> | undefined): string[] | undefined {
+  try {
+    return pi?.getActiveTools?.();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What the user turned off for the session, as tool names and `*` patterns. A
+ * subagent must not bring it back:
+ *
+ *   - what `--exclude-tools` names;
+ *   - built-ins missing from the parent's registry (`--tools`);
+ *   - what `-name` in `--tools` or the `defaultTools` setting leaves out, unless
+ *     the agent file lists its tools: those are defaults, and a list overrides
+ *     them.
+ *
+ * A tool that is only inactive in the parent is not turned off: a parent that
+ * delegates everything still gives its agents tools. A parent with no built-in
+ * at all is the same case. `--tools` naming none of `grep`, `find` and `ls` says
+ * nothing about them while `read` is there: they are off by default in Pi.
+ *
+ * The flags are read from the command line, as Pi does not hand them to
+ * extensions.
+ */
+function toolsTurnedOff(
+  pi: Partial<Pick<ExtensionAPI, "getAllTools" | "getActiveTools">> | undefined,
+  settings: SettingsManager,
+  agentConfig: AgentConfig | undefined,
+): string[] {
+  const flags = parseArgs(process.argv.slice(2));
+  const off = [...(flags.excludeTools ?? [])];
+  const addMissing = (names: readonly string[], present: ReadonlySet<string>): void => {
+    if (names.some((n) => present.has(n))) off.push(...names.filter((n) => !present.has(n)));
+  };
+  let registered: ToolInfo[] = [];
+  try {
+    registered = pi?.getAllTools?.() ?? [];
+  } catch { /* stale pi: nothing known to be off */ }
+  const names = new Set(registered.map((t) => t.name));
+  const searchUnnamed = names.has("read") && !["grep", "find", "ls"].some((n) => names.has(n));
+  addMissing(searchUnnamed ? DEFAULT_ACTIVE_TOOLS : BUILTIN_TOOL_NAMES, names);
+
+  const listed = agentConfig?.isDefault !== true && agentConfig?.builtinToolNames !== undefined;
+  if (!listed) {
+    // Pi applies them in order: a later `+name` brings the tool back.
+    const dropped = (flags.tools ?? [])
+      .filter((t, i, all) => t.startsWith("-") && all.lastIndexOf(`+${t.slice(1)}`) < i)
+      .map((t) => t.slice(1));
+    const defaults = (settings.getDefaultTools?.() ?? DEFAULT_ACTIVE_TOOLS).filter((n) => !dropped.includes(n));
+    addMissing(DEFAULT_ACTIVE_TOOLS, new Set([...defaults, ...(parentActiveTools(pi) ?? [])]));
+    off.push(...dropped.filter((n) => !DEFAULT_ACTIVE_TOOLS.includes(n)));
+  }
+  return off;
+}
+
+/** The built-ins Pi switches on when `defaultTools` does not change them. */
+const DEFAULT_ACTIVE_TOOLS = ["read", "bash", "edit", "write"];
 
 const readRawSettingsFile = createDiscoveryCache<string>(
   (path) => readFileSync(path, "utf-8"),
@@ -1231,14 +1407,33 @@ function createStaticResourceLoader(
   };
 }
 
+// Factories queue registrations before extensionsOverride filters the child.
+// Pi flushes those queues into the shared runtime when creating the session.
+// A duplicate would replace a live parent router with the child's closures.
+function filterChildRegistrations({ extensions, runtime }: LoadExtensionsResult, registry: ExtensionContext["modelRegistry"]): void {
+  if (!runtime.pendingProviderRegistrations?.length && !runtime.pendingNativeProviderRegistrations?.length
+    && !runtime.pendingVirtualModelRegistrations?.length) return;
+  const enabled = new Set(extensions.map(e => e.path));
+  const existing = new Set(registry.getRegisteredProviderIds());
+  runtime.pendingProviderRegistrations = runtime.pendingProviderRegistrations.filter(
+    r => enabled.has(r.extensionPath) && !existing.has(r.name),
+  );
+  runtime.pendingNativeProviderRegistrations = runtime.pendingNativeProviderRegistrations.filter(
+    r => enabled.has(r.extensionPath) && !existing.has(r.provider.id),
+  );
+  runtime.pendingVirtualModelRegistrations = runtime.pendingVirtualModelRegistrations.filter(
+    r => enabled.has(r.extensionPath) && !registry.find(r.definition.provider, r.definition.id),
+  );
+}
+
 export async function runAgent(
   ctx: ExtensionContext,
   type: SubagentType,
   prompt: string,
   options: RunOptions,
 ): Promise<RunResult> {
-  const config = getConfig(type);
-  const agentConfig = getAgentConfig(type);
+  const agentConfig = options.agentConfig ?? getAgentConfig(type);
+  const config = getConfig(type, options.agentConfig);
   const needsInheritedPrompt = (agentConfig?.promptMode ?? config.promptMode) === "append";
 
   // Everything this run needs from the parent's context, read before the first
@@ -1253,6 +1448,7 @@ export async function runAgent(
     modelRegistry: ctx.modelRegistry,
     thinkingLevel: ctx.thinkingLevel,
     sessionFile: ctx.sessionManager?.getSessionFile?.(),
+    sessionId: ctx.sessionManager?.getSessionId?.(),
     conversation: options.inheritContext ? buildParentContext(ctx) : "",
   };
 
@@ -1293,14 +1489,42 @@ export async function runAgent(
     }
   }
 
-  let toolNames = getToolNamesForType(type);
+  const agentDir = getAgentDir();
+  // The parent's trust decision, not a fresh default of "trusted": a child must
+  // not load the project extensions, settings (`shellCommandPrefix`, packages)
+  // or skills its parent refused. One manager, shared by the loader and the
+  // session, so both read the project through the same decision.
+  const settingsManager = createCachedChildSettingsManager(configCwd, agentDir, projectTrusted);
+
+  const turnedOff = toolsTurnedOff(options.pi, settingsManager, agentConfig);
+  const withoutTurnedOff = (names: string[]) => names.filter((n) => !matchesToolPattern(n, turnedOff));
+  let toolNames = withoutTurnedOff(getToolNamesForType(type, options.agentConfig));
+  // The parent's shell is `powershell`: an agent that may run commands gets that one.
+  if (
+    agentConfig?.disallowedTools?.includes("bash") !== true
+    && getToolNamesForType(type, options.agentConfig).includes("bash")
+    && !toolNames.includes(POWERSHELL_TOOL_NAME)
+    && parentActiveTools(options.pi)?.includes(POWERSHELL_TOOL_NAME)
+  ) {
+    toolNames = [...toolNames, POWERSHELL_TOOL_NAME];
+  }
 
   // Persistent memory: detect write capability and branch accordingly.
   // Account for disallowedTools — a tool in the base set but on the denylist is not truly available.
   // Project and local memory live in the real project, not in a worktree copy:
   // the copy is deleted when the agent finishes, and its memory with it.
   const memoryCwd = options.configCwd ?? options.worktreeBase ?? configCwd;
-  if (agentConfig?.memory) {
+  // Project and local memory are project files, used only where the project's
+  // agent files would be (see isProjectCodeTrusted).
+  const memoryAllowed = agentConfig?.memory === "user"
+    || (agentConfig?.memory !== undefined && isProjectCodeTrusted(projectTrusted, memoryCwd));
+  if (agentConfig?.memory && !memoryAllowed) {
+    options.onToolActivity?.({
+      type: "end",
+      toolName: `memory-error:${agentConfig.memory} memory of agent "${type}" was not loaded — the project is not trusted (trust it with /trust)`,
+    });
+  }
+  if (agentConfig?.memory && memoryAllowed) {
     const existingNames = new Set(toolNames);
     const denied = agentConfig.disallowedTools ? new Set(agentConfig.disallowedTools) : undefined;
     const effectivelyHas = (name: string) => existingNames.has(name) && !denied?.has(name);
@@ -1308,12 +1532,12 @@ export async function runAgent(
 
     if (hasWriteTools) {
       // Read-write memory: add any missing memory tool names (read/write/edit)
-      const extraNames = getMemoryToolNames(existingNames);
+      const extraNames = withoutTurnedOff(getMemoryToolNames(existingNames));
       if (extraNames.length > 0) toolNames = [...toolNames, ...extraNames];
       extras.memoryBlock = buildMemoryBlock(agentConfig.name, agentConfig.memory, memoryCwd);
     } else {
       // Read-only memory: only add read tool name, use read-only prompt
-      const extraNames = getReadOnlyMemoryToolNames(existingNames);
+      const extraNames = withoutTurnedOff(getReadOnlyMemoryToolNames(existingNames));
       if (extraNames.length > 0) toolNames = [...toolNames, ...extraNames];
       extras.memoryBlock = buildReadOnlyMemoryBlock(agentConfig.name, agentConfig.memory, memoryCwd);
     }
@@ -1323,7 +1547,7 @@ export async function runAgent(
   // append-mode child inherits it, so drop the lines of tools it will not have.
   const inheritedPrompt = needsInheritedPrompt && parentSystemPrompt
     ? memoizedStripToolLines(
-        parentSystemPrompt,
+        inheritedInstructions(parentSystemPrompt, parent.cwd),
         toolsChildLacks(options.pi, {
           toolNames,
           disallowed: agentConfig?.disallowedTools,
@@ -1348,8 +1572,6 @@ export async function runAgent(
   // When skills is string[], we've already preloaded them into the prompt.
   // Still pass noSkills: true since we don't need the skill loader to load them again.
   const noSkills = skills === false || Array.isArray(skills);
-
-  const agentDir = getAgentDir();
 
   // Extension loading:
   // - true  → all default-discovered extensions
@@ -1428,11 +1650,6 @@ export async function runAgent(
   // Only with extensions loaded: under `noExtensions` the static allowlist
   // already gates the registry itself (see installExtensionToolScope).
   const toolScopeGuard = noExtensions ? undefined : createToolScopeGuard();
-  // The parent's trust decision, not a fresh default of "trusted": a child must
-  // not load the project extensions, settings (`shellCommandPrefix`, packages)
-  // or skills its parent refused. One manager, shared by the loader and the
-  // session, so both read the project through the same decision.
-  const settingsManager = createCachedChildSettingsManager(configCwd, agentDir, projectTrusted);
   const createRuntimeFn = getCreateExtensionRuntime();
   // Anchor worktree loader cwd to `worktreeBase` when no worktree-local `.pi/extensions`
   // overrides exist, preventing Pi's global jiti `extensionCache` from clearing on every
@@ -1479,7 +1696,7 @@ export async function runAgent(
   // this produced a silently broken agent (#75) — pi-mono accepted the bogus name
   // into the allowlist, then dropped it at registration with no signal back.
   if (agentConfig?.builtinToolNames?.length) {
-    const knownBuiltins = new Set(BUILTIN_TOOL_NAMES);
+    const knownBuiltins = new Set([...BUILTIN_TOOL_NAMES, POWERSHELL_TOOL_NAME]);
     for (const name of agentConfig.builtinToolNames) {
       if (!knownBuiltins.has(name)) {
         options.onToolActivity?.({
@@ -1488,6 +1705,14 @@ export async function runAgent(
         });
       }
     }
+  }
+
+  // MCP tools come from extensions, so with none loaded these entries cannot match.
+  if (agentConfig?.mcpToolPatterns && noExtensions) {
+    options.onToolActivity?.({
+      type: "end",
+      toolName: `tools-error:${agentConfig.mcpToolPatterns.join(", ")} requested by agent "${type}" need extensions, but it loads none`,
+    });
   }
 
   // A subagent spawns mid-task, so a bad `extensions:`/`ext:` entry warns rather
@@ -1636,9 +1861,9 @@ export async function runAgent(
   //   - leave `allowedToolNames` unset, so pi's live gate admits tools whenever
   //     they register;
   //   - express the name-stable, permanent part of the scope (our own
-  //     orchestration tools, built-ins the agent didn't ask for, and
-  //     `disallowedTools`) as `excludeTools`, which pi re-applies on every
-  //     registry refresh;
+  //     orchestration tools, built-ins the agent didn't ask for, what the user
+  //     turned off and `disallowedTools`) as `excludeTools`, which pi re-applies
+  //     on every registry refresh;
   //   - enforce `ext:` narrowing on the ACTIVE set via the live `inScope()`
   //     predicate installed after bind — the active set is what the LLM sees,
   //     so a registry tool that is never activated is invisible and uncallable.
@@ -1648,7 +1873,7 @@ export async function runAgent(
   const builtinToolNameSet = new Set(toolNames);
 
   let sessionTools: string[] | undefined;
-  let sessionExcludeTools: string[] | undefined;
+  let sessionExcludeTools = turnedOff;
   if (noExtensions) {
     // Strict allowlist: built-ins the agent asked for, plus any opt-in nested
     // tools (whose names would otherwise be dropped as EXCLUDED_TOOL_NAMES).
@@ -1670,7 +1895,7 @@ export async function runAgent(
       EXCLUDED_TOOL_NAMES.filter((t) => !nestedToolNames.has(t)),
     );
     // Keep only the built-ins the agent asked for — deny the rest.
-    for (const name of BUILTIN_TOOL_NAMES) {
+    for (const name of [...BUILTIN_TOOL_NAMES, POWERSHELL_TOOL_NAME]) {
       if (!builtinToolNameSet.has(name)) denyTools.add(name);
     }
     if (disallowedSet) {
@@ -1680,7 +1905,7 @@ export async function runAgent(
         if (!structuredToolNames.has(name)) denyTools.add(name);
       }
     }
-    sessionExcludeTools = [...denyTools];
+    sessionExcludeTools = [...denyTools, ...turnedOff];
   }
 
   const configuredSessionDir = resolveConfiguredSessionDir(agentConfig?.sessionDir, effectiveCwd);
@@ -1689,15 +1914,22 @@ export async function runAgent(
   // which `rememberAgents` supplies for top-level agents only. Same precedence
   // as `outputTranscript`.
   const persistSession = agentConfig?.persistSession ?? rememberAgents;
+  // A folder named after the spawning session, beside its file. pi reads a
+  // sessions folder one level deep, so `pi --continue`, `/resume` and
+  // `pi --session <id>` never pick a subagent's conversation. A parent with no
+  // file (`--no-session`, a bare ctx) has nowhere to nest it.
+  const childSessionDir = configuredSessionDir
+    ?? (parent.sessionFile && parent.sessionId ? join(dirname(parent.sessionFile), parent.sessionId) : defaultSessionDir);
   const sessionManager = options.resumeSessionFile
     // Reopening an existing conversation: the file already carries its own
     // header (cwd, parent) and history, so none of the create-time options
-    // apply. `sessionDir` still matters for a later /new or /branch off it.
-    ? SessionManager.open(options.resumeSessionFile, configuredSessionDir ?? defaultSessionDir)
+    // apply. `sessionDir` decides where the copy goes when another parent
+    // resumes it, and a later /new or /branch off it.
+    ? reopenSession(options.resumeSessionFile, parent.sessionFile, childSessionDir, options.resumeLeafId)
     : persistSession
-      ? SessionManager.create(effectiveCwd, configuredSessionDir ?? defaultSessionDir, {
-          // Optional metadata — it only nests the subagent under its spawner in
-          // `/resume`. Until `rememberAgents` this ran solely for the rare
+      ? SessionManager.create(effectiveCwd, childSessionDir, {
+          // Optional metadata: a resume compares it to tell whose child this
+          // is (reopenSession). Until `rememberAgents` this ran solely for the rare
           // `persist_session: true` agent; now it runs for every spawn, so a
           // context without a session manager (a bare programmatic ctx) must
           // still persist rather than take the whole spawn down.
@@ -1728,13 +1960,14 @@ export async function runAgent(
     customTools: [...nestedTools, ...structuredTools],
     resourceLoader: loader,
   };
-  if (sessionExcludeTools) {
+  if (sessionExcludeTools.length > 0) {
     sessionOpts.excludeTools = sessionExcludeTools;
   }
   if (thinkingLevel) {
     sessionOpts.thinkingLevel = thinkingLevel;
   }
 
+  if (!noExtensions) filterChildRegistrations(loader.getExtensions(), parent.modelRegistry);
   const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
   if (toolScopeGuard) toolCallBoundSessions.add(session);
 
@@ -1747,6 +1980,7 @@ export async function runAgent(
   // (e.g. loading credentials, setting up state). Tool gating already happened
   // at session construction via the `tools:` allowlist above — no separate
   // post-bind filter is needed. All ExtensionBindings fields are optional.
+  const activeBeforeBind = noExtensions ? [] : session.getActiveToolNames();
   await session.bindExtensions({
     onError: (err) => {
       options.onToolActivity?.({
@@ -1763,12 +1997,15 @@ export async function runAgent(
   // handled below by re-deriving scope from the loader's live extension maps —
   // `registerTool` writes into those same maps, so late arrivals are judged too.
   if (!noExtensions) {
+    const activeAfterBind = new Set(session.getActiveToolNames());
     installExtensionToolScope(session, {
       loader: loader as DefaultResourceLoader,
       toolNames,
       disallowedSet,
       extNames,
       narrowing,
+      mcpToolPatterns: agentConfig?.mcpToolPatterns,
+      turnedOff: new Set(activeBeforeBind.filter((name) => !activeAfterBind.has(name))),
       readmitToolNames,
       guard: toolScopeGuard,
     });
@@ -1785,8 +2022,10 @@ export async function runAgent(
   const pace2 = paceAgentLaunch(options.signal);
   if (pace2) await pace2;
   let structuredRetried = false;
-  const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns);
+  const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns, agentConfig);
   const run = await driveSession(session, effectivePrompt, {
+    children: nestedTools.length > 0 ? nestedRuntime : undefined,
+    onDetachedPrompt: options.onDetachedPrompt,
     maxTurns,
     signal: options.signal,
     onTurnEnd: options.onTurnEnd,
@@ -1829,6 +2068,9 @@ export async function runAgent(
 
 /** Callbacks and limits for one run of prompts on a session (first run or resume). */
 export interface DriveOptions {
+  /** A watchdog may end the run before the underlying tool stops writing. */
+  onDetachedPrompt?: (pending: Promise<unknown>) => void;
+  children?: { manager: NestedAgentManager; parentAgentId: string };
   /** Turn limit for this run. undefined = unlimited. */
   maxTurns?: number;
   signal?: AbortSignal;
@@ -1868,6 +2110,16 @@ export async function driveSession(session: AgentSession, prompt: string, option
   let aborted = false;
 
   let collectedText = "";
+  // This run's turns as they finish. Compaction can shrink `session.messages`
+  // below the count taken before the prompt, so an index into it cannot say
+  // which messages are this run's; the events can.
+  let lastAssistant: AssistantMessage | undefined;
+  let lastAssistantText = "";
+  // Every answer the run gave: the text of each turn that ended without a tool
+  // call. A steer or a nested agent's result can prompt the agent again after
+  // its report, and the reply to that must not replace the report.
+  const answers: string[] = [];
+  let sawPrompt = false;
   const onTextDelta = options.onTextDelta;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
     switch (event.type) {
@@ -1881,6 +2133,14 @@ export async function driveSession(session: AgentSession, prompt: string, option
         }
         break;
       case "message_start":
+        // Pi stores steering as another user message. Mark it in the child
+        // file only, so crash recovery can distinguish it from a new run.
+        if (event.message.role === "user") {
+          if (sawPrompt && session.sessionManager?.getSessionFile?.()) {
+            try { session.sessionManager.appendCustomEntry(CONTINUATION_ENTRY); } catch { /* best effort */ }
+          }
+          sawPrompt = true;
+        }
         if (event.message.role === "assistant") {
           collectedText = "";
         }
@@ -1894,7 +2154,8 @@ export async function driveSession(session: AgentSession, prompt: string, option
       case "turn_end":
         turnCount++;
         options.onTurnEnd?.(turnCount);
-        if (maxTurns != null) {
+        // A turn without tool calls is an answer: nothing is left to wrap up or cut off.
+        if (maxTurns != null && event.toolResults.length > 0) {
           if (!softLimitReached && turnCount >= maxTurns) {
             softLimitReached = true;
             session.steer("You have reached your turn limit. Wrap up immediately — provide your final answer now.");
@@ -1906,6 +2167,10 @@ export async function driveSession(session: AgentSession, prompt: string, option
         break;
       case "message_end":
         if (event.message.role === "assistant") {
+          lastAssistant = event.message;
+          const text = extractText(event.message.content).trim();
+          lastAssistantText = text || lastAssistantText;
+          if (text && isAnswer(event.message)) answers.push(text);
           const u = (event.message as any).usage;
           if (u) options.onAssistantUsage?.({
             input: u.input ?? 0,
@@ -1926,18 +2191,37 @@ export async function driveSession(session: AgentSession, prompt: string, option
 
   const cleanupAbort = forwardAbortSignal(session, options.signal);
 
-  // Boundary for the history fallback: only assistant text produced from here
-  // on counts as this run's output. A resumed session already holds prior
-  // turns, and a failed resume must not surface the previous answer (#144).
+  // Boundary for the history fallback, used only when no assistant event
+  // arrived: only assistant messages from here on are this run's. A resumed
+  // session already holds prior turns, and a failed resume must not surface
+  // the previous answer (#144).
   const startLen = session.messages.length;
+  const final = () => lastAssistant ?? finalAssistant(session, startLen);
+  const answerText = (): string => {
+    const last = final();
+    const unfinished = collectedText.trim();
+    // Cut off mid-turn (stopped, failed, out of turns): the partial text follows whatever was already answered.
+    if (last === undefined || !isAnswer(last)) {
+      const partial = unfinished || (lastAssistant ? lastAssistantText : getLastAssistantText(session, startLen));
+      return [...answers, ...(partial && partial !== answers.at(-1) ? [partial] : [])].join("\n\n");
+    }
+    if (answers.length > 0) return answers.join("\n\n");
+    const earlier = unfinished || lastAssistantText || getLastAssistantText(session, startLen);
+    if (!earlier || extractText(last.content).trim()) return earlier;
+    return `(The agent's final message was empty. Its last text before that:)\n${earlier}`;
+  };
   // One prompt, raced against the watchdog's escalation. False when the run is
   // stuck in a tool that ignored the abort: the prompt is left behind (its
   // eventual settle is swallowed) and the run ends here as aborted.
-  const send = async (text: string): Promise<boolean> => {
-    const sent = session.prompt(text);
+  const children = options.children;
+  // A resumed turn must not replay unread children of a previous, interrupted run.
+  const startedAt = Date.now();
+  const send = async (text: string, expanded = false): Promise<boolean> => {
+    const sent = expanded ? session.prompt(text, { expandPromptTemplates: false }) : session.prompt(text);
     const outcome = await Promise.race([sent.then(() => "done" as const), toolTimeouts.stuck.then(() => "stuck" as const)]);
     if (outcome === "done") return true;
     sent.catch(() => {});
+    options.onDetachedPrompt?.(sent);
     aborted = true;
     return false;
   };
@@ -1957,9 +2241,49 @@ export async function driveSession(session: AgentSession, prompt: string, option
       }
       live = await send(hungToolPrompt(hung));
     }
-    if (live && !aborted && options.signal?.aborted !== true) {
-      const followUp = options.followUp?.();
-      if (followUp !== undefined) await send(followUp);
+    // Upstream #476. Drain within the same drive so turn limits, cancellation,
+    // tool timeouts and the structured retry also cover these extra turns.
+    let checkedOutput = false;
+    while (live && !aborted && !options.signal?.aborted && !finalTurnError(final())) {
+      // Pi can receive a steer after its last queue read, including during
+      // agent_settled. It has already expanded these prompts. clearQueue()
+      // drains both queues, so restore any unrelated follow-ups.
+      if (session.getSteeringMessages?.().length) {
+        const { steering, followUp } = session.clearQueue();
+        for (const message of followUp) await session.followUp(message);
+        if (options.signal?.aborted) break;
+        live = await send(steering.join("\n\n"), true);
+        continue;
+      }
+      const { settled, pending } = children?.manager.childRuns?.(children.parentAgentId) ?? { settled: [], pending: [] };
+      const unread = settled.filter(child => !child.resultConsumed && child.startedAt >= startedAt);
+      if (unread.length > 0) {
+        for (const child of unread) child.resultConsumed = true;
+        live = await send(formatChildCompletions(unread));
+        continue;
+      }
+      if (!pending.length) {
+        if (checkedOutput) break;
+        checkedOutput = true;
+        const followUp = options.followUp?.();
+        if (followUp === undefined) break;
+        live = await send(followUp);
+        continue;
+      }
+      let unsubscribe = () => {};
+      const steered = new Promise<void>(resolve => {
+        unsubscribe = session.subscribe(event => {
+          if (event.type === "queue_update" && event.steering.length > 0) resolve();
+        });
+      });
+      try {
+        await abortable(Promise.race([...pending, steered]), options.signal);
+      } catch (error) {
+        if (!options.signal?.aborted) throw error;
+        aborted = true;
+      } finally {
+        unsubscribe();
+      }
     }
   } finally {
     toolTimeouts.dispose();
@@ -1968,10 +2292,10 @@ export async function driveSession(session: AgentSession, prompt: string, option
   }
 
   return {
-    responseText: collectedText.trim() || getLastAssistantText(session, startLen),
+    responseText: answerText(),
     aborted,
     steered: softLimitReached,
-    failure: finalTurnError(session, startLen),
+    failure: finalTurnError(final()),
   };
 }
 

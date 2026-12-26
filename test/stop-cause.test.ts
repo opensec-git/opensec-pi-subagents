@@ -54,7 +54,10 @@ describe("status notes", () => {
 
   it("a background notification's resume hint names the id, only for unfinished runs with a saved session", () => {
     const base = { id: "a1", sessionFile: "/s.jsonl" };
-    for (const status of ["error", "stopped", "aborted"] as const) {
+    expect(resumeHintXml({ ...base, status: "stopped" })).toBeNull();
+    expect(resumeHintXml({ ...base, status: "stopped", stopCause: "user" })).toBeNull();
+    expect(resumeHintXml({ ...base, status: "stopped", stopCause: "session-end" })).toContain("a1");
+    for (const status of ["error", "aborted"] as const) {
       expect(resumeHintXml({ ...base, status })).toBe(
         "<resume>It keeps its context: pass a1 as `resume` to continue this agent instead of starting a fresh one.</resume>",
       );
