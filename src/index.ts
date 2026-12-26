@@ -1187,6 +1187,15 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  function onAgentSession(record: AgentRecord): void {
+    appendRunningEntry(record);
+    if (disposed || !isTopLevelAgent(record) || !ownedHere(record)) return;
+    // Refresh FleetView once the agent's session exists: spawn/start calls
+    // fleet.update() before createAgentSession() finishes, when record.session
+    // is still undefined, causing FleetList to stop its refresh timer.
+    fleet.update();
+  }
+
   function onAgentCompact(record: AgentRecord, info: CompactionInfo): void {
     if (disposed || !isTopLevelAgent(record) || !ownedHere(record)) return;
     // Emit compacted event when agent's session compacts (preserves count on record).
@@ -1231,7 +1240,7 @@ export default function (pi: ExtensionAPI) {
       }
     },
     onStart: onAgentStart,
-    onSession: appendRunningEntry,
+    onSession: onAgentSession,
     onCompact: onAgentCompact,
     onUsage: onAgentUsage,
     onSteer: onAgentSteer,
