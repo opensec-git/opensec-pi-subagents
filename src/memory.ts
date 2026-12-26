@@ -11,9 +11,10 @@
  * so existing memories aren't orphaned.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, } from "node:path";
+import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { MemoryScope } from "./types.js";
 
@@ -54,12 +55,28 @@ export function safeReadFile(filePath: string): string | undefined {
 }
 
 /**
- * Resolve the memory directory path for a given agent + scope + cwd.
- * Throws if agentName contains path traversal characters.
+ * `<cwd>/.pi/<root>/<agentName>`. Refuses a symlinked `.pi` or `<root>`: both
+ * come from the project, so a cloned repo could point them anywhere. The last
+ * component is checked where the directory is created or read.
  */
-export function resolveMemoryDir(agentName: string, scope: MemoryScope, cwd: string): string {
-  if (isUnsafeName(agentName)) {
-    throw new Error(`Unsafe agent name for memory directory: "${agentName}"`);
+function projectMemoryDir(cwd: string, root: string, agentName: string): string {
+  for (const dir of [join(cwd, ".pi"), join(cwd, ".pi", root)]) {
+    if (isSymlink(dir)) throw new Error(`Refusing to use symlinked memory directory: ${dir}`);
+  }
+  return join(cwd, ".pi", root, agentName);
+}
+
+/**
+ * Resolve the memory directory path for a given agent + scope + cwd.
+ * Throws if agentName contains path traversal characters, or if a project or
+ * local path goes through a symlinked `.pi` or memory root.
+ */
+export function resolveMemoryDir(name: string, scope: MemoryScope, cwd: string): string {
+  // "~" is outside the safe-name alphabet, so encoded names can never
+  // alias an existing plain name, even if the latter resembles a digest.
+  const agentName = isUnsafeName(name) ? "~" + createHash("sha256").update(name).digest("hex") : name;
+  if (!name.trim() || name.length > 128 || name.trimStart().startsWith(".") || /[/\\\0]/.test(name)) {
+    throw new Error(`Unsafe agent name for memory directory: "${name}"`);
   }
   switch (scope) {
     case "user": {
@@ -74,16 +91,16 @@ export function resolveMemoryDir(agentName: string, scope: MemoryScope, cwd: str
       return current;
     }
     case "project":
-      return join(cwd, ".pi", "agent-memory", agentName);
+      return projectMemoryDir(cwd, "agent-memory", agentName);
     case "local":
-      return join(cwd, ".pi", "agent-memory-local", agentName);
+      return projectMemoryDir(cwd, "agent-memory-local", agentName);
   }
 }
 
 /**
  * Ensure the memory directory exists, creating it if needed.
- * Refuses to create directories if any component in the path is a symlink
- * to prevent symlink-based directory traversal attacks.
+ * Refuses a symlinked memory directory; `resolveMemoryDir` has already refused
+ * a symlinked `.pi` or memory root above it.
  */
 export function ensureMemoryDir(memoryDir: string): void {
   // Single lstatSync checks both existence and symlink status.

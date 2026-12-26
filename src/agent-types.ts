@@ -25,6 +25,9 @@ export const BUILTIN_TOOL_NAMES: string[] = [
   "ls",
 ];
 
+/** Pi's alternative to `bash`: a built-in too, given to agents only when named or when it is the parent's shell. */
+export const POWERSHELL_TOOL_NAME = "powershell";
+
 /** Unified runtime registry of all agents (defaults + user-defined). */
 const agents = new Map<string, AgentConfig>();
 
@@ -92,11 +95,6 @@ function resolveKeyIn(registry: Map<string, AgentConfig>, name: string): string 
     if (key.toLowerCase() === lower) return key;
   }
   return undefined;
-}
-
-/** Case-insensitive key resolution. */
-function resolveKey(name: string): string | undefined {
-  return resolveKeyIn(agents, name);
 }
 
 /** Resolve a type name case-insensitively in a registry. Returns the canonical key or undefined. */
@@ -229,7 +227,7 @@ export function resolveSpawnType(requested: unknown): SpawnTypeResolution {
 
 /** Resolve a type name case-insensitively. Returns the canonical key or undefined. */
 export function resolveType(name: string): string | undefined {
-  return resolveKey(name);
+  return resolveKeyIn(agents, name);
 }
 
 /** Get the agent config for a type (case-insensitive). */
@@ -286,18 +284,21 @@ export function getReadOnlyMemoryToolNames(existingToolNames: Set<string>): stri
   return READONLY_MEMORY_TOOL_NAMES.filter(n => !existingToolNames.has(n));
 }
 
-/** Get built-in tool names for a type (case-insensitive). */
-export function getToolNamesForType(type: string): string[] {
-  const key = resolveKey(type);
-  const raw = key ? agents.get(key) : undefined;
+/** Get built-in tool names for a type (case-insensitive), or for the definition `own` when the caller resolved it. */
+export function getToolNamesForType(type: string, own?: AgentConfig): string[] {
+  const raw = own ?? getAgentConfig(type);
   const config = raw?.enabled !== false ? raw : undefined;
   // `undefined` (definition omitted the field) → all built-ins; an explicit `[]`
   // (`tools: none` or a `tools:` with only `ext:` entries) → zero built-ins.
   return config?.builtinToolNames ?? [...BUILTIN_TOOL_NAMES];
 }
 
-/** Get config for a type (case-insensitive, returns a SubagentTypeConfig-compatible object). Falls back to general-purpose. */
-export function getConfig(type: string): {
+/**
+ * Get config for a type (case-insensitive, returns a SubagentTypeConfig-compatible object). Falls back to
+ * general-purpose. `own` is the definition when the caller resolved it itself: a nested agent's type may not be in
+ * this registry.
+ */
+export function getConfig(type: string, own?: AgentConfig): {
   displayName: string;
   color?: string;
   description: string;
@@ -307,8 +308,7 @@ export function getConfig(type: string): {
   skills: true | string[] | false;
   promptMode: "replace" | "append";
 } {
-  const key = resolveKey(type);
-  const config = key ? agents.get(key) : undefined;
+  const config = own ?? getAgentConfig(type);
   if (config && config.enabled !== false) {
     return {
       displayName: config.displayName ?? config.name,

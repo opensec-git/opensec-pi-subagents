@@ -137,7 +137,7 @@ describe("Workflow end to end", () => {
       const recorded = readJournal(journals[0]);
       expect(recorded).toHaveLength(2);
       expect(recorded.every(entry => entry.ok && entry.key.length > 0)).toBe(true);
-      expect(recorded.map(entry => entry.index)).toEqual([0, 1]);
+      expect(recorded.map(entry => entry.index).sort()).toEqual([0, 1]);
 
       // A workflow child's text is the value `agent()` resolves to, not a
       // report a person reads, and its prompt has to say so — otherwise the

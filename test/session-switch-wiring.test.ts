@@ -103,7 +103,7 @@ async function spawnBackground(instance: Awaited<ReturnType<typeof boot>>): Prom
     undefined, undefined, instance.ctx,
   );
   await flush();
-  const id = /Agent ID: (\S+)/.exec(textOf(result))?.[1];
+  const id = result.details.agentId;
   if (!id) throw new Error(textOf(result));
   return id;
 }
@@ -132,7 +132,9 @@ describe("background agents at a session switch", () => {
       "subagents:record",
       expect.objectContaining({ id, status: "completed", result: "BACKGROUND-RESULT" }),
     ]]);
-    expect(appended(second.pi, id)[0][1].pending).toBeUndefined();
+    expect(appended(second.pi, id)[0][1].pending).toBe(true);
+    expect(second.pi.appendEntry).not.toHaveBeenCalledWith("subagents:delivered", expect.anything());
+    expect(second.pi.sendMessage.mock.calls[0][0].details).toMatchObject({ id, startedAt: appended(second.pi, id)[0][1].startedAt });
     expect(second.pi.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ customType: "subagent-notification" }),
       expect.anything(),
@@ -234,7 +236,7 @@ describe("results delivered on return go through the completion outbox", () => {
     await new Promise((resolve) => setTimeout(resolve, 250));
     expect(back.pi.sendMessage).toHaveBeenCalledTimes(1);
     const [message, options] = back.pi.sendMessage.mock.calls[0];
-    expect(message.content).toContain("finished while another session was open");
+    expect(message.content).toContain("<task-notification>");
     expect(message.content).toContain("BACKGROUND-RESULT");
     expect(message.details.id).toBe(id);
     expect(options).toEqual({ deliverAs: "steer", triggerTurn: true });

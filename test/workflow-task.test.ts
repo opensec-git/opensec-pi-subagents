@@ -9,7 +9,11 @@
  * the outside. So it gets driven directly, against a control stub.
  */
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { appendJournal } from "../src/workflow/journal.js";
 import type { WorkflowControl } from "../src/workflow/runtime.js";
 import {
   completeWorkflowTask,
@@ -134,6 +138,13 @@ describe("settling a run", () => {
 });
 
 describe("the completion notification", () => {
+  it("delivers the entire structured return value past 4,000 characters", () => {
+    const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
+    const value = { report: "x".repeat(5_000), conclusion: "A & B" };
+    completeWorkflowTask(task, { status: "completed", value, meta: { name: "w", description: "d" }, progress: [], agentCount: 0, replayedCount: 0 });
+    expect(formatWorkflowNotification(task)).toContain(`<result>${JSON.stringify(value, null, 2).replace("&", "&amp;")}</result>`);
+  });
+
   it("lists isolated children's branches and kept worktrees, whatever the script returned", () => {
     const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
     task.workflowProgress.push(
@@ -165,7 +176,7 @@ describe("the completion notification's failures", () => {
     expect(text).not.toContain("Skipped by user");
   });
 
-  it("caps the failures block like the result", () => {
+  it("bounds the separate diagnostic block for a failed fan-out", () => {
     const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
     for (let index = 0; index < 50; index++) {
       task.workflowProgress.push({ type: "workflow_agent", index, label: `a${index}`, state: "error", error: "x".repeat(1_000) });
@@ -176,6 +187,44 @@ describe("the completion notification's failures", () => {
     expect(block.startsWith("[a0] failed: x")).toBe(true);
     expect(block.endsWith("\n...(truncated)")).toBe(true);
     expect(block.length).toBeLessThan(4_100);
+  });
+
+  it("lists parallel() and pipeline() slots whose code threw", () => {
+    const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000 });
+    task.workflowProgress.push(
+      { type: "workflow_log", message: "just a log line" },
+      { type: "workflow_log", message: "parallel[1] failed: x is not defined", failure: true },
+    );
+    completeWorkflowTask(task, { status: "completed", value: [1, null], meta: { name: "w", description: "d" }, agentCount: 0, replayedCount: 0 } as never);
+    expect(formatWorkflowNotification(task, 2_000)).toContain("<failures>\nparallel[1] failed: x is not defined\n</failures>");
+  });
+
+  it.each(["killed", "failed"] as const)("gives the finished answers and the journal of a %s run", status => {
+    const dir = mkdtempSync(join(tmpdir(), "wf-task-"));
+    try {
+      const journalPath = join(dir, "wf_abc123.workflow.jsonl");
+      const task = createWorkflowTask({ id: "wf_abc123", script: "", startTime: 1_000, journalPath });
+      appendJournal(journalPath, { index: 1, key: "k1", after: 0, ok: true, text: "y".repeat(30_000) });
+      appendJournal(journalPath, { index: 0, key: "k0", after: 0, ok: true, text: "ANSWER <A>" });
+      appendJournal(journalPath, { index: 2, key: "k2", after: 0, ok: false });
+      task.workflowProgress.push(
+        { type: "workflow_agent", index: 0, label: "scan", state: "done" },
+        { type: "workflow_agent", index: 1, label: "long", state: "done" },
+      );
+      completeWorkflowTask(task, { status, error: "over", meta: { name: "w", description: "d" }, agentCount: 3, replayedCount: 0 } as never);
+
+      const text = formatWorkflowNotification(task, 2_000);
+      expect(text).toContain(`<journal>${journalPath}</journal>`);
+      expect(text).toContain("<finished-agents>\n[scan] ANSWER &lt;A&gt;\n\n[long] yyy");
+      expect(text).toContain("y".repeat(30_000) + "\n</finished-agents>");
+      rmSync(journalPath);
+      expect(formatWorkflowNotification(task, 2_000)).toContain("missing from the workflow journal");
+
+      task.status = "completed";
+      expect(formatWorkflowNotification(task, 2_000)).not.toContain("<finished-agents>");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("has no failures block when nothing failed", () => {

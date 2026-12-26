@@ -59,7 +59,7 @@ export const NESTED_AGENT_ARG_SHAPE: ToolArgShape = {
   multiline: ["prompt"],
   booleans: ["run_in_background", "isolated", "inherit_context"],
   numbers: ["max_turns"],
-  required: ["prompt", "description", "subagent_type"],
+  required: ["prompt"],
 };
 
 export const RESULT_ARG_SHAPE: ToolArgShape = {
@@ -70,13 +70,23 @@ export const RESULT_ARG_SHAPE: ToolArgShape = {
 
 export const LIST_ARG_SHAPE: ToolArgShape = {
   strings: ["status"],
-  numbers: ["limit"],
+  numbers: ["limit", "offset"],
 };
 
 export const STEER_ARG_SHAPE: ToolArgShape = {
-  strings: ["agent_id", "message"],
+  strings: ["agent_id", "message", "workflow_id"],
   multiline: ["message"],
   required: ["agent_id", "message"],
+};
+
+export const STOP_ARG_SHAPE: ToolArgShape = {
+  strings: ["agent_id"],
+  required: ["agent_id"],
+};
+
+export const WORKFLOW_STOP_ARG_SHAPE: ToolArgShape = {
+  strings: ["task_id", "agent"],
+  required: ["task_id"],
 };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -92,6 +102,19 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
     return isPlainObject(parsed) ? parsed : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * A value of any JSON type that arrived as text: the object or array it spells,
+ * else the value as it came. Models often send such a field as a JSON string.
+ */
+export function parseJsonText(value: unknown): unknown {
+  if (typeof value !== "string" || !/^\s*[{[]/.test(value)) return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
   }
 }
 
@@ -140,6 +163,12 @@ export function repairToolArgs(raw: unknown, shape: ToolArgShape): unknown {
       out[field] = String(value);
       changed = true;
     }
+  }
+  // An empty label lets the Agent handler derive the latest task from the resume prompt.
+  // Fresh calls still require a description and every call needs a prompt.
+  if (shape === AGENT_ARG_SHAPE && typeof out.resume === "string" && out.resume.trim() && out.description == null) {
+    out.description = "";
+    changed = true;
   }
   for (const field of shape.defaultBlank ?? []) {
     if (out[field] === undefined || out[field] === null) {

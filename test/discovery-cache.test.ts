@@ -198,6 +198,7 @@ describe("cached agent discovery", () => {
 describe("cached subagent settings", () => {
   it("reuses parsed settings without leaking mutations, and observes writes and deletions", () => {
     writeFileSync(join(globalDir, "subagents.json"), '{"maxConcurrent":4}');
+    writeFileSync(join(project, ".pi", "subagents.json"), "{}");
     saveSettings({ maxConcurrent: 2 }, project);
     const first = loadSettings(project);
     first.maxConcurrent = 99;
@@ -211,12 +212,14 @@ describe("cached subagent settings", () => {
   });
 
   it("does not retain a previously valid setting after a malformed edit", () => {
+    writeFileSync(join(project, ".pi", "subagents.json"), "{}");
     saveSettings({ maxConcurrent: 2 }, project);
     expect(loadSettings(project).maxConcurrent).toBe(2);
     writeFileSync(join(project, ".pi", "subagents.json"), "{");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(loadSettings(project)).toEqual({});
     expect(warn).toHaveBeenCalled();
+    writeFileSync(join(project, ".pi", "subagents.json"), "{}");
     saveSettings({ maxConcurrent: 3 }, project);
     expect(loadSettings(project).maxConcurrent).toBe(3);
   });

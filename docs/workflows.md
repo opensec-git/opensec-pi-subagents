@@ -12,13 +12,13 @@ Until workflows existed, the only way to run several agents at once was to name 
 
 A script can loop, branch, and fan out over a list discovered at runtime. A batch of tool calls cannot. Each `agent()` call in the script spawns a real subagent with its own context window, its own tools, and its own model — the script is only the coordinator, and it has no filesystem or network of its own.
 
-Use the `Agent` tool for one delegated task, or a handful you can name up front. Reach for a workflow when the *number* of agents depends on something discovered at runtime, when work flows through stages, or when you want findings independently verified before you believe them. It costs a subprocess per agent, so it is not the thing to dress a single task up as.
+Use `Agent` for individual delegations, including independent parallel tasks. A workflow suits work with dependencies or a task list discovered at runtime. The plugin asks the model to use workflows only when the user explicitly requests a workflow or multi-agent orchestration, including through a user-invoked skill or command. This guidance applies to the model. The runtime does not check consent.
 
 ## The lifecycle
 
 ### 1. Ask for one
 
-There is no `/workflows` command. The tool is model-invoked, so you get a workflow by asking for one in the prompt — the same way you ask for anything else. What you say shapes what you get:
+Ask the model to run a workflow, then describe the goal. For example, start with “Use a workflow to…” and add one of the requests below.
 
 | What you say | What you get |
 |---|---|
@@ -31,24 +31,28 @@ You do not have to say "workflow" — the model picks the tool — but saying it
 
 ### 2. Read what came back
 
-The tool returns immediately. The run continues in the background and notifies you when it is done.
+The tool returns immediately. The run continues in the background. Its completion notification gives the parent the script’s full return value in `<result>`. For large batches, return only the data the parent needs. The separate `<failures>` log is capped at 4,000 characters. A run that failed or was stopped lists what its agents had already answered in `<finished-agents>`. `<journal>` is the path of the file with every recorded answer in full.
+
+Before the next model request, Pi gives newly launched workflows up to 25 ms **per batch** to finish. A workflow leaves the wait when it starts a child or queues its result. If a notification is already waiting, Pi delivers it immediately. Workflows still running after the deadline continue in the background and deliver their results as usual.
 
 ```text
 Workflow "auth-audit" started in the background.
 Task ID: wf_9f3ab21c04de
 Script: /var/folders/xy/…/pi-subagents-501/Users-me-project/<session>/tasks/wf_9f3ab21c04de.workflow.js
 
-You will be notified when it finishes — do NOT poll or sleep waiting for it.
-To iterate, edit the script file and call SubagentWorkflow again with scriptPath.
+The full result arrives by notification. Do NOT poll, sleep, or rerun the workflow to wait. Continue other work or end your turn. get_subagent_result cannot read workflow IDs.
+Stop it with workflow_stop({task_id: "wf_9f3ab21c04de"}) — not bg_stop, which does not know workflow runs.
 ```
 
-Three things in there matter.
+Use `list_subagents` to recover a running workflow’s ID even when ordinary agents are present. A finished run stays visible while its notification is pending. If Pi loses a queued message before saving it, reopening the session recovers the saved answer without replaying the script.
 
-**`Task ID`** is what `resumeFromRunId` takes, and what `/agents → Workflows` lists the run under.
+Three things in the launch response matter.
+
+**`Task ID`** is what `resumeFromRunId` and `workflow_stop` take, and what `/agents → Workflows` lists the run under.
 
 **`Script`** is the file to edit. **It is a scratch file in your system temp directory, not in your project** — it will not survive a reboot or a temp sweep. If the workflow turns out to be worth keeping, copy it somewhere durable; see [Save it](#5-save-it). The path means something slightly different depending on how the run was started: for an inline script it is a copy the tool just wrote, and for a run started from `scriptPath` or `name` it is *your own file*, reported straight back.
 
-**The last line is addressed to the model, not to you.** You do not call `SubagentWorkflow` yourself — you tell the model to re-run the workflow at that path.
+**Completion is automatic.** The parent can continue other work or end its turn. To run an edited script, ask the model to use its path as `scriptPath`.
 
 ### 3. Watch it run
 
@@ -70,9 +74,13 @@ A **card in the transcript**, updating as the run goes:
 
 A **`workflow` row in FleetView**, above the agents, carrying its agent counts where a description would go. `⏎` on it opens the inspector rather than a conversation overlay.
 
+Each workflow run reloads the agent files before spawning children. If you edit a role between runs, the next run
+uses its updated definition. `budget.spent()` includes output tokens from earlier attempts when you retry an agent.
+Resuming a child returns the new answer even if the earlier run used a structured schema.
+
 Each row names the model the child *actually* ran on — read back from its session once pi has resolved its defaults, not the string the script asked for — so a fuzzy `model: "haiku"` reads as the model it resolved to, and an `agent()` that named no model still says what it inherited. By default (`allowModelOverride` off) a script's `model` and `effort` are ignored and every child runs on the main session's current model and thinking level, unless its agent definition sets its own.
 
-The **inspector**, at `/agents → Workflows` — two panes, two levels: phases on the left, that phase's agents on the right, and `⏎` to descend into one agent's prompt, activity and outcome. The detail pane has room for the canonical `provider/model-id` and the thinking level, including a level pi clamped (`thinking: low (asked max)`). The full key table is in [the README](../README.md#commands); the four that change the run rather than the view are:
+The **inspector**, at `/agents → Workflows` — two panes, two levels: phases on the left, that phase's agents on the right, and `⏎` to descend into one agent's prompt, activity and outcome. The detail pane has room for the canonical `provider/model-id` and the thinking level, including a level pi clamped (`thinking: low (asked max)`). The dialog's footer lists the keys the current view takes (`↑↓` select, `⏎` open, `f` filter, `esc` back or close); the four that change the run rather than the view are:
 
 | Key | |
 |---|---|
@@ -82,6 +90,16 @@ The **inspector**, at `/agents → Workflows` — two panes, two levels: phases 
 | `r` | **Retry** the selected agent: the child is stopped and the same call runs again |
 
 `s` and `r` are not view filters. Skipping an agent puts a `null` into the data your script is assembling, exactly as a terminal failure would; the script carries on with a hole in its results.
+
+The model has the same controls as tools, for runs its own session started:
+
+| Tool call | Same as |
+|---|---|
+| `workflow_stop({task_id: "wf_…"})` | `x` — stop the run |
+| `workflow_stop({task_id: "wf_…", agent: "<label>"})` | `s` — skip that agent; `agent` also takes the agent's ID or `#N` (the run's N-th agent) |
+| `steer_subagent({workflow_id: "wf_…", agent_id: "<label>", message})` | Steering the agent from its conversation viewer (`c`) |
+
+They go through the same code as the keys: the stop aborts every running and queued child and a running gate's process group, the journal keeps every call that settled (so the run can be resumed), and the run's completion notification still arrives, with status `Stopped`. A run id from another session is refused, and so is a label shared by several running agents — name one as `#N` then. `bg_stop` from a background-jobs extension does not know workflow runs; `stop_subagent` refuses a workflow's agent and names the `workflow_stop` call to make instead.
 
 The fifth key only shows you something:
 
@@ -97,20 +115,31 @@ A run's own agents are not listed separately in the fleet list, the widget, the 
 
 Open the path from the `Script:` line, change it, and ask the model to run it again with `scriptPath`. That is the whole loop, and it is why the script is written to disk at all: iterating means editing a file, not asking the model to re-emit source it already produced.
 
-Re-running normally re-pays for every agent. `resumeFromRunId` avoids that:
+Re-running normally re-pays for every agent. `resumeFromRunId` avoids that.
 
-> Its unchanged leading `agent()` calls return their recorded results instantly; the first changed or failed call, and everything after it, runs live.
+Every run journals each settled `agent()` call beside its script as `<run id>.workflow.jsonl`. A resume plays those answers back first, in the order they came. An unchanged call gets its recorded answer when the script has the same answers it had the first time, apart from agents that failed. The playback ends at the first recorded call the script does not make, and calls made from then on run again, because what was recorded later may build on it.
 
-Every run journals each settled `agent()` call beside its script as `<run id>.workflow.jsonl`, and the resume replays the **unchanged prefix** of that journal. It is a prefix and not a lookup table on purpose: a later call that still matches came from a run whose earlier stages no longer exist, so its recorded answer was produced downstream of work that has changed.
+A failed agent runs again once the playback is over. Until then the playback goes on with what the script does without its answer, such as the other items of a fan-out or pipeline. Calls that wait for the failed agent run after it.
+
+Older journals lack the answer order needed to replay independent calls. They reuse consecutive matching
+successes up to the first changed, missing or failed call. A resume writes the new format.
+
+Pi checks the journal before launching a resume. It refuses damaged records, including a successful call
+with no answer field. An intentionally empty answer is valid. For newly settled runs, Pi also saves the
+number of successful calls in the session, so it can detect a missing answer even after a restart.
+Older and interrupted runs may lack this count. Check prior work before starting over without
+`resumeFromRunId`. Replay cannot detect external changes to files or services.
 
 Four things it will not do:
 
 - **Cross sessions.** The journal is keyed to the session that wrote it; another session gets `No workflow run "<id>" in this session.` A restart, `/resume` or `/reload` of the same session keeps it: the run is found by its journal and saved script in the session's task directory.
-- **Resume a live run.** Stop it from `/agents → Workflows` first; while it is running you get `Workflow "<id>" is still running.`
-- **Replay a failure.** A journaled failure ends the prefix, so resuming a run that died at agent 5 retries exactly agent 5. That is the point.
-- **Replay a run whose `agent({ resume })` calls cannot be continued.** A replayed agent is text from a file rather than a live child. Each journal entry records the agent that produced it (`ref`), and the parent session records that agent's resume state, so a later `resume` of a replayed child reopens its conversation from its session file — also after a restart. A journal written before `ref` existed is declined whole if it used `resume`.
+- **Resume a live run.** Stop it first (`workflow_stop`, or `x` in `/agents → Workflows`); while it is running you get `Workflow "<id>" is still running.`
+- **Replay a failure.** A failed agent runs again.
+- **Replay a run whose `agent({ resume })` calls cannot be continued.** Successful calls save a child reference (`ref`) in the journal. If a follow-up fails, Pi uses the earlier reference to retry it while reusing completed work. The parent session keeps the child's resume state, so Pi can reopen its conversation after a restart. The child then has the whole conversation, including steps that are no longer in the script.
 
-Replayed rows are annotated `from resume journal` on the card and in the inspector, and the completion notification counts them — a resume never quietly looks like a run that was simply fast. Passing only `resumeFromRunId`, with no script of its own, re-runs that run's own script.
+The card and inspector mark replayed rows `from resume journal`. The completion notification counts them. With no new script, `resumeFromRunId` uses the saved script. Pass the original `args` again if the script needs them. Changed inputs can cause calls to run again.
+
+After an interruption, the owning session reports the affected run on its next turn. Check prior side effects before replaying. If the script or journal is missing, the notice flags the missing checkpoint. A finished workflow with an outstanding notification delivers its saved result without executing the script again.
 
 ### 5. Save it
 
@@ -143,7 +172,8 @@ const root = args?.root ?? 'src/'
 const listing = await agent(`List every file under ${root}. One path per line, nothing else.`)
 ```
 
-`args` is whatever was passed to the tool, verbatim, and it must be JSON-shaped. Now *"run the audit workflow against src/api"* and *"…against src/admin"* are the same workflow.
+`args` is the JSON value passed to the tool. An object or array sent as JSON text is parsed. To pass literal
+JSON text, wrap it in an object such as `{"raw":"[1,2]"}` and read `args.raw`.
 
 ## A worked example
 
@@ -213,7 +243,7 @@ export const meta = {
 
 **The body is an async function body.** Top-level `await` and a bare top-level `return` are both allowed — the runtime wraps it. (This is also why a workflow script is not valid standalone JavaScript, and why your editor may complain about the `return`.)
 
-**What you `return` crosses a JSON boundary.** It is checked for cycles, non-finite numbers, sparse arrays, symbol keys and exotic prototypes. Return something useful on its own — the caller sees your return value, not the individual agent outputs.
+**What you `return` crosses a JSON boundary.** An `undefined` property is omitted. Array entries containing `undefined`, `NaN` or `Infinity` become `null`. Cycles, functions, BigInt, symbol keys and class instances such as `Map` or `Date` fail the run. Return something useful on its own because the parent sees the script's return value.
 
 ## Reference
 
@@ -224,7 +254,7 @@ export const meta = {
 | `script` | string | Inline source. Must begin with `export const meta = { name, description }` |
 | `scriptPath` | string | A script file, absolute or project-relative. **Takes precedence over `script`** — this is how an edited workflow is re-run |
 | `name` | string | A saved workflow — `<name>.js` in one of the three directories above. Lowest precedence |
-| `args` | any | Handed to the script as the `args` global, verbatim. Must be JSON-shaped |
+| `args` | any | The script's `args` global: any JSON value. An object or array sent as JSON text is parsed |
 | `resumeFromRunId` | string | Replay an earlier run in this session. Matches `^wf_[a-z0-9-]{6,}$` |
 | `title` / `description` | string | Accepted and ignored — for Claude Code parity, so a ported call does not fail. A workflow is named by its `meta` block |
 
@@ -234,7 +264,7 @@ At least one of `script` / `scriptPath` / `name` is required; `scriptPath` wins 
 
 Spawns one subagent and resolves to its final text — or, with `schema`, to a validated object.
 
-**Returns `null` if the agent failed terminally *or* if you skipped it from the inspector**, indistinguishably. Filter with `.filter(Boolean)` when a `null` would break a later stage, and be careful with in-script retry loops: retrying on `null` will re-run something you deliberately skipped. The run's completion notification lists why each agent failed under `<failures>`, one `[label] failed: …` line per agent; skipped agents are not listed.
+**Returns `null` if the agent failed terminally *or* if you skipped it from the inspector**, indistinguishably. Filter with `.filter(Boolean)` when a `null` would break a later stage, and be careful with in-script retry loops: retrying on `null` will re-run something you deliberately skipped. The run's completion notification lists why each agent failed under `<failures>`, one `[label] failed: …` line per agent, and one `parallel[i] failed: …` or `pipeline[i] failed: …` line per item whose code threw; skipped agents are not listed.
 
 | Option | Type | Notes |
 |---|---|---|
@@ -265,7 +295,7 @@ await parallel(thunks)             // barrier: waits for all of them
 
 **`parallel` is a barrier.** It waits for everything before anything moves on, so if five agents run and the slowest takes three times the fastest, four sit finished doing nothing. A thunk that throws becomes `null` without taking its siblings down.
 
-Prefer `pipeline` unless a stage genuinely needs every prior result *together* — deduplicating across the whole set, deciding whether to continue at all, or a prompt that compares one result against all the others. Needing to flatten, map or filter is not such a case; do that inside a pipeline stage.
+Use `pipeline` when each item can move through its own sequence of stages. Use `parallel` when the next step needs all the results together, for example to deduplicate findings before verification.
 
 ### `workflow(nameOrRef, args?)`
 
@@ -279,7 +309,7 @@ The child runs in the *same* worker and vm context under its own globals, so it 
 
 - **`phase(title)`** — start a new progress group; subsequent `agent()` calls are grouped under it. Inside `pipeline`/`parallel` stages use the `phase` *option* instead, since the ambient phase races.
 - **`log(message)`** — a progress line under the tree, for you to read.
-- **`args`** — whatever was passed as the tool's `args`, verbatim; `undefined` if none.
+- **`args`** — the JSON value passed as the tool's `args`; `undefined` if none.
 - **`budget`** — `{ total, spent(), remaining() }`. **`total` is always `null` here**: it comes from a token-target directive pi does not have. That is deliberate rather than broken — Claude Code scripts guard on it (`while (budget.total && budget.remaining() > 50_000)`), and those guards correctly do not fire instead of throwing on a missing global. `remaining()` is `Infinity` with no target. `spent()` is real, and counts output tokens this run's agents have used.
 
 ### Where files live
@@ -305,7 +335,7 @@ The first two are scratch: temp storage, wiped by a reboot or a temp sweep. Only
 
 These are three different things and are easy to conflate: 1000 is a budget for the whole run, the concurrency figure is how many run *simultaneously*, and 4096 is per call rather than per run. Excess items queue rather than melting the machine.
 
-Above 25 scheduled agents, or 1.5M tokens actual or projected, the card adds `⚠ Large workflow · /agents → Workflows to stop`.
+Above 25 scheduled agents, or 1.5M tokens actual or projected, the card adds `⚠ Large workflow · stop with workflow_stop or /agents → Workflows`.
 
 A run's concurrency limit is its own, independent of the session's `maxConcurrent` and `maxConcurrentForeground` pools — its agents do not enter either.
 
@@ -313,13 +343,17 @@ A `gate` runs in its own process group (on Windows, as a process tree): a timeou
 
 ### Settings and the CLI flag
 
-`workflowsEnabled` is **on**; leaving it unset means *auto*, which is on unless another extension already offers a `Workflow` or `SubagentWorkflow` tool, in which case this one stands down for the session. Setting it explicitly pins it. See [Persistent settings](../README.md#persistent-settings).
+`workflowsEnabled` is **on**; leaving it unset means *auto*, which is on unless another extension already offers a `Workflow` or `SubagentWorkflow` tool, in which case this one stands down for the session. Setting it explicitly pins it. See [Configuration](../README.md#configuration).
 
-`pi --subagents-workflow-file=<path>` runs a workflow at startup, including headless under `pi -p`. Use the `=` form — the bare `--flag value` spelling swallows the next argument. See [CLI flags](../README.md#cli-flags).
+`pi --subagents-workflow-file=<path>` runs a workflow at startup, including headless under `pi -p`, where the run is held until the workflow finishes and its result is handed to the main agent. Use the `=` form — the bare `--flag value` spelling swallows the next argument. See [CLI flags](../README.md#cli-flags).
 
 ## Recipes
 
-The orchestration patterns themselves — adversarial verification, judge panels, loop-until-dry — live in exactly one place: the tool description the model reads on every turn. It already knows them. So these are not instructions for writing scripts by hand; they are **what to ask for**, and what the resulting script looks like so you can recognize it in the file.
+The tool includes a working example and links to this guide so the model can look up longer recipes when needed. Choose the structure that fits the task.
+
+- For independent verification, ask a second agent to check a finding against the evidence. A different perspective can uncover assumptions shared by the original reviewers.
+- For repeated discovery, track previously seen findings and stop when passes stop adding useful information. Choose a stopping condition appropriate to the requested scope. Report any sampling or remaining gaps.
+- For a comparison, use independent reviewers, then pass their evidence to a synthesis step. A concrete test can resolve disagreements about behavior.
 
 ### Fan out over a list you don't have yet
 
@@ -410,7 +444,7 @@ Concurrency is capped at `max(1, min(16, cpus - 2))`. Queued agents start as slo
 - **No UI that lists or launches saved workflows.** The inspector shows this session's runs.
 - **No scheduled workflows.** The scheduler runs agents, not workflows.
 - **Results are not persisted** beyond the journal and the transcript card.
-- **No driving one from another extension.** A workflow cannot be started or steered over the `pi.events` bus, and its agents are invisible to the RPC surface — they emit no lifecycle events, and `subagents:rpc:stop` refuses them. See [`rpc.md`](rpc.md).
+- **No driving one from another extension.** A workflow cannot be started or steered over the `pi.events` bus, and its agents are invisible to the RPC surface — they emit no lifecycle events, and `subagents:rpc:stop` refuses them. See [`rpc.md`](rpc.md). The session's own model can stop and steer them (`workflow_stop`, `steer_subagent` with `workflow_id`).
 
 **Workflow scripts are not sandboxed.** The vm context is a determinism and accident boundary only. The injected globals (`agent`, `log`, ...) are host closures, so a script can reach the host's `Function` through them (`agent.constructor(...)`) and run any code with the same filesystem, network and process access as pi itself; disabled code generation does not prevent that. Treat a workflow script exactly like any other code you let pi run: only run scripts you trust.
 
