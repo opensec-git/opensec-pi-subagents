@@ -137,6 +137,20 @@ describe("GroupJoinManager", () => {
     expect(deliver).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["timeout", "completion"])("keeps a resumed member when the prior group ends by %s", reason => {
+    const deliver = vi.fn();
+    const mgr = new GroupJoinManager(deliver);
+    mgr.registerGroup("old", ["a", "b"]);
+    mgr.onAgentComplete(makeRecord("a"));
+    mgr.registerGroup("new", ["a", "c"]);
+    if (reason === "timeout") vi.advanceTimersByTime(30_000);
+    else mgr.onAgentComplete(makeRecord("b"));
+    expect(mgr.onAgentComplete(makeRecord("a"))).toBe("held");
+    expect(mgr.onAgentComplete(makeRecord("c"))).toBe("delivered");
+    expect(deliver).toHaveBeenCalledTimes(2);
+    mgr.dispose();
+  });
+
   it("dispose() clears pending timers so a partial delivery never fires post-dispose", () => {
     const deliver = vi.fn();
     const mgr = new GroupJoinManager(deliver, 30_000);

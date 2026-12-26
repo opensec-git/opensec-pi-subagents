@@ -2,8 +2,7 @@
  * workflow-tool-description.test.ts — the model reads this text on every turn,
  * and nothing else checks it.
  *
- * `tool-description.ts` is one exported template literal, so coverage reports it
- * at 100% (1/1 statements) no matter what it says. That is exactly the shape of
+ * Coverage of the template alone cannot check its contents. That is the kind of
  * file that drifts: the description once told the model `resume` was only
  * exclusive with `agentType`, while the runtime rejected six options, and an
  * example once combined `resume` with `gate`, which throws.
@@ -19,6 +18,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  runWorkflow,
   WORKFLOW_AGENT_CAP,
   WORKFLOW_ITEM_CAP,
   workflowConcurrency,
@@ -60,7 +60,8 @@ function documentedAgentOptions(): { keys: Set<string>; efforts: string[]; line:
     if (!literal) continue;
     const body = literal[1] ?? literal[2];
     found.push({
-      keys: new Set([...body.matchAll(/(\w+)\s*:/g)].map(m => m[1])),
+      // Match property boundaries, not a colon inside a label like 'review:'.
+      keys: new Set([...body.matchAll(/(?:^|,)\s*(\w+)\s*:/g)].map(m => m[1])),
       efforts: [...body.matchAll(/effort:\s*'(\w+)'/g)].map(m => m[1]),
       line: description.slice(0, call.index).split("\n").length,
     });
@@ -100,6 +101,25 @@ describe("the agent() contract it documents", () => {
 });
 
 describe("the examples it ships", () => {
+  it.each([false, true])("runs the inline example with overrides=%s and skips failed items", async allowed => {
+    const script = workflowToolDescription(allowed).match(/`{3}js\n([\s\S]*?)\n`{3}/)?.[1];
+    if (!script) throw new Error("Missing runnable workflow example");
+    const result = await runWorkflow({
+      script,
+      args: ["src/a.ts", "src/b.ts"],
+      host: {
+        async spawnAgent({ label, prompt }) {
+          if (label === "review:src/b.ts") return { ok: false, error: "failed" };
+          return { ok: true, text: label === "review:src/a.ts" ? "evidence" : prompt, outputTokens: 10 };
+        },
+        abortAgent() {},
+      },
+    });
+    expect(result.status).toBe("completed");
+    expect(result.agentCount).toBe(3);
+    expect(result.value).toEqual(["Check the findings against src/a.ts\nevidence", null]);
+  });
+
   it("writes at least one options literal to check", () => {
     expect(documentedAgentOptions().length).toBeGreaterThan(4);
   });

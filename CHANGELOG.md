@@ -7,14 +7,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-24
+
+### Changed
+
+- **Limit automatic background delivery to 20,000 characters of answer text per message.** Short answers stay whole. Longer reports retain their opening, conclusion and a retrieval call. Foreground, workflow and explicitly requested results stay complete ([#29](https://github.com/opensec-git/opensec-pi-subagents/pull/29) — thanks [@devnshh](https://github.com/devnshh)).
+
 ### Fixed
 
-- **Agent memory and the `scopeModels` allowlist follow project trust.** `memory: project` and `memory: local` now
-  resolve only inside the project: a symlinked `.pi`, `agent-memory` or `agent-memory-local` is refused, where before
-  only the agent's own directory was checked. Both scopes are used only in a project whose agent files would be (see
-  Project trust in the README); otherwise the agent runs without that memory. With `scopeModels` on, a project's
-  `.pi/settings.json` `enabledModels` is read only when Pi trusts the project, as Pi does, and the allowlist follows
-  providers logged into or out of mid-session.
+- **Recover the interrupted run's own output after a crash.** `get_subagent_result` reads the last saved assistant text from that run, even after steering. A resume that saved no answer reports `No output.` Credit to [@devnshh](https://github.com/devnshh) for the recovery fix in [#29](https://github.com/opensec-git/opensec-pi-subagents/pull/29).
+- **Resume safely after a torn write or a later continuation.** Recovery skips incomplete JSONL entries. If another run has advanced the child session, resuming from the checkpoint keeps the two histories separate.
+
+## [0.23.0] - 2026-12-23
+
+This release brings the orchestration changes to users upgrading from public 0.21.1, including the
+stop and steering tools introduced in 0.21.2. Integrations that parse `list_subagents` should expect
+four fields per agent and separate lines for active and pending workflows.
+
+### Added
+
+- **Short top-level agent IDs.** Launch, notifications and follow-up tools share one topic and number such as `auth1`. Parent session entries reserve IDs across reloads while RPC and storage keep the internal ID.
+
+### Changed
+
+- **Fast workflow results.** The parent allows up to 25 ms per launch batch for quick scripts to deliver their results before its next model request. Starting a child ends the wait for that workflow.
+- **Full answers in completion notifications.** Parents receive complete background answers, including grouped and restored results, and full workflow return values. Terminal previews stay compact. Use `get_subagent_result` to recover a prior answer or inspect its transcript.
+- **Delegation guidance.** The parent can reuse a conversation or seek an independent result. For a known fix, it specifies the intended behavior and how to verify it. The child chooses the implementation. User constraints also apply to retries. Workflow launch messages direct the parent to rely on completion notifications and avoid rerunning a workflow to wait. Built-in agent prompts describe their capabilities without prescribing a search sequence or word count.
+- **Workflow reference.** The tool includes a runnable example, the script API and a pointer to the installed guide for longer recipes. Workflow guidance consistently asks for explicit opt-in.
+- **Compact agent listing.** Each row shows ID, type, status and latest task. Supplied descriptions retain their full length. Pending notifications and unavailable sessions are marked inline. Consumers parsing the old prose should switch to the four pipe-separated fields.
+
+- **Explore handles read-only code reviews and research.** It follows references across files, checks tests and reports evidence with line numbers. Its tools remain limited to `read`, `grep`, `find` and `ls`.
+
+### Fixed
+
+- **Workflow resume.** A missing or incomplete journal can no longer silently repeat known successful calls. Pi checks saved success counts even after a restart and rejects records missing an answer. A failed follow-up can retry against the original child while reusing completed work.
+- **Subagent orchestration and recovery.** Startup delivers pending results with the prompt. Agents keep earlier reports and answers on the final allowed turn. Workflow resume reuses independent successes and reads older journals. Stopped workflows include full finished answers. Child tool selection, project settings and isolated checkout recovery now respect their original scope ([#28](https://github.com/opensec-git/opensec-pi-subagents/pull/28) — thanks [@Kushalkhemka](https://github.com/Kushalkhemka)).
+- **Child prompts.** Append-mode agents use their own skills, model and working directory once. Parent instructions and trailing policy sections are preserved ([upstream #502](https://github.com/tintinweb/pi-subagents/pull/502) — thanks [@tintinweb](https://github.com/tintinweb)).
+- **Provider registrations.** Loading child extensions no longer replaces an existing parent provider or virtual model. Registrations from excluded extensions are discarded ([upstream #492](https://github.com/tintinweb/pi-subagents/pull/492) — thanks [@Anatidaephobic](https://github.com/Anatidaephobic)).
+- **Result tracking.** `get_subagent_result` returns the internal agent ID and status in `details` for live and saved records so hosts can track completion after a direct read ([upstream #489](https://github.com/tintinweb/pi-subagents/pull/489) — thanks [@tjedrowald](https://github.com/tjedrowald)).
+- **Windows worktrees.** Resolve short directory names before mapping the working directory into an isolated checkout. Reject paths outside the Git root ([upstream #501](https://github.com/tintinweb/pi-subagents/pull/501) — thanks [@tintinweb](https://github.com/tintinweb)).
+- **Delivery recovery.** The saved notification confirms delivery. Clearing Pi’s steering queue no longer leaves a false receipt that suppresses recovery.
+- **Workflow visibility.** `list_subagents` shows active and pending workflow IDs alongside regular agents. Invalid workflow launches return tool errors. Agent lookup failures point to the list.
+- **Pending notifications.** Skip standalone sleeps in a headless parent when an answer is already queued. An empty `list_subagents` response identifies active workflows and pending workflow results.
+- **Result delivery.** Failed sends retain the full answer. Saved sessions recover pending agent and workflow results until handoff or explicit read. Notifications list the transcript path once.
+- **Interrupted work.** Recovery distinguishes interrupted workflows, queued jobs without checkpoints and deliberate stops. User stops no longer suggest continuation.
+- **Context inheritance.** Use Pi’s active conversation after compaction so discarded text stays out of new agents.
+- **Follow-ups.** Both top-level agents and owned nested children accept just `resume` and `prompt`. Failed steers and workflow result lookups explain the appropriate next action.
+- **Read-only preset.** The manual wizard excludes Bash and disables extensions for new read-only agents. The generation prompt recommends the same settings.
+- **Orchestration guidance.** Clarify when to wait for notifications, how to launch parallel calls, which jobs count as running and where workflow replay stops after a failure.
+- **Resume labels and queue timing.** An omitted description picks up the new assignment. A queued resume counts time from the new request.
+- **Stop and resume guidance.** Parent stops are attributed correctly and jobs stopped before initialization no longer promise a session. The list checks saved types and missing worktree targets.
+
+- Keep evicted agents scoped to the parent session that owns them.
+- Resolve exact IDs before names and reserve IDs during alias allocation.
+- Return the latest workflow answer after resuming a structured child.
+- Bound saved results to the latest request even after an empty or failed resume, including large sessions.
+- Deliver a held completion before a resume reuses its record and preserve grouped results on shutdown.
+- Record a failed scheduled launch as an error even when worktree setup fails immediately.
+- Wait for unread nested results on launch and resume, including explicit result reads ([upstream #476](https://github.com/tintinweb/pi-subagents/pull/476)).
+- Retain finished nested records while their parent remains in memory ([upstream #475](https://github.com/tintinweb/pi-subagents/issues/475)).
+- Treat an internal child abort as a failure and skip its structured retry ([upstream #494](https://github.com/tintinweb/pi-subagents/issues/494)).
+- Count tokens spent on retried workflow attempts ([upstream #453](https://github.com/tintinweb/pi-subagents/pull/453)).
+- Refresh agent definitions at workflow start ([upstream #483](https://github.com/tintinweb/pi-subagents/issues/483)).
+- Serialize isolation as a plain string enum ([upstream #469](https://github.com/tintinweb/pi-subagents/pull/469), thanks to Vadim Didenko).
+- Keep registered model IDs distinct from similar variants (adapted from [upstream #510](https://github.com/tintinweb/pi-subagents/pull/510)).
+- Start the output transcript for live foreground resumes and refresh the manager's ordering on each start.
+- Accept assigned aliases and `@` handles across tools alongside the canonical short ID.
+- Accept `Agent({ resume, prompt })` and update the task label when a new description is provided.
+- Report queued agents as busy and mark unavailable sessions in `list_subagents`.
+- Detect activity changes in repeat listings and support `offset` for results older than the maximum page size.
+- Refresh tool descriptions when agent files change and reflect enabled roles, workflow controls and foreground defaults.
+- **Public Bun package.** The Pi-Bolt build packages `opensec-pi-subagents` with public access, Apache 2.0 metadata and bundled dependency notices. The Node project keeps its separate scoped identity. Packaging works in paths with spaces (#13).
+- **Tool and RPC documentation** covers headless waits, stop replies, workflow controls and listing offsets (#14).
+- **Respect project trust** when reading project memory and model settings. Reject symlinked project memory roots (#15).
+- **Keep terminal rows intact** for custom display names, agent descriptions, workflow labels and result text (#16).
+- **Report whether stopped RPC work settled**, including nested runs and watchdog-detached prompts. Steer events also cover the viewer (#17).
+- **Prevent overlapping schedule fires after reload** and enforce the minimum cron interval (#18).
+- **Keep model pins distinct** across vendor namespaces and dated snapshots. Parse thinking suffixes in agent files (#19).
+- **Include retry costs in workflow progress**, keep stage failures visible and stop pipelines on null results (#20).
+- **Keep final failures visible across compaction** and report invalid structured responses (#21).
+- **Protect run completion from lifecycle races.** Respect terminal failures when draining late steering messages and retain pending results during shutdown (#22).
+- **Save child sessions under their parent.** Forked parents resume from the saved child checkpoint when available (#23).
+- **Deliver headless mentions and workflow-file results** to the parent (#24).
+- **Keep custom agent memory separate** for names containing spaces or punctuation. Toggle quoted YAML keys without creating duplicates (#25).
+- **Keep resumed agents in their new group** when an earlier group finishes or times out (#26).
+- **Refresh model guidance** for role changes and use a plain string enum for list filters (#27).
+
+## [0.21.2] - 2026-12-20
+
+### Added
+
+- **`workflow_stop`**: the model can stop a `SubagentWorkflow` run its session started, by task ID, or one agent of it
+  with `agent` (label, agent ID or `#N`). It is the same stop as `x` and `s` in `/agents → Workflows`
+  (`stopWorkflowTask` / `skipWorkflowAgent`): children and a running gate's process group are stopped, the journal keeps
+  what settled, and the run's notification still arrives. Before, only the inspector could stop a run, and a model that
+  tried a background-jobs tool (`bg_stop`) got "Unknown background job". Registered with `SubagentWorkflow`, and
+  withdrawn with it.
+- **`stop_subagent`**: stops an agent the session started with `Agent`, by ID or handle, the same stop as the `/agents`
+  panel and `subagents:rpc:stop`, with the same ownership rules (this session's top-level agents only).
+- **`steer_subagent` takes `workflow_id`** to steer one running agent of a workflow run, as its conversation viewer can.
+  No `subagents:steered` event is emitted for it: a workflow's agents stay off the event bus.
+
+### Changed
+
+- The `SubagentWorkflow` result, its prompt guidelines and description, the large-workflow card line and the
+  "still running" resume refusal name `workflow_stop`. The inspector's `x` no longer announces a stop for a run that
+  has already settled.
 
 ## [0.21.1] - 2026-12-19
 

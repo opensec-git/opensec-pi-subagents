@@ -150,10 +150,13 @@ describe("owned agents across a restart (real sessions)", () => {
 
     // The helper's resume state is in the parent session, owned by lead.
     const entries = readFileSync(first.file, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
+    const storageId = entries.find(entry => entry.customType === "subagents:record" && entry.data.shortId === leadId)?.data.id;
+    expect(storageId).toBeTruthy();
+    expect(storageId).not.toBe(leadId);
     expect(entries).toContainEqual(expect.objectContaining({
       type: "custom",
       customType: "subagents:resume",
-      data: { resume: expect.objectContaining({ id: helperId, parentAgentId: leadId }) },
+      data: { resume: expect.objectContaining({ id: helperId, parentAgentId: storageId }) },
     }));
 
     let helperSawHistory = false;
@@ -183,6 +186,34 @@ describe("owned agents across a restart (real sessions)", () => {
     expect(nestedResumeResult).not.toMatch(/not found|not owned/i);
     expect(nestedResumeResult).toContain("HELPER-SECOND-ANSWER");
     expect(helperSawHistory, "the helper continued its own conversation").toBe(true);
+  });
+
+  it("refuses a resume after restart when the last complete answer disappeared", async () => {
+    const script = 'export const meta = { name: "pair", description: "two children" }; await agent("one"); return await agent("two");';
+    let children = 0;
+    let id = "";
+    const first = await runOn(undefined, "start pair", ctx => {
+      if (!ctx.tools?.some(t => t.name === "SubagentWorkflow")) return `answer-${++children}`;
+      const results = toolResults(ctx, "SubagentWorkflow");
+      if (!results.length) return fauxToolCall("SubagentWorkflow", { script });
+      id = /Task ID: (\S+)/.exec(results[0])?.[1] ?? "";
+      return "launched";
+    });
+    expect(await waitFor(() => readFileSync(first.file, "utf8").includes('"status":"finished"'))).toBe(true);
+    await quit(first.run);
+    const path = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`, encodeCwd(cwd),
+      SessionManager.open(first.file).getSessionId(), "tasks", `${id}.workflow.jsonl`);
+    const entries = readJournal(path);
+    expect(entries).toHaveLength(2);
+    writeFileSync(path, JSON.stringify(entries[0]) + "\n");
+    const second = await runOn(first.file, "resume pair", ctx => {
+      if (!ctx.tools?.some(t => t.name === "SubagentWorkflow")) return `answer-${++children}`;
+      return toolResultsSince(ctx, "resume pair", "SubagentWorkflow")[0]
+        ?? fauxToolCall("SubagentWorkflow", { resumeFromRunId: id });
+    });
+    runs.push(second.run);
+    expect(second.run.responseText).toContain("Cannot safely resume");
+    expect(children).toBe(2);
   });
 
   it("a workflow child replayed by resumeFromRunId can be continued with agent({ resume }) after a restart", async () => {

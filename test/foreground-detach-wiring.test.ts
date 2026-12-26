@@ -172,7 +172,7 @@ describe("Agent tool — foreground run sent to the background", () => {
       // The text a spawn-time background agent gets — the model sees one kind
       // of agent from here on, as in Claude Code.
       expect(output).toContain("Agent started in background.");
-      expect(output).toContain(`Agent ID: ${runs.agentId(prompt)}`);
+      expect(output).toContain(`Agent ID: ${registry().getRecord(runs.agentId(prompt))!.shortId}`);
       expect(result.details).toMatchObject({ status: "background", agentId: runs.agentId(prompt) });
     }
     expect(pi.sendMessage).not.toHaveBeenCalled();

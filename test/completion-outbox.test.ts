@@ -29,6 +29,33 @@ describe("CompletionOutbox", () => {
     vi.useRealTimers();
   });
 
+  it("keeps a failed batch, subtracts explicit reads and acknowledges only the retry", () => {
+    const accepted = vi.fn();
+    outbox = new CompletionOutbox(send, () => running, accepted);
+    outbox.add({ ids: ["a", "b"], build: ids => message(ids.join(",")) });
+    send.mockImplementationOnce(() => { throw new Error("temporarily unavailable"); });
+    vi.advanceTimersByTime(60_000);
+    expect(send).toHaveBeenCalledOnce();
+    expect(accepted).not.toHaveBeenCalled();
+    expect(outbox.pendingIds()).toEqual(["a", "b"]);
+    outbox.cancel("a");
+    outbox.onTurnEnd("toolUse");
+    expect(send).toHaveBeenLastCalledWith(message("b"));
+    expect(accepted).toHaveBeenCalledExactlyOnceWith(["b"]);
+    expect(outbox.take()).toBeUndefined();
+  });
+
+  it("does not acknowledge a replacement queued during handoff", () => {
+    const accepted = vi.fn();
+    outbox = new CompletionOutbox(send, () => true, accepted);
+    outbox.add(item("a"));
+    send.mockImplementationOnce(() => outbox.add({ ids: ["a"], build: () => message("new") }));
+    outbox.onTurnEnd("toolUse");
+    expect(accepted).not.toHaveBeenCalled();
+    expect(outbox.take()).toEqual(message("new"));
+    expect(accepted).toHaveBeenCalledExactlyOnceWith(["a"]);
+  });
+
   describe("idle parent", () => {
     it("sends after the hold, triggering a turn", () => {
       outbox.add(item("a"));

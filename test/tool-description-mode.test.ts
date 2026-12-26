@@ -79,6 +79,18 @@ describe("toolDescriptionMode", () => {
     return tools;
   }
 
+  it.each(["full", "compact"])("describes foreground calls in %s mode", mode => {
+    const tools = setup({ toolDescriptionMode: mode, backgroundByDefault: false, workflowsEnabled: false });
+    const agent = tools.get("Agent");
+    expect(agent.description).toContain("foreground by default");
+    expect(agent.description).not.toContain("background by default");
+    expect(agent.parameters.properties.run_in_background.description).toContain("Defaults to false");
+    expect(agent.parameters.properties.resume.description).not.toContain("Resumes detached");
+    expect(tools.get("stop_subagent").description).not.toContain("workflow_stop");
+    expect(tools.get("steer_subagent").parameters.properties).not.toHaveProperty("workflow_id");
+    expect(tools.get("steer_subagent").description).not.toContain("SubagentWorkflow");
+  });
+
   afterEach(async () => {
     await shutdown?.();
     shutdown = undefined;
@@ -102,8 +114,10 @@ describe("toolDescriptionMode", () => {
     const desc: string = tools.get("Agent").description;
     expect(desc).toContain("## Usage notes");
     expect(desc).toContain("## Writing the prompt");
-    // Full agent descriptions are embedded (a late Explore sentence survives).
-    expect(desc).toContain("very thorough");
+    expect(desc).toContain("For a known fix, state the intended behavior and how to verify it.");
+    expect(desc).toContain("Leave implementation choices to the agent.");
+    // Full mode includes capabilities beyond the compact role summary.
+    expect(desc).toContain("without running commands or editing");
   });
 
   it("compact mode swaps in the short description with one-line type list", () => {
@@ -114,10 +128,38 @@ describe("toolDescriptionMode", () => {
     expect(desc).not.toContain("## Writing the prompt");
     // Type list keeps every agent but only the first sentence of each description.
     expect(desc).toContain("- general-purpose:");
-    expect(desc).toContain("- Explore: Fast read-only search agent for locating code. (Tools:");
-    expect(desc).not.toContain("very thorough");
+    expect(desc).toContain("- Explore: Read-only code search, research and code review. (Tools:");
+    expect(desc).not.toContain("without running commands or editing");
     // The point of the feature: materially smaller than the full version.
     expect(desc.length).toBeLessThan(1600);
+  });
+
+  it.each(["full", "compact"])("keeps delegation choices and workflow consent clear in %s mode", mode => {
+    const tools = setup({ toolDescriptionMode: mode });
+    const agent = tools.get("Agent");
+    expect(agent.description).toMatch(/Prefer (resume|it) when .*context helps/);
+    expect(agent.description).toContain("different capabilities");
+    expect(agent.parameters.properties.description.description).not.toContain("3-5");
+    expect(agent.promptGuidelines.join(" ")).not.toMatch(/avoid duplicating|Use SubagentWorkflow/i);
+    expect(agent.promptGuidelines.join(" ")).toContain("constraints apply to parent and child, including retries");
+    expect(agent.promptGuidelines.join(" ")).toContain("Verify claimed changes");
+    expect(agent.promptGuidelines.join(" ")).toContain("supporting evidence even when the user wants a terse answer");
+    expect(agent.promptGuidelines.join(" ")).toContain("Do NOT sleep, poll, or proactively check on its progress.");
+    expect(agent.promptGuidelines.join(" ")).toContain("full answer");
+    expect(agent.promptGuidelines.join(" ")).toContain("Do NOT predict");
+    expect(agent.description).toContain("in the same message");
+    expect(tools.get("list_subagents").promptSnippet).toContain("top-level");
+    expect(tools.get("list_subagents").parameters.properties.status.description).toContain("stopping");
+    const workflow = tools.get("SubagentWorkflow");
+    expect(workflow.parameters.properties.resumeFromRunId.description).not.toContain("nothing re-runs");
+    expect(workflow.parameters.properties.resumeFromRunId.description).toContain("failed");
+    expect(workflow.promptGuidelines.join(" ")).toContain("explicit opt-in");
+    expect(workflow.description).toContain("user explicitly requests");
+    expect(workflow.description).toContain("resumeFromRunId");
+    expect(workflow.description).toContain("workflow_stop");
+    expect(workflow.description).toContain("not a security sandbox");
+    const guide = workflow.description.split("troubleshooting, read ")[1];
+    expect(readFileSync(guide, "utf8")).toContain("## Recipes");
   });
 
   it("invalid mode in the settings file is dropped — full description", () => {
@@ -216,7 +258,7 @@ describe("toolDescriptionMode", () => {
     });
     const desc: string = tools.get("Agent").description;
     expect(desc).toContain("GLOBAL CUSTOM");
-    expect(desc).toContain("- Explore: Fast read-only search agent for locating code. (Tools:");
+    expect(desc).toContain("- Explore: Read-only code search, research and code review. (Tools:");
   });
 
   it("{{scheduleGuideline}} expands to the schedule bullet when scheduling is on (default)", () => {

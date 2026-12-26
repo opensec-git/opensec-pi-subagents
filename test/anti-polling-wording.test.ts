@@ -99,7 +99,8 @@ describe("get_subagent_result does not invite polling", () => {
       ctx(),
     );
     const spawnText = textOf(spawn);
-    expect(spawnText).toContain("do not poll it");
+    expect(spawnText).toContain("Do NOT poll or wait with get_subagent_result");
+    expect(spawnText).toContain("end your turn");
     expect(spawnText).not.toMatch(/get_subagent_result to (wait|retrieve)/);
 
     const id = spawn.details.agentId;
@@ -128,12 +129,14 @@ describe("get_subagent_result does not invite polling", () => {
     await lifecycle.get("session_shutdown")?.({}, ctx());
   });
 
-  it("describes wait as a last resort and keeps it off by default", () => {
+  it("points an idle parent with parallel agents at automatic continuation", () => {
     const { pi, tools } = makePi();
     subagentsExtension(pi);
     const tool = tools.get("get_subagent_result");
-    expect(tool.description).toContain("do not call this to check on one that is still running");
-    expect(tool.parameters.properties.wait.description).toContain("Only when there is nothing else to do");
+    expect(tool.description).toContain("Do NOT use this to check progress");
+    expect(tool.description).toContain("Accepts agent IDs only");
+    expect(tool.parameters.properties.wait.description).toContain("end your turn when idle");
+    expect(tool.parameters.properties.wait.description).not.toContain("Only when there is nothing else to do");
     expect(tool.parameters.properties.wait.description).toContain("Default: false");
     expect(tool.parameters.required ?? []).not.toContain("wait");
   });

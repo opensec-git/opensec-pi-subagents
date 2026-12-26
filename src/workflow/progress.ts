@@ -53,6 +53,8 @@ export interface WorkflowLogEntry {
    * the next one, so a run carries at most one.
    */
   dropped?: number;
+  /** Set on the line that says why a `parallel()` or `pipeline()` slot is null. */
+  failure?: true;
 }
 
 export interface WorkflowAgentEntry {
@@ -432,8 +434,9 @@ export function stats(progress: readonly WorkflowEntry[], agentCount = 0): Workf
   let started = 0;
   let anyLive = false;
 
-  for (const entry of progress) {
-    if (entry.type !== "workflow_agent") continue;
+  // The log holds an entry per transition (queued, started, progress, settled);
+  // only each agent's latest one describes it.
+  for (const entry of collapse(progress).agents) {
     seen++;
     if (entry.state === "done") {
       done++;

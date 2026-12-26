@@ -147,6 +147,7 @@ describe("issue #174: foreground agent that hits max_turns", () => {
 
     // No /new, no /resume, no session switch — exactly the reporter's sequence.
     const read = await tools.get("get_subagent_result").execute("tc-read", { agent_id: id }, undefined, undefined, ctx());
+    expect(read.details).toMatchObject({ agentId: id, status: "steered" });
     const out = textOf(read);
     expect(out).not.toContain("Agent not found");
     expect(out).toContain("THE-RESULT-PAYLOAD");
@@ -162,7 +163,8 @@ describe("issue #174: foreground agent that hits max_turns", () => {
     // `content` is the only thing serialized to the API. Without the id there,
     // a foreground agent could never be resumed, and the tool description
     // tells the model it can be — so it would invent one.
-    expect(textOf(res)).toContain(`Agent ID: ${id}`);
+    expect(textOf(res)).toContain("Agent ID: river1");
+    expect(textOf(res)).not.toContain(id);
     expect(textOf(res)).toContain("resume");
 
     // An invented id is correctly rejected — this is the reporter's error,

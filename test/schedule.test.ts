@@ -93,6 +93,21 @@ describe("SubagentScheduler — static format parsers", () => {
 
     expect(() => SubagentScheduler.detectSchedule("garbage")).toThrow(/Invalid schedule/);
   });
+
+  it("detectSchedule holds cron to the same one-minute floor as intervals", () => {
+    // A seconds field with more than one value fires more than once a minute,
+    // and every fire bypasses the concurrency limit.
+    for (const expr of ["* * * * * *", "*/5 * * * * *", "0,30 * * * * *", "59,0 * * * * *", "0,5 0 0 * * *"]) {
+      expect(() => SubagentScheduler.detectSchedule(expr), expr).toThrow(/at most once a minute/);
+    }
+    expect(SubagentScheduler.detectSchedule("0 * * * * *").type).toBe("cron");
+    expect(SubagentScheduler.detectSchedule("30 */1 * * * *").type).toBe("cron");
+  });
+
+  it("detectSchedule rejects a cron expression that never fires", () => {
+    expect(() => SubagentScheduler.detectSchedule("0 0 0 30 2 *")).toThrow(/never fires/);
+    expect(SubagentScheduler.detectSchedule("0 0 0 29 2 *").type).toBe("cron"); // leap day
+  });
 });
 
 describe("SubagentScheduler — lifecycle", () => {
@@ -175,17 +190,15 @@ describe("SubagentScheduler — lifecycle", () => {
     expect(t - before).toBeLessThanOrEqual(3_600_000 + 1_000);
   });
 
-  // Once a fire happens and `lastRun` is set, getNextRun should pivot to it.
   it("getNextRun reports the armed timer for interval jobs, not lastRun + interval", () => {
+    const armedAt = Date.now();
     const job = scheduler.addJob({
       name: "ran-once", description: "x", schedule: "1h",
       subagent_type: "general-purpose", prompt: "p",
     });
     // lastRun is when the previous run COMPLETED; the timer was re-armed when
     // it FIRED. Basing the next run on lastRun skewed it by the run's length.
-    const lastRun = new Date(Date.now() - 30 * 60_000).toISOString(); // 30m ago
-    const armedAt = Date.now();
-    scheduler.updateJob(job.id, { lastRun }); // re-arms the timer now
+    store.update(job.id, { lastRun: new Date(Date.now() - 30 * 60_000).toISOString() }); // no re-arm
     const next = new Date(scheduler.getNextRun(job.id)!).getTime();
     expect(next).toBeGreaterThanOrEqual(armedAt + 3_600_000);
     expect(next).toBeLessThan(armedAt + 3_600_000 + 1_000);
@@ -289,6 +302,72 @@ describe("SubagentScheduler — fire path", () => {
     expect(manager.spawn).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(120_000);
     expect(manager.spawn).toHaveBeenCalledTimes(3);
+  });
+
+  describe("across a scheduler restart (pi restart, /reload, /resume)", () => {
+    const HOUR = 3_600_000;
+
+    /** Store a job as a previous process left it, then restart the scheduler. */
+    function restartWith(job: { intervalMs?: number; schedule?: string; createdAgo: number; lastRunAgo?: number }) {
+      const now = Date.now();
+      store.add({
+        id: "stored", name: "stored", description: "x",
+        schedule: job.schedule ?? "1h",
+        scheduleType: job.intervalMs ? "interval" : "cron",
+        intervalMs: job.intervalMs,
+        subagent_type: "general-purpose", prompt: "p", enabled: true,
+        createdAt: new Date(now - job.createdAgo).toISOString(),
+        lastRun: job.lastRunAgo === undefined ? undefined : new Date(now - job.lastRunAgo).toISOString(),
+        runCount: job.lastRunAgo === undefined ? 0 : 1,
+      });
+      scheduler.stop();
+      scheduler.start(pi, ctx, manager, store);
+      return now;
+    }
+
+    it("an interval job keeps its cadence from the last run instead of restarting from now", () => {
+      // A "1d" job in a session reloaded more often than daily never fired.
+      const now = restartWith({ intervalMs: 24 * HOUR, schedule: "1d", createdAgo: 5 * 24 * HOUR, lastRunAgo: 23 * HOUR });
+      expect(scheduler.getNextRun("stored")).toBe(new Date(now + HOUR).toISOString());
+      vi.advanceTimersByTime(HOUR - 1);
+      expect(manager.spawn).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(manager.spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it("an interval job that has never run counts from its creation", () => {
+      restartWith({ intervalMs: HOUR, createdAgo: 40 * 60_000 });
+      vi.advanceTimersByTime(20 * 60_000 - 1);
+      expect(manager.spawn).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(manager.spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it("runs missed while pi was closed fire once at start, not once per missed interval", () => {
+      restartWith({ intervalMs: HOUR, createdAgo: 10 * HOUR, lastRunAgo: 5 * HOUR });
+      vi.advanceTimersByTime(0);
+      expect(manager.spawn).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(HOUR - 1);
+      expect(manager.spawn).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(manager.spawn).toHaveBeenCalledTimes(2);
+    });
+
+    it("a last run ahead of the clock waits one full interval", () => {
+      restartWith({ intervalMs: HOUR, createdAgo: HOUR, lastRunAgo: -2 * HOUR });
+      vi.advanceTimersByTime(HOUR - 1);
+      expect(manager.spawn).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(manager.spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it("a stored sub-minute cron job fires at most once a minute", () => {
+      // Stored before creation enforced the floor.
+      restartWith({ schedule: "* * * * * *", createdAgo: HOUR });
+      vi.advanceTimersByTime(120_000);
+      expect(manager.spawn.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(manager.spawn.mock.calls.length).toBeLessThanOrEqual(2);
+    });
   });
 
   it("refuses at fire time when the job's agent type no longer resolves", () => {
@@ -472,6 +551,18 @@ describe("SubagentScheduler — fire path", () => {
     expect(scheduler.list().find(j => j.id === job.id)?.lastStatus).toBe("error");
   });
 
+  it("records lastStatus error when the run's record is gone after startup", async () => {
+    manager.getRecord.mockReturnValue(undefined);
+    const job = scheduler.addJob({
+      name: "no-record", description: "x", schedule: "+1s",
+      subagent_type: "general-purpose", prompt: "x",
+    });
+    vi.advanceTimersByTime(2_000);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(scheduler.list().find(j => j.id === job.id)?.lastStatus).toBe("error");
+  });
+
   // ── Status reflection from record.status (regression for bug #1) ────
   // The real AgentManager's promise *always* resolves (its .catch returns ""),
   // so the schedule's success/error must be inferred from `record.status`,
@@ -491,6 +582,30 @@ describe("SubagentScheduler — fire path", () => {
       manager.getRecord.mockImplementation((id: string) => records.get(id));
       return records;
     }
+
+    it.each([true, false])("does not run an active job twice after replacing the scheduler (store up to date: %s)", async persisted => {
+      const records = installFaithfulMock();
+      manager.isRunActive.mockImplementation((id: string) => records.get(id)?.status === "running");
+      scheduler.addJob({ name: "reload", description: "x", schedule: "1m", subagent_type: "general-purpose", prompt: "x" });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(manager.spawn).toHaveBeenCalledTimes(1);
+      scheduler.stop();
+      scheduler = new SubagentScheduler();
+      const reloaded = new ScheduleStore(join(tmp, "s.json"));
+      if (!persisted) {
+        // Emulate a reload before a delayed store write acquires the lock.
+        reloaded.update(reloaded.list()[0].id, { lastAgentId: undefined, lastFiredAt: undefined });
+        manager.listAllAgents = () => [...records].map(([id, record]) => ({ ...record, id }));
+      }
+      scheduler.start(pi, ctx, manager, reloaded);
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect(manager.spawn).toHaveBeenCalledTimes(1);
+      const r = [...records.values()][0];
+      r.status = "completed";
+      r.resolve();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(manager.spawn).toHaveBeenCalledTimes(2);
+    });
 
     it("records lastStatus 'error' when the agent terminates with status='error'", async () => {
       const records = installFaithfulMock();

@@ -48,10 +48,14 @@ export interface AgentConfig {
   /** Claude Code-compatible name color (named color or #RRGGBB). */
   color?: string;
   description: string;
+  /** The built-ins in the agent's `tools:`. Undefined without that line: all of them. */
   builtinToolNames?: string[];
   /** Raw `ext:` selector entries from the `tools:` CSV, e.g. ["ext:foo", "ext:bar/x"].
    * Presence of any entry flips extension tools to an explicit allowlist. */
   extSelectors?: string[];
+  /** `mcp__` entries from the `tools:` CSV (exact names or `*` patterns), as in Pi's
+   * `--tools`: only the matching MCP tools stay. */
+  mcpToolPatterns?: string[];
   /** Tool denylist — these tools are removed even if `builtinToolNames` or extensions include them. */
   disallowedTools?: string[];
   /** true = inherit all, string[] = only listed, false = none */
@@ -142,6 +146,10 @@ export interface AgentResumeState {
   description: string;
   /** The agent's pi session file. A record without one is never kept. */
   sessionFile: string;
+  /** Leaf visible when the parent saved this result, before either branch continued. */
+  sessionLeafId?: string;
+  /** Interrupted run's last answer, which can precede a steer. Null means it saved no text. */
+  interruptedResultId?: string | null;
   completedAt: number;
   /**
    * How its last run ended, for get_subagent_result once the record is gone.
@@ -153,6 +161,10 @@ export interface AgentResumeState {
   /** Top-level agents only. */
   handle?: string;
   alias?: string;
+  /** Parent-facing reference. The internal id remains the storage and RPC key. */
+  shortId?: string;
+  /** The session it belongs to (see `AgentRecord.ownerSession`): only that session lists or resumes it. */
+  ownerSession?: string;
   /** Owner, for nested children: only that parent may resume it. */
   parentAgentId?: string;
   /** Owning workflow run, for a workflow's children. */
@@ -193,7 +205,7 @@ export type MentionResolution =
   | { kind: "tombstone"; entry: AgentTombstone };
 
 /** Why an agent was stopped; see `AgentRecord.stopCause`. */
-export type StopCause = "user" | "session-end";
+export type StopCause = "user" | "session-end" | "parent";
 
 export interface AgentRecord {
   id: string;
@@ -212,12 +224,14 @@ export interface AgentRecord {
    * by its type and `@explore` never comes to mean "start another one".
    */
   alias?: string;
+  /** Parent-facing reference. The internal id remains the storage and RPC key. */
+  shortId?: string;
   description: string;
   status: "queued" | "running" | "completed" | "steered" | "aborted" | "stopped" | "error";
   /**
    * Why a `stopped` agent stopped: `session-end` when the parent session ended
    * under it (quit, `pi -p` exiting, SIGTERM, a session switch), so it was
-   * interrupted rather than stopped by anyone. Undefined for a user's stop.
+   * interrupted. `parent` identifies stop_subagent. Undefined for a user's stop.
    * Cleared when the agent is resumed.
    */
   stopCause?: StopCause;
@@ -254,6 +268,8 @@ export interface AgentRecord {
    * Promise.all tool batch.
    */
   startGate?: Promise<void>;
+  /** Schedule responsible for this execution, if any. */
+  scheduleJobId?: string;
   groupId?: string;
   joinMode?: JoinMode;
   /** Set when result was already consumed via get_subagent_result — suppresses completion notification. */
@@ -397,6 +413,8 @@ export interface AgentInvocation {
 /** Details attached to custom notification messages for visual rendering. */
 export interface NotificationDetails {
   id: string;
+  /** Identifies this run when a resumed agent reuses its ID. */
+  startedAt?: number;
   description: string;
   status: string;
   toolUses: number;
@@ -453,6 +471,9 @@ export interface ScheduledSubagent {
   enabled: boolean;
   /** ISO timestamp. */
   createdAt: string;
+  /** Last fire and its agent survive a scheduler replacement during /reload. */
+  lastFiredAt?: string;
+  lastAgentId?: string;
   lastRun?: string;
   lastStatus?: "success" | "error" | "running";
   /** Refreshed on every fire and on store load. */

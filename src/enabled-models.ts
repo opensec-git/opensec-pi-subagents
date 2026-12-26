@@ -95,6 +95,7 @@ export function resolveEnabledModels(
   }
   const allowed = new Set<string>();
   for (let i = 0; i < patterns.length; i++) {
+    if (typeof patterns[i] !== "string") continue;
     const trimmed = patterns[i].trim();
     if (!trimmed) continue;
     if (trimmed.indexOf("/") === -1) continue;

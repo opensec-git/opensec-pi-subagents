@@ -38,10 +38,11 @@ import { existsSync } from "node:fs";
 import { type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 
 /** The package version this code ships in. `test/session-handoff.test.ts` keeps it equal to package.json. */
-export const PACKAGE_VERSION = "0.21.1";
+export const PACKAGE_VERSION = "0.23.1";
 
 /** Bumped when the shape of a parked entry changes within one version (never in a release). */
-export const HANDOFF_PROTOCOL = 1;
+// Managers before v2 lack the short-id reservation registry.
+export const HANDOFF_PROTOCOL = 2;
 
 const HANDOFF_KEY = Symbol.for("pi-subagents:handoff:@kushalkhemka/opensec-pi-subagents");
 

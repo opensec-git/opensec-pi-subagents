@@ -15,11 +15,14 @@ import { isolationParam } from "../src/invocation-config.js";
 describe("isolationParam", () => {
   function schema(enabled: boolean) {
     const built = isolationParam(enabled);
-    return built.isolation as { anyOf?: { const?: string }[] } | undefined;
+    return built.isolation as { enum?: readonly string[] } | undefined;
   }
 
   it("offers a value meaning 'no isolation', not just 'worktree'", () => {
-    const values = schema(true)?.anyOf?.map(v => v.const);
+    const serialized = JSON.parse(JSON.stringify(schema(true)));
+    expect(serialized.type).toBe("string");
+    expect(serialized).not.toHaveProperty("anyOf");
+    const values = serialized.enum;
     expect(values).toContain("off");
     expect(values).toContain("worktree");
   });
@@ -28,7 +31,7 @@ describe("isolationParam", () => {
   // so the inert value leads. This is the whole mitigation — if the order flips,
   // the schema stops steering and the bug is back in practice.
   it("lists the inert value first", () => {
-    expect(schema(true)?.anyOf?.[0]?.const).toBe("off");
+    expect(schema(true)?.enum?.[0]).toBe("off");
   });
 
   it("warns that a worktree cannot see uncommitted work", () => {

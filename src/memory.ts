@@ -11,9 +11,10 @@
  * so existing memories aren't orphaned.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, } from "node:path";
+import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { MemoryScope } from "./types.js";
 
@@ -70,9 +71,12 @@ function projectMemoryDir(cwd: string, root: string, agentName: string): string 
  * Throws if agentName contains path traversal characters, or if a project or
  * local path goes through a symlinked `.pi` or memory root.
  */
-export function resolveMemoryDir(agentName: string, scope: MemoryScope, cwd: string): string {
-  if (isUnsafeName(agentName)) {
-    throw new Error(`Unsafe agent name for memory directory: "${agentName}"`);
+export function resolveMemoryDir(name: string, scope: MemoryScope, cwd: string): string {
+  // "~" is outside the safe-name alphabet, so encoded names can never
+  // alias an existing plain name, even if the latter resembles a digest.
+  const agentName = isUnsafeName(name) ? "~" + createHash("sha256").update(name).digest("hex") : name;
+  if (!name.trim() || name.length > 128 || name.trimStart().startsWith(".") || /[/\\\0]/.test(name)) {
+    throw new Error(`Unsafe agent name for memory directory: "${name}"`);
   }
   switch (scope) {
     case "user": {

@@ -79,8 +79,14 @@ describe("memory", () => {
       expect(() => resolveMemoryDir(".hidden", "project", "/workspace")).toThrow("Unsafe agent name");
     });
 
-    it("throws on names with spaces", () => {
-      expect(() => resolveMemoryDir("foo bar", "project", "/workspace")).toThrow("Unsafe agent name");
+    it("keeps distinct agent names in separate memory directories", () => {
+      for (const scope of ["user", "project", "local"] as const) {
+        const dir = (name: string) => resolveMemoryDir(name, scope, "/workspace");
+        expect(dir("Code Reviewer")).not.toBe(dir("Code-Reviewer"));
+        expect(dir("Code Reviewer")).not.toBe(dir("Code  Reviewer"));
+        expect(dir("Code Reviewer")).toBe(dir("Code Reviewer"));
+      }
+      expect(() => resolveMemoryDir(". hidden", "project", "/workspace")).toThrow("Unsafe agent name");
     });
 
     it("allows hyphens, underscores, and dots in names", () => {

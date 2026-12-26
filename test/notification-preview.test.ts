@@ -1,8 +1,4 @@
-/**
- * notification-preview.test.ts — a completion notification carries the first
- * lines of the result, capped in characters, the full result's size, and a
- * note saying how much was left out and where it is.
- */
+/** Automatic delivery shares a budget. Explicit reads keep the whole answer. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as AgentRunnerModule from "../src/agent-runner.js";
 
@@ -11,42 +7,16 @@ vi.mock("../src/agent-runner.js", async () => {
   return { ...actual, runAgent: vi.fn() };
 });
 
+import { RECORD_ENTRY_TYPE } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
-import subagentsExtension, { previewResult } from "../src/index.js";
-import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
+import { notificationAnswers } from "../src/completion-outbox.js";
+import subagentsExtension, { pendingResultsFromEntries } from "../src/index.js";
+import { formatChildCompletions } from "../src/nested-tools.js";
+import type { AgentRecord } from "../src/types.js";
+import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
-const lines = (n: number, prefix = "line") => Array.from({ length: n }, (_, i) => `${prefix} ${i + 1}`).join("\n");
-
-describe("previewResult", () => {
-  it("returns a short result whole", () => {
-    expect(previewResult(lines(10), 500, 10)).toBe(lines(10));
-  });
-
-  it("keeps the first lines and says how many lines and bytes were left out", () => {
-    const result = lines(30);
-    const preview = previewResult(result, 500, 10);
-    expect(preview.startsWith(`${lines(10)}\n...(truncated: 20 of 30 lines and `)).toBe(true);
-    const shownBytes = Buffer.byteLength(lines(10));
-    const total = Buffer.byteLength(result);
-    expect(preview).toContain(`${total - shownBytes} of ${total} bytes not shown; use get_subagent_result for the full output)`);
-    expect(preview).not.toContain("line 11");
-  });
-
-  it("caps one huge line by characters, counting it as not shown", () => {
-    const result = `${"x".repeat(5000)}\nsecond`;
-    const preview = previewResult(result, 500, 10);
-    expect(preview.split("\n")[0]).toHaveLength(500);
-    expect(preview).toContain("truncated: 2 of 2 lines");
-  });
-
-  it("counts bytes, not characters", () => {
-    const result = `${"é".repeat(20)}\n${lines(20)}`;
-    const preview = previewResult(result, 500, 1);
-    const total = Buffer.byteLength(result);
-    expect(preview).toContain(`${total - 40} of ${total} bytes`);
-  });
-});
+const answer = (name: string) => `${name}\n${"étape\n".repeat(12)}${name === "one" ? "" : "x".repeat(600)}\n<done> & ${name}`;
 
 let booted: BootedPi | undefined;
 let hermetic: Hermetic | undefined;
@@ -61,23 +31,28 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function boot(settings: Record<string, unknown> = {}) {
+async function boot(settings: Record<string, unknown> = {}, branch: unknown[] = []) {
   hermetic = hermeticDir({ settings: { outputTranscript: false, schedulingEnabled: false, ...settings } });
   booted = makePi();
   subagentsExtension(booted.pi);
   const parent = { running: true };
   const signal = new AbortController().signal;
-  const parentCtx = ctx();
+  const parentCtx = ctx({ sessionManager: { getSessionId: () => "s1", getBranch: () => branch, getEntries: () => branch } });
   Object.defineProperty(parentCtx, "signal", { get: () => (parent.running ? signal : undefined) });
   await booted.lifecycle.get("session_start")({ type: "session_start" }, parentCtx);
   return { ...booted, parentCtx };
 }
 
-/** Every run answers with 30 lines named after its prompt. */
-function thirtyLineRuns() {
-  vi.mocked(runAgent).mockImplementation(async (_c: any, _t: any, prompt: any) => ({
-    responseText: lines(30, prompt), session: { dispose: vi.fn(), messages: [] } as any, aborted: false, steered: false,
+function mockAnswers() {
+  vi.mocked(runAgent).mockImplementation(async (_c, _t, prompt) => ({
+    responseText: answer(prompt), session: { dispose: vi.fn(), messages: [] } as any, aborted: false, steered: false,
   }));
+}
+
+function expectAnswer(content: string, name: string) {
+  const result = answer(name);
+  expect(content).toContain(`<result>${result.replace("<done> &", "&lt;done&gt; &amp;")}</result>`);
+  expect(content).toContain(`<result_bytes>${Buffer.byteLength(result)}</result_bytes>`);
 }
 
 const spawn = (b: BootedPi, parentCtx: any, prompt: string) =>
@@ -92,24 +67,25 @@ const turnEnd = (b: BootedPi) =>
 
 const sentContents = (b: BootedPi): string[] => b.pi.sendMessage.mock.calls.map((c: any[]) => c[0].content);
 
-describe("completion notifications preview by lines", () => {
-  it("an individual notification carries 10 lines, the size, and the truncation note", async () => {
+describe("complete answers in notifications", () => {
+  it("sends the full escaped answer and keeps the UI preview small", async () => {
     vi.useFakeTimers();
-    thirtyLineRuns();
-    const b = await boot();
+    mockAnswers();
+    const b = await boot({ outputTranscript: true });
     await spawn(b, b.parentCtx, "alpha");
     await vi.advanceTimersByTimeAsync(1_000);
     turnEnd(b);
 
     const [content] = sentContents(b);
-    expect(content).toContain("alpha 10\n...(truncated: 20 of 30 lines");
-    expect(content).not.toContain("alpha 11");
-    expect(content).toContain(`<result_bytes>${Buffer.byteLength(lines(30, "alpha"))}</result_bytes>`);
+    expectAnswer(content, "alpha");
+    expect(content).toContain("<output-file>");
+    expect(content).not.toContain("Full transcript available at:");
+    expect(b.pi.sendMessage.mock.calls[0][0].details.resultPreview).toBe(answer("alpha").slice(0, 500) + "…");
   });
 
-  it("the group notification previews each member the same way", async () => {
+  it("sends the full answer of each group member without asking for another fetch", async () => {
     vi.useFakeTimers();
-    thirtyLineRuns();
+    mockAnswers();
     const b = await boot({ defaultJoinMode: "group" });
     await Promise.all([spawn(b, b.parentCtx, "one"), spawn(b, b.parentCtx, "two")]);
     await vi.advanceTimersByTimeAsync(1_000);
@@ -117,10 +93,95 @@ describe("completion notifications preview by lines", () => {
 
     const [content] = sentContents(b);
     expect(content).toMatch(/^Background agent group completed: 2 agent\(s\) finished/);
-    for (const name of ["one", "two"]) {
-      expect(content).toContain(`${name} 10\n...(truncated: 20 of 30 lines`);
-      expect(content).not.toContain(`${name} 11`);
-      expect(content).toContain(`<result_bytes>${Buffer.byteLength(lines(30, name))}</result_bytes>`);
+    for (const name of ["one", "two"]) expectAnswer(content, name);
+    expect(content).not.toContain("get_subagent_result");
+  });
+
+  it("preserves the exact boundary and avoids cutting XML escapes and surrogate pairs", () => {
+    const id = "river1";
+    const exact = "x".repeat(20_000);
+    expect(notificationAnswers([{ id, text: exact }])).toEqual([exact]);
+    const [over] = notificationAnswers([{ id, text: exact + "!" }]);
+    expect(over.length).toBeLessThanOrEqual(20_000);
+    expect(over).toContain("get_subagent_result");
+    for (let i = 0; i < 5; i++) {
+      const [preview] = notificationAnswers([{ id, text: "x".repeat(i) + "&amp;".repeat(5_000) + "測𝄞".repeat(5_000) + "!".repeat(i) }]);
+      expect(preview).not.toMatch(/&(?:a|am|amp)?\n|\n[\uDC00-\uDFFF]/);
+      expect(preview.length).toBeLessThanOrEqual(20_000);
     }
+  });
+
+  it.each(["async", "group"])("shares space across %s notices after escaping, preserving the full read", async mode => {
+    vi.useFakeTimers();
+    const big = "first" + "<&>".repeat(6_000) + "last";
+    vi.mocked(runAgent).mockImplementation(async (_c, _t, prompt) => ({
+      responseText: prompt === "small" ? "intact" : big, session: { dispose: vi.fn(), messages: [] } as never, aborted: false, steered: false,
+    }));
+    const b = await boot({ defaultJoinMode: mode });
+    await Promise.all(["big", "small", "another"].map(p => spawn(b, b.parentCtx, p)));
+    await vi.advanceTimersByTimeAsync(1000);
+    turnEnd(b);
+    const [content] = sentContents(b);
+    const results = [...content.matchAll(/<result>([\s\S]*?)<\/result>/g)].map(m => m[1]);
+    expect(results).toHaveLength(3);
+    expect(results).toContain("intact");
+    expect(results.join("").length).toBeLessThanOrEqual(20_000);
+    expect(content.match(/<result>first&lt;&amp;&gt;/g)).toHaveLength(2);
+    expect(content.match(/last<\/result>/g)).toHaveLength(2);
+    const ids = [...content.matchAll(/get_subagent_result\(\{"agent_id":"([^"]+)"\}\)/g)].map(m => m[1]);
+    expect(new Set(ids).size).toBe(2);
+    for (const agent_id of ids) {
+      const result = await b.tools.get("get_subagent_result").execute("read", { agent_id }, undefined, undefined, b.parentCtx);
+      expect(textOf(result).endsWith(big)).toBe(true);
+    }
+  });
+
+  it("keeps all 50 nested IDs and conclusions while bounding the combined answer text", () => {
+    const records = Array.from({ length: 50 }, (_, i) => ({
+      id: "child-" + i, description: "job", status: "completed", result: "x".repeat(2000) + "FINISH",
+    } as AgentRecord));
+    const notice = formatChildCompletions(records);
+    expect(notice.length).toBeLessThan(22_000);
+    expect(notice.match(/FINISH/g)).toHaveLength(50);
+    for (const r of records) expect(notice).toContain(`get_subagent_result({"agent_id":"${r.id}"})`);
+  });
+
+  it("does not retrieve a superseded, foreign or nested report by ID", async () => {
+    const record = (id: string, extra: object) => ({
+      type: "custom", customType: RECORD_ENTRY_TYPE, data: { id, result: "PRIVATE", ...extra },
+    });
+    const b = await boot({}, [
+      record("foreign", { owner: "elsewhere" }), record("nested", { parentAgentId: "other" }),
+      record("old", {}), { type: "custom", customType: "subagents:running", data: { id: "old" } },
+    ]);
+    for (const agent_id of ["foreign", "nested", "old"]) {
+      const read = await b.tools.get("get_subagent_result").execute("read", { agent_id }, undefined, undefined, b.parentCtx);
+      expect(textOf(read)).toContain("Agent not found");
+    }
+  });
+
+  it("retries a shortened persisted answer without losing the retrievable original", async () => {
+    vi.useFakeTimers();
+    const result = "x".repeat(25_000) + "\nfinal finding";
+    const entry = { type: "custom", customType: RECORD_ENTRY_TYPE, data: { id: "saved", pending: true, result } };
+    const b = await boot({}, [entry]);
+    const receipts = () => b.pi.appendEntry.mock.calls.filter(([key]) => key === "subagents:delivered");
+    expect(receipts()).toHaveLength(0);
+    b.pi.sendMessage.mockImplementationOnce(() => { throw new Error("busy"); });
+    turnEnd(b);
+    expect(receipts()).toHaveLength(0);
+    turnEnd(b);
+    expect(receipts()).toHaveLength(0);
+    const notice = { type: "custom_message", ...b.pi.sendMessage.mock.calls[1][0] };
+    expect(pendingResultsFromEntries([entry])).toHaveLength(1);
+    expect(pendingResultsFromEntries([entry, notice])).toEqual([]);
+    turnEnd(b);
+    expect(sentContents(b)).toHaveLength(2);
+    expect(sentContents(b)[1]).toEqual(sentContents(b)[0]);
+    expect(sentContents(b)[0]).toContain('get_subagent_result({"agent_id":"saved"})');
+    expect(sentContents(b)[0]).toContain("final finding</result>");
+    expect(sentContents(b)[0]).toContain(`<result_bytes>${Buffer.byteLength(result)}</result_bytes>`);
+    const read = await b.tools.get("get_subagent_result").execute("read", { agent_id: "saved" }, undefined, undefined, b.parentCtx);
+    expect(textOf(read).endsWith(result)).toBe(true);
   });
 });

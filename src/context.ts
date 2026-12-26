@@ -18,7 +18,8 @@ export function extractText(content: unknown[]): string {
  * into what has been discussed/done so far.
  */
 export function buildParentContext(ctx: ExtensionContext): string {
-  const entries = ctx.sessionManager.getBranch();
+  // Pi's active projection excludes compacted turns and superseded summaries.
+  const entries = ctx.sessionManager.buildContextEntries?.() ?? ctx.sessionManager.getBranch();
   if (!entries || entries.length === 0) return "";
 
   const parts: string[] = [];
@@ -37,7 +38,7 @@ export function buildParentContext(ctx: ExtensionContext): string {
       }
       // Skip toolResult messages — too verbose for context
     } else if (entry.type === "compaction") {
-      // Include compaction summaries — they're already condensed
+      // Include the active summary once.
       if (entry.summary) {
         parts.push(`[Summary]: ${entry.summary}`);
       }

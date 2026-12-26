@@ -1,6 +1,6 @@
 # Security Policy
 
-This document explains the security model behind `@kushalkhemka/opensec-pi-subagents` and
+This document explains the security model behind `opensec-pi-subagents` and
 where the boundaries are.
 
 `pi-subagents` is a [pi](https://pi.dev) extension. It spawns and orchestrates
@@ -30,7 +30,7 @@ coding agent and its sub-agents trivially, and this cannot be protected against.
 ## Reporting a Vulnerability
 
 If you believe you found a security vulnerability in `pi-subagents`, please
-contact the maintainer of `@kushalkhemka/opensec-pi-subagents` privately through
+contact the maintainer of `opensec-pi-subagents` privately through
 your existing OpenSec support channel. Do not send fork-specific reports to
 the upstream project or include sensitive details in public issues.
 

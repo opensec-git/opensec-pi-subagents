@@ -13,6 +13,7 @@ import subagentsExtension from "../src/index.js";
 import {
   AGENT_ARG_SHAPE,
   NESTED_AGENT_ARG_SHAPE,
+  parseJsonText,
   RESULT_ARG_SHAPE,
   repairToolArgs,
   STEER_ARG_SHAPE,
@@ -20,6 +21,14 @@ import {
 import { type PrintModeRun, routeBySession, runPrintMode } from "./helpers/print-mode-runner.js";
 
 const VALID = { prompt: "Find the bug.", description: "find bug", subagent_type: "Explore" };
+
+describe("parseJsonText", () => {
+  it("parses an object or array sent as text, and leaves everything else alone", () => {
+    expect(parseJsonText('{"files": ["a"]}')).toEqual({ files: ["a"] });
+    expect(parseJsonText(" [1, 2]")).toEqual([1, 2]);
+    for (const value of ["src/api", "42", "[draft] fix it", "{not json}", 7, null, undefined]) expect(parseJsonText(value)).toBe(value);
+  });
+});
 
 describe("repairToolArgs", () => {
   it("parses the whole arguments object sent as a JSON string", () => {
@@ -121,6 +130,12 @@ describe("the tools' prepareArguments hooks", () => {
     } as any);
     return tools;
   }
+
+  it("advertises a two-field resume before Pi repairs any arguments", () => {
+    const agent = Compile(registeredTools().get("Agent").parameters);
+    expect(agent.Check({ resume: "east1", prompt: "Continue." })).toBe(true);
+    expect(agent.Check({ resume: "east1" })).toBe(false);
+  });
 
   it("turn malformed arguments into ones the schema accepts", () => {
     const tools = registeredTools();

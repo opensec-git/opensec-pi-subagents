@@ -8,6 +8,7 @@
  */
 
 import { getConfig } from "./agent-types.js";
+import { sanitizeTerminalLine } from "./ui/terminal-text.js";
 
 const NAMED_AGENT_COLORS: Readonly<Record<string, string>> = {
   // Claude Code's eight subagent colors, as its default theme renders them.
@@ -128,6 +129,7 @@ export function renderAgentNameLabel(
   theme: AgentNameTheme,
   style: AgentNameStyle = {},
 ): string {
+  name = sanitizeTerminalLine(name);
   const colorMode = theme.getColorMode?.() ?? "truecolor";
   let byKey = badgeLabelCache.get(theme);
   const key = `${name}\0${color ?? ""}\0${colorMode}\0${style.fallbackColor ?? ""}\0${style.restoreBackground ?? ""}\0${style.bold ? 1 : 0}`;
